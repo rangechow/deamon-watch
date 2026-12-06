@@ -1,0 +1,274 @@
+use super::foreground::mark_expected_end;
+use super::gate::{Fence, GatedResult, run_gated};
+use super::inspection::{Inspected, inspect_daemon, record_inspection};
+use super::request::build_request;
+use super::service::{fail, item, uid_of};
+use crate::app::{Live, M};
+use crate::config::{CommandSpec, DaemonConfig, ResponseKind, ServiceConfig};
+use crate::protocol::script as sp;
+use crate::protocol::script::{ActionResult, ScriptAction, WireInstance};
+use crate::store::model::*;
+use crate::util::now_ms;
+
+async fn confirm_daemon(m: &M, sid: &str, d: &DaemonConfig, op_id: &str, want_alive: bool, not_instance: Option<&str>) -> Inspected {
+    let deadline = tokio::time::Instant::now() + d.confirm_timeout.dur();
+    loop {
+        let ins = inspect_daemon(m, sid, d, Some(op_id)).await;
+        let done = if want_alive {
+            ins.live == Live::Alive && ins.instance.as_ref().map(|i| Some(i.instance_id.as_str()) != not_instance).unwrap_or(false)
+        } else {
+            ins.live == Live::Absent
+        };
+        if done || tokio::time::Instant::now() >= deadline {
+            record_inspection(m, sid, &ins, Some(op_id)).await;
+            return ins;
+        }
+        tokio::time::sleep(d.confirm_interval.dur()).await;
+    }
+}
+
+fn script_outcome(res: &GatedResult, spec: &CommandSpec, req: Option<&sp::Request>) -> (bool, String) {
+    let Some(r) = &res.res else { return (false, res.describe()) };
+    if !r.success(&spec.success_exit_codes) {
+        return (false, r.describe());
+    }
+    if spec.response == ResponseKind::ExitCode {
+        return (true, "success".into());
+    }
+    let Some(req) = req else { return (false, "missing request".into()) };
+    if r.stdout_overflow {
+        return (false, "protocol_error: response too large".into());
+    }
+    match super::simple::parse_script_response(&r.stdout, req, spec.response) {
+        Ok(resp) if resp.action_result == ActionResult::Success => (true, "success".into()),
+        Ok(resp) => (
+            false,
+            format!(
+                "{:?}: {}",
+                resp.action_result,
+                resp.error.map(|e| format!("{} {}", e.code, e.message)).unwrap_or_default()
+            ),
+        ),
+        Err(e) => (false, format!("protocol_error: {e}")),
+    }
+}
+
+pub(super) async fn start_daemon(m: &M, op_id: &str, s: &ServiceConfig, mut it: TargetResult, fence: Fence) -> TargetResult {
+    let sid = &s.id;
+    let d = s.daemon.as_ref().expect("validated");
+    let ins = inspect_daemon(m, sid, d, Some(op_id)).await;
+    record_inspection(m, sid, &ins, Some(op_id)).await;
+    match ins.live {
+        Live::Alive => {
+            it.outcome = Some(Outcome::Success);
+            it.action_result = Some("noop".into());
+            it.observed = Some("alive".into());
+            it.message = Some("existing instance adopted".into());
+            return it;
+        }
+        Live::Absent => {}
+        Live::Zombie => return fail(it, "instance is a zombie; it must be reaped before starting"),
+        _ => return fail(it, format!("cannot start: instance state unknown ({})", ins.reason)),
+    }
+    let timeout = d.start.timeout_or(30_000).dur();
+    let req = {
+        let c = m.lock();
+        build_request(m, &c, sid, ScriptAction::Start, Some(op_id), None, None, timeout, d.start.response)
+    };
+    let req_opt = d.start.response.is_structured().then_some(&req);
+    let g = run_gated(m, op_id, Some(sid), "start", &d.start, req_opt, Some(fence), timeout, false).await;
+    if !g.released {
+        it.outcome = Some(Outcome::Cancelled);
+        it.action_result = Some("not_executed".into());
+        it.message = g.not_released_reason;
+        return it;
+    }
+    let (ok, desc) = script_outcome(&g, &d.start, req_opt);
+    it.action_result = Some(if ok { "success".into() } else { desc.clone() });
+    it.cleanup = Some(if g.res.as_ref().map(|r| r.cleaned).unwrap_or(false) {
+        "confirmed".into()
+    } else {
+        "incomplete".into()
+    });
+    let after = confirm_daemon(m, sid, d, op_id, true, None).await;
+    it.observed = Some(after.live.as_str().into());
+    match (ok, after.live) {
+        (true, Live::Alive) => {
+            it.outcome = Some(Outcome::Success);
+            let mut c = m.lock();
+            c.rt(sid).started_at_ms = now_ms();
+        }
+        (false, Live::Alive) => {
+            it.outcome = Some(Outcome::Failed);
+            it.message = Some(format!("start action failed ({desc}) but an instance is alive; not starting another"));
+        }
+        (_, l) => {
+            it.outcome = Some(if g.res.as_ref().map(|r| r.timed_out).unwrap_or(false) {
+                Outcome::TimedOut
+            } else {
+                Outcome::Failed
+            });
+            it.message = Some(format!("start: {desc}; instance {} after confirmation ({})", l.as_str(), after.reason));
+        }
+    }
+    it
+}
+
+pub(super) async fn stop_daemon(m: &M, op_id: &str, s: &ServiceConfig, mut it: TargetResult) -> TargetResult {
+    let sid = &s.id;
+    let d = s.daemon.as_ref().expect("validated");
+    let ins = inspect_daemon(m, sid, d, Some(op_id)).await;
+    record_inspection(m, sid, &ins, Some(op_id)).await;
+    let expected = match ins.live {
+        Live::Absent => {
+            it.outcome = Some(Outcome::Success);
+            it.action_result = Some("noop".into());
+            it.observed = Some("absent".into());
+            it.cleanup = Some("not_needed".into());
+            return it;
+        }
+        Live::Alive | Live::Zombie => ins.instance.clone(),
+        _ => {
+            // A script-reported instance whose identity/members could not be verified (conflict,
+            // pid reuse, permission) must never be signalled: only the "main process gone, old
+            // members may remain" case may fall back to the last known boundary
+            // (SCRIPT-PROTOCOL §5.1).
+            if ins.instance.is_some() || ins.conflict {
+                return fail(it, format!("cannot stop: the reported instance could not be verified ({})", ins.reason));
+            }
+            // fall back to the known instance boundary (e.g. members remaining)
+            let known = {
+                m.lock()
+                    .state
+                    .services
+                    .get(sid)
+                    .and_then(|r| r.instance.as_ref())
+                    .map(WireInstance::from_record)
+            };
+            if known.is_none() {
+                return fail(it, format!("cannot stop: instance state unknown ({})", ins.reason));
+            }
+            known
+        }
+    };
+    mark_expected_end(m, sid, op_id).await;
+    let timeout = d.stop.timeout_or(30_000).dur();
+    let req = {
+        let c = m.lock();
+        build_request(m, &c, sid, ScriptAction::Stop, Some(op_id), None, expected.clone(), timeout, d.stop.response)
+    };
+    let req_opt = d.stop.response.is_structured().then_some(&req);
+    let g = run_gated(m, op_id, Some(sid), "stop", &d.stop, req_opt, None, timeout, true).await;
+    let (ok, desc) = script_outcome(&g, &d.stop, req_opt);
+    let cleaned = g.res.as_ref().map(|r| r.cleaned).unwrap_or(true);
+    let indeterminate = g.res.as_ref().map(|r| r.timed_out || r.cancelled).unwrap_or(false) || desc.starts_with("Unknown");
+    it.action_result = Some(if ok { "success".into() } else { desc.clone() });
+    let after = confirm_daemon(m, sid, d, op_id, false, None).await;
+    it.observed = Some(after.live.as_str().into());
+    it.cleanup = Some(if cleaned { "confirmed".into() } else { "incomplete".into() });
+    if after.live == Live::Absent {
+        if ok {
+            it.outcome = Some(Outcome::Success);
+        } else if indeterminate {
+            it.outcome = Some(Outcome::Unknown);
+            it.message = Some(format!("stop {desc}; instance is absent but the action result is indeterminate"));
+        } else {
+            it.outcome = Some(Outcome::Failed);
+            it.message = Some(format!("stopped, but stop action failed ({desc})"));
+        }
+        return it;
+    }
+    // still present: force stop only if the original identity is still confirmable and
+    // the stop executor finished its cleanup
+    let still_same = after.live == Live::Alive
+        && after
+            .instance
+            .as_ref()
+            .map(|i| expected.as_ref().map(|e| e.instance_id == i.instance_id).unwrap_or(false))
+            .unwrap_or(false);
+    let Some(fs) = d.force_stop.as_ref() else {
+        return fail(
+            it,
+            format!("stop: {desc}; instance still {} and no force_stop is declared", after.live.as_str()),
+        );
+    };
+    if !cleaned || !(still_same || after.live == Live::Zombie) {
+        return fail(
+            it,
+            format!("stop: {desc}; instance {} ({}) – force stop not attempted", after.live.as_str(), after.reason),
+        );
+    }
+    let ftimeout = fs.timeout_or(10_000).dur();
+    let freq = {
+        let c = m.lock();
+        build_request(m, &c, sid, ScriptAction::ForceStop, Some(op_id), None, expected.clone(), ftimeout, fs.response)
+    };
+    let freq_opt = fs.response.is_structured().then_some(&freq);
+    let fg = run_gated(m, op_id, Some(sid), "force_stop", fs, freq_opt, None, ftimeout, true).await;
+    let (fok, fdesc) = script_outcome(&fg, fs, freq_opt);
+    it.via_force = true;
+    let after2 = confirm_daemon(m, sid, d, op_id, false, None).await;
+    it.observed = Some(after2.live.as_str().into());
+    if fok && after2.live == Live::Absent {
+        it.outcome = Some(Outcome::Success);
+        it.message = Some(format!("stopped via force_stop (stop: {desc})"));
+    } else {
+        it.outcome = Some(Outcome::Failed);
+        it.message = Some(format!("stop: {desc}; force_stop: {fdesc}; instance {}", after2.live.as_str()));
+    }
+    it
+}
+
+/// Daemon dedicated restart (single independent target) or reload.
+pub async fn daemon_simple_action(m: &M, op_id: &str, sid: &str, action: ScriptAction, fence: Fence) -> TargetResult {
+    let cfg = m.cfg();
+    let uid = uid_of(m, sid);
+    let mut it = item(sid, &uid);
+    let Some(d) = cfg.services.get(sid).and_then(|s| s.daemon.clone()) else {
+        return fail(it, "not a daemon service");
+    };
+    let spec = match action {
+        ScriptAction::Reload => d.reload.clone(),
+        ScriptAction::Restart => d.restart.clone(),
+        _ => None,
+    };
+    let Some(spec) = spec else { return fail(it, "capability not declared") };
+    let ins = inspect_daemon(m, sid, &d, Some(op_id)).await;
+    record_inspection(m, sid, &ins, Some(op_id)).await;
+    if ins.live != Live::Alive {
+        return fail(it, format!("requires a running instance (currently {})", ins.live.as_str()));
+    }
+    let old = ins.instance.clone();
+    if action == ScriptAction::Restart {
+        mark_expected_end(m, sid, op_id).await;
+    }
+    let timeout = spec.timeout_or(30_000).dur();
+    let req = {
+        let c = m.lock();
+        build_request(m, &c, sid, action, Some(op_id), None, old.clone(), timeout, spec.response)
+    };
+    let req_opt = spec.response.is_structured().then_some(&req);
+    let g = run_gated(m, op_id, Some(sid), action.as_str(), &spec, req_opt, Some(fence), timeout, false).await;
+    let (ok, desc) = script_outcome(&g, &spec, req_opt);
+    it.action_result = Some(if ok { "success".into() } else { desc.clone() });
+    let old_id = old.as_ref().map(|o| o.instance_id.clone());
+    let after = match action {
+        ScriptAction::Restart => confirm_daemon(m, sid, &d, op_id, true, old_id.as_deref()).await,
+        _ => {
+            let a = inspect_daemon(m, sid, &d, Some(op_id)).await;
+            record_inspection(m, sid, &a, Some(op_id)).await;
+            a
+        }
+    };
+    it.observed = Some(after.live.as_str().into());
+    let new_id = after.instance.as_ref().map(|i| i.instance_id.clone());
+    let cond = match action {
+        ScriptAction::Restart => after.live == Live::Alive && new_id != old_id,
+        _ => after.live == Live::Alive && new_id == old_id,
+    };
+    it.outcome = Some(if ok && cond { Outcome::Success } else { Outcome::Failed });
+    if !(ok && cond) {
+        it.message = Some(format!("{}: {desc}; post-condition {}", action.as_str(), if cond { "met" } else { "not met" }));
+    }
+    it
+}

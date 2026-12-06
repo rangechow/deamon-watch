@@ -1,0 +1,15 @@
+//! Operation admission, dependency planning, execution, cancellation and recovery controls.
+
+mod admission;
+mod completion;
+mod dag;
+mod execution;
+mod plan;
+mod recovery;
+mod tasks;
+
+pub use admission::{Admission, Internal, SubmitReq, admit, parse_action, submit};
+pub use completion::{cancel, finalize};
+pub use execution::{run_op, spawn_op};
+pub use plan::{PLAN_TTL_MS, StoredPlan, components, plan, plan_for, strong_groups};
+pub use recovery::{recovery_control, release_suppression, reverify, spawn_reconsider, tool_concurrency_claim};

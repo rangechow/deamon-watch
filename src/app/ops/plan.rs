@@ -1,0 +1,170 @@
+use super::admission::parse_action;
+use crate::app::{Core, Live, Manager};
+use crate::config::{Coupling, Management, ProjectConfig};
+use crate::store::model::*;
+use crate::util::now_ms;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+/// Impact plan preview (read-only).
+pub const PLAN_TTL_MS: i64 = 5 * 60_000;
+
+/// Stored preview: the confirmed impact a later submission must still match.
+#[derive(Clone, Debug)]
+pub struct StoredPlan {
+    pub action: String,
+    pub targets: Vec<String>,
+    pub impact_digest: String,
+    pub expires_ms: i64,
+    pub principal: Option<u32>,
+}
+
+/// Impact of an action on a fixed target set: exact targets (with registration uid),
+/// config revision, which targets are currently alive (would be interrupted) and which
+/// out-of-scope dependents are alive. Any change makes an earlier confirmation stale.
+pub(super) fn impact(c: &Core, act: &Action, sel: &[String]) -> (String, bool) {
+    let alive = |s: &String| c.rt.get(s).map(|r| r.obs.liveness == Live::Alive).unwrap_or(false);
+    let t: Vec<(String, Option<String>, bool)> = sel
+        .iter()
+        .map(|s| (s.clone(), c.state.services.get(s).filter(|r| r.included).map(|r| r.uid.clone()), alive(s)))
+        .collect();
+    let mut downstream: Vec<String> = c
+        .cfg
+        .services
+        .iter()
+        .filter(|(sid, sc)| !sel.contains(sid) && sc.depends_on.keys().any(|d| sel.contains(d)) && alive(sid))
+        .map(|(k, _)| k.clone())
+        .collect();
+    downstream.sort();
+    let disruptive = matches!(act, Action::Stop | Action::Restart);
+    let interrupted = t.iter().filter(|x| x.2).count();
+    let requires = disruptive && (interrupted > 1 || (interrupted >= 1 && !downstream.is_empty()));
+    let d = crate::util::sha256_hex(
+        serde_json::json!({"a": act.name(), "t": t, "c": c.candidate.config_revision, "d": if disruptive { downstream } else { vec![] }})
+            .to_string()
+            .as_bytes(),
+    );
+    (d, requires)
+}
+
+pub fn plan(m: &Manager, action: &str, targets: &[String]) -> Result<serde_json::Value, String> {
+    plan_for(m, action, targets, None)
+}
+
+pub fn plan_for(m: &Manager, action: &str, targets: &[String], principal: Option<u32>) -> Result<serde_json::Value, String> {
+    let c = m.lock();
+    let act = parse_action(action).ok_or_else(|| format!("unknown action '{action}'"))?;
+    let sel = if let Action::Task(t) = &act {
+        c.cfg.actions.get(t).ok_or("unknown task")?.targets.clone()
+    } else {
+        c.cfg.resolve_selection(targets)?
+    };
+    let groups = strong_groups(&c.cfg, &sel);
+    let mut out_of_scope = vec![];
+    let mut downstream = vec![];
+    for t in &sel {
+        if let Some(s) = c.cfg.services.get(t) {
+            for d in s.depends_on.keys() {
+                if !sel.contains(d) {
+                    out_of_scope.push(serde_json::json!({"service": t, "depends_on": d, "role": "precondition"}));
+                }
+            }
+        }
+        for (sid, s) in &c.cfg.services {
+            if s.depends_on.contains_key(t) && !sel.contains(sid) {
+                downstream.push(serde_json::json!({"service": sid, "depends_on": t, "role": "affected_downstream"}));
+            }
+        }
+    }
+    let targets: Vec<_> = sel
+        .iter()
+        .map(|t| {
+            let rec = c.state.services.get(t).filter(|r| r.included);
+            let s = &c.cfg.services[t];
+            let mut issues = vec![];
+            if rec.is_none() && act != Action::Include {
+                issues.push("not included in management".to_string());
+            }
+            if s.management == Management::Observe && act.is_mutation() {
+                issues.push("observe-only service".into());
+            }
+            if act == Action::Reload && !s.can_reload() {
+                issues.push("reload not declared".into());
+            }
+            serde_json::json!({"service_id": t, "service_uid": rec.map(|r| r.uid.clone()), "mode": s.mode, "issues": issues})
+        })
+        .collect();
+    let (digest, requires) = impact(&c, &act, &sel);
+    let plan_id = crate::util::new_id("plan");
+    let expires = now_ms() + PLAN_TTL_MS;
+    drop(c);
+    {
+        let mut plans = m.plans.lock().unwrap();
+        plans.retain(|_, p| p.expires_ms > now_ms());
+        if plans.len() > 256
+            && let Some(k) = plans.iter().min_by_key(|(_, p)| p.expires_ms).map(|(k, _)| k.clone())
+        {
+            plans.remove(&k);
+        }
+        plans.insert(
+            plan_id.clone(),
+            StoredPlan {
+                action: action.to_string(),
+                targets: sel.clone(),
+                impact_digest: digest.clone(),
+                expires_ms: expires,
+                principal,
+            },
+        );
+    }
+    let c = m.lock();
+    Ok(serde_json::json!({
+        "plan_id": plan_id,
+        "impact_digest": digest,
+        "expires_ms": expires,
+        "action": action,
+        "targets": targets,
+        "strong_groups": groups,
+        "out_of_scope_dependencies": out_of_scope,
+        "affected_downstream": downstream,
+        "config_revision": c.candidate.config_revision,
+        "requires_confirmation": requires,
+    }))
+}
+
+/// Undirected connected components over strong edges inside `sel` (singletons omitted).
+pub fn strong_groups(cfg: &ProjectConfig, sel: &[String]) -> Vec<Vec<String>> {
+    components(cfg, sel, true).into_iter().filter(|g| g.len() > 1).collect()
+}
+
+/// Weakly connected components within `sel` (strong_only: only strong edges).
+pub fn components(cfg: &ProjectConfig, sel: &[String], strong_only: bool) -> Vec<Vec<String>> {
+    let set: BTreeSet<&String> = sel.iter().collect();
+    let mut parent: HashMap<String, String> = sel.iter().map(|s| (s.clone(), s.clone())).collect();
+    fn find(p: &mut HashMap<String, String>, x: &str) -> String {
+        let px = p[x].clone();
+        if px == x {
+            return px;
+        }
+        let r = find(p, &px);
+        p.insert(x.to_string(), r.clone());
+        r
+    }
+    for s in sel {
+        if let Some(sc) = cfg.services.get(s) {
+            for (d, c) in &sc.depends_on {
+                if set.contains(d) && (!strong_only || *c == Coupling::Strong) {
+                    let (a, b) = (find(&mut parent, s), find(&mut parent, d));
+                    if a != b {
+                        parent.insert(a, b);
+                    }
+                }
+            }
+        }
+    }
+    let mut groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for s in sel {
+        let r = find(&mut parent, s);
+        groups.entry(r).or_default().push(s.clone());
+    }
+    groups.into_values().collect()
+}

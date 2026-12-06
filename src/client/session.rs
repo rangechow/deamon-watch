@@ -1,0 +1,188 @@
+use super::error::ClientError;
+use super::http::raw;
+use crate::app::lifecycle::{Discovery, Paths, read_discovery};
+use crate::platform;
+use http_body_util::{BodyExt, Full};
+use hyper::Request;
+use hyper::body::Bytes;
+use serde_json::Value;
+use std::path::PathBuf;
+use std::time::Duration;
+
+#[derive(Clone)]
+pub struct Client {
+    pub socket: PathBuf,
+    pub read_only: bool,
+    pub discovery: Discovery,
+    pub hello: Value,
+}
+
+pub fn discover() -> Result<Discovery, ClientError> {
+    let root = platform::deployment_root();
+    let paths = Paths::new(&root.path);
+    match read_discovery(&paths) {
+        Some(d) => Ok(d),
+        None => {
+            let lock = paths.manager_lock();
+            let held = platform::lock_held(&lock).unwrap_or(false);
+            if held {
+                Err(ClientError::Connect(format!(
+                    "the deployment lock {} is held but no manager entry is published (starting, exiting or unreachable)",
+                    lock.display()
+                )))
+            } else {
+                Err(ClientError::NotRunning(format!("no manager in deployment {}", root.path.display())))
+            }
+        }
+    }
+}
+
+impl Client {
+    /// Discover and handshake. `expected_project` is verified, never used to pick a manager.
+    pub async fn connect(expected_project: Option<&str>, control: bool) -> Result<Client, ClientError> {
+        let d = discover()?;
+        let socket = if control { d.control_socket.clone() } else { d.read_socket.clone() };
+        let (_, hello) = raw(&socket, "GET", "/v1/hello", None, !control, Duration::from_secs(10))
+            .await
+            .map_err(|e| match e {
+                ClientError::Connect(m) => {
+                    // stale discovery?
+                    let alive = match &d.process_identity {
+                        Some(id) => !matches!(platform::verify(d.pid, id), platform::ProcLookup::Absent),
+                        None => true,
+                    };
+                    if alive {
+                        ClientError::Connect(format!("manager pid {} is alive but its entry is unreachable: {m}", d.pid))
+                    } else {
+                        ClientError::NotRunning(format!("stale discovery record (pid {} gone)", d.pid))
+                    }
+                }
+                other => other,
+            })?;
+        if hello["deployment_id"] != d.deployment_id.as_str() || hello["manager_run_id"] != d.manager_run_id.as_str() {
+            return Err(ClientError::Connect(
+                "manager identity does not match the discovery record (manager restarting?)".into(),
+            ));
+        }
+        if hello["selected_protocol"] != crate::app::PROTOCOL_VERSION {
+            return Err(ClientError::Connect(format!("incompatible protocol {}", hello["selected_protocol"])));
+        }
+        if let Some(p) = expected_project
+            && hello["project_id"] != p
+        {
+            return Err(ClientError::Api {
+                status: 409,
+                code: "conflict".into(),
+                message: format!(
+                    "this deployment's manager runs project '{}', not '{p}'",
+                    hello["project_id"].as_str().unwrap_or("")
+                ),
+                body: Value::Null,
+            });
+        }
+        if control && !hello["capabilities"].as_array().map(|a| a.iter().any(|x| x == "control")).unwrap_or(false) {
+            return Err(ClientError::Api {
+                status: 403,
+                code: "forbidden".into(),
+                message: "no control permission on this manager".into(),
+                body: Value::Null,
+            });
+        }
+        Ok(Client {
+            socket,
+            read_only: !control,
+            discovery: d,
+            hello,
+        })
+    }
+
+    pub async fn get(&self, path: &str) -> Result<Value, ClientError> {
+        raw(&self.socket, "GET", path, None, self.read_only, Duration::from_secs(330))
+            .await
+            .map(|x| x.1)
+    }
+
+    pub async fn post(&self, path: &str, body: &Value) -> Result<(u16, Value), ClientError> {
+        raw(&self.socket, "POST", path, Some(body), self.read_only, Duration::from_secs(60)).await
+    }
+
+    pub async fn delete(&self, path: &str) -> Result<Value, ClientError> {
+        raw(&self.socket, "DELETE", path, None, self.read_only, Duration::from_secs(30))
+            .await
+            .map(|x| x.1)
+    }
+
+    pub fn new_request_id(&self) -> String {
+        format!("{}:{}", self.hello["request_generation"].as_str().unwrap_or("1"), crate::util::random_hex128())
+    }
+
+    pub fn run_id(&self) -> String {
+        self.hello["manager_run_id"].as_str().unwrap_or_default().to_string()
+    }
+
+    /// Stream NDJSON lines from a GET endpoint; calls `f` per parsed frame until it returns false.
+    pub async fn stream(&self, path: &str, mut f: impl FnMut(Value) -> bool) -> Result<(), ClientError> {
+        let stream = tokio::net::UnixStream::connect(&self.socket)
+            .await
+            .map_err(|e| ClientError::Connect(e.to_string()))?;
+        let io = hyper_util::rt::TokioIo::new(stream);
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
+            .await
+            .map_err(|e| ClientError::Connect(e.to_string()))?;
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let mut req = Request::builder().method("GET").uri(format!("http://dw{path}")).header("host", "dw");
+        if self.read_only {
+            req = req.header("x-dw-read-only", "1");
+        }
+        let resp = sender
+            .send_request(req.body(Full::new(Bytes::new())).unwrap())
+            .await
+            .map_err(|e| ClientError::Connect(e.to_string()))?;
+        let status = resp.status().as_u16();
+        let mut body = resp.into_body();
+        let mut buf: Vec<u8> = Vec::new();
+        if status >= 400 {
+            let b = body.collect().await.map(|b| b.to_bytes()).unwrap_or_default();
+            let v: Value = serde_json::from_slice(&b).unwrap_or(Value::Null);
+            return Err(ClientError::Api {
+                status,
+                code: v["error"]["code"].as_str().unwrap_or("error").into(),
+                message: v["error"]["message"].as_str().unwrap_or("").into(),
+                body: v,
+            });
+        }
+        while let Some(fr) = body.frame().await {
+            let fr = fr.map_err(|e| ClientError::Connect(e.to_string()))?;
+            if let Some(d) = fr.data_ref() {
+                buf.extend_from_slice(d);
+                while let Some(pos) = buf.iter().position(|b| *b == b'\n') {
+                    let line: Vec<u8> = buf.drain(..=pos).collect();
+                    if let Ok(v) = serde_json::from_slice::<Value>(&line)
+                        && !f(v)
+                    {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Open a WebSocket to a tool terminal.
+    pub async fn ws(&self, path: &str) -> Result<tokio_tungstenite::WebSocketStream<tokio::net::UnixStream>, ClientError> {
+        let stream = tokio::net::UnixStream::connect(&self.socket)
+            .await
+            .map_err(|e| ClientError::Connect(e.to_string()))?;
+        let mut req = tokio_tungstenite::tungstenite::client::IntoClientRequest::into_client_request(format!("ws://dw{path}"))
+            .map_err(|e| ClientError::Connect(e.to_string()))?;
+        if self.read_only {
+            req.headers_mut().insert("x-dw-read-only", "1".parse().unwrap());
+        }
+        let (ws, _) = tokio_tungstenite::client_async(req, stream)
+            .await
+            .map_err(|e| ClientError::Connect(e.to_string()))?;
+        Ok(ws)
+    }
+}

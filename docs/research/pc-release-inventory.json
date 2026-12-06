@@ -1,0 +1,1776 @@
+{
+  "reviewed_at_date": "2026-12-03",
+  "timezone": "Asia/Shanghai",
+  "scope": "All public GitHub Release records and advertised remote tags at retrieval; no private drafts, deleted releases, or untagged commits.",
+  "repository": "https://github.com/F1bonacc1/process-compose",
+  "source_head": "190d0262d156e3727206cbacce38c03adf409450",
+  "coverage": {
+    "public_releases": 73,
+    "non_prereleases": 70,
+    "prereleases": 3,
+    "empty_bodies": 0,
+    "remote_tags": 79,
+    "local_tags": 79,
+    "local_remote_tag_objects_match": true,
+    "tags_without_public_release": [
+      "v0.10.1",
+      "v0.29.5",
+      "v0.50.0",
+      "v0.65.0",
+      "v0.75.0",
+      "v1.75.0"
+    ],
+    "releases_without_tag": []
+  },
+  "retrieval": {
+    "release_page_1": {
+      "url": "https://api.github.com/repos/F1bonacc1/process-compose/releases?per_page=100&page=1",
+      "http_status": 200,
+      "response_date_utc": "2026-12-03T10:05:48Z",
+      "count": 73,
+      "has_next_link": false,
+      "raw_response_sha256": "0f08b11d7f191932da91920172da8923306d376021a60edcc67800b970a0e7b1"
+    },
+    "release_page_2": {
+      "url": "https://api.github.com/repos/F1bonacc1/process-compose/releases?per_page=100&page=2",
+      "http_status": 200,
+      "count": 0,
+      "raw_response_sha256": "2ba33ca0557f1bb5b7ba88d67f9d0093c7185a36ec51fe2b7bd9372d3e001d6d"
+    },
+    "tags": {
+      "method": "git ls-remote --tags origin",
+      "deduplication": "Exclude peeled ^{} refs when counting tags; retain them for commit identity",
+      "raw_output_sha256": "8fe5791a4c12a5b28359836319a668c1333a2180e214f776568f31f4c9841f7e",
+      "tags_api_attempt": "HTTP 403, unauthenticated rate limit exhausted; remote refs successfully checked instead"
+    }
+  },
+  "releases": [
+    {
+      "id": 424885189,
+      "tag": "v1.124.0",
+      "url": "https://github.com/F1bonacc1/process-compose/releases/tag/v1.124.0",
+      "published_at_utc": "2026-10-26T23:45:18Z",
+      "published_at_shanghai": "2026-10-27T07:45:18+08:00",
+      "updated_at_utc": "2026-10-26T23:45:18Z",
+      "prerelease": false,
+      "body_sha256_utf8": "0026cab1de2865a1842147a891e9fb1c1f57488653147648ce18834548010401",
+      "summary": "扩展模板字段并定位渲染错误，客户端日志可独立配置。修复临时未就绪依赖、无变化更新却重启、调度重载、共享副本配置、日志历史/实时衔接、宽字符与选中目标跳变；namespace JSON 固定为数组，客户端不再循环联网查更新，环境值中的等号得以保留。",
+      "category": "特性、修复与兼容变更",
+      "relevance": "dw首版"
+    },
+    {
+      "id": 371997259,
+      "tag": "v1.122.0",
+      "url": "https://github.com/F1bonacc1/process-compose/releases/tag/v1.122.0",
+      "published_at_utc": "2026-08-17T23:01:55Z",
+      "published_at_shanghai": "2026-08-18T07:01:55+08:00",
+      "updated_at_utc": "2026-08-17T23:01:55Z",
+      "prerelease": false,
+      "body_sha256_utf8": "b769a504aa2facfb0512b59c0044835a8efcac70c9bb364e6597e5283c91ee48",
+      "summary": "加入文件监听重启及多 namespace。修复人工重启误触项目退出、未启动成员无法按组启动、重载扩大目标范围，以及依赖等待中停止/重启导致死锁和孤儿实例；分组失败在 TUI 可见，客户端日志与服务器分离。",
+      "category": "特性与修复",
+      "relevance": "dw首版"
+    },
+    {
+      "id": 352591989,
+      "tag": "v1.120.0",
+      "url": "https://github.com/F1bonacc1/process-compose/releases/tag/v1.120.0",
+      "published_at_utc": "2026-07-11T19:39:10Z",
+      "published_at_shanghai": "2026-07-12T03:39:10+08:00",
+      "updated_at_utc": "2026-07-11T19:39:10Z",
+      "prerelease": false,
+      "body_sha256_utf8": "9e8594f578fb0ed737505ccf5820ff7847cc03a0d10d03537e60678fb5122f52",
+      "summary": "增加主题、跨 namespace 依赖裁剪及选择范围保持、探针调试和交互进程日志能力提示。修复日志标签误解析、初始终端折行及 MCP SSE 的 Host/Origin/认证信任边界；依赖裁剪是 PC 的设计选择，dw 不采用。",
+      "category": "特性、修复与安全修复",
+      "relevance": "dw首版"
+    },
+    {
+      "id": 340380500,
+      "tag": "v1.116.0",
+      "url": "https://github.com/F1bonacc1/process-compose/releases/tag/v1.116.0",
+      "published_at_utc": "2026-06-16T20:05:19Z",
+      "published_at_shanghai": "2026-06-17T04:05:19+08:00",
+      "updated_at_utc": "2026-06-16T20:05:19Z",
+      "prerelease": false,
+      "body_sha256_utf8": "8cfba11270ed03a48625064f6878af3d1dc4cd3c4aa5b0d036d011497414427c",
+      "summary": "加入交互会话按键发送、成功退出码、进程级继承、分组环境变量和 MCP 日志检索/依赖图。修复无人查看的 PTY 堵塞、旧实例就绪污染、日志 WebSocket 背压死锁及继承配置反复重载失败。",
+      "category": "特性与修复",
+      "relevance": "dw首版"
+    },
+    {
+      "id": 316465416,
+      "tag": "v1.110.0",
+      "url": "https://github.com/F1bonacc1/process-compose/releases/tag/v1.110.0",
+      "published_at_utc": "2026-05-01T17:36:26Z",
+      "published_at_shanghai": "2026-05-02T01:36:26+08:00",
+      "updated_at_utc": "2026-05-01T17:36:26Z",
+      "prerelease": false,
+      "body_sha256_utf8": "a5fd08d5f78c18c34fef2e2532bb5a5aebb4d0ecff1f82104d9457e45688ee0e",
+      "summary": "加入活动/静默提醒、状态推送与 monitor、命令面板、启动关键链分析和可选 MCP 控制工具，扩展终端组合键。修复 daemon 混入资源总量、CPU 采样阻塞及 Swagger 与 API 字段大小写不一致。",
+      "category": "特性、修复与接口调整",
+      "relevance": "后续"
+    },
+    {
+      "id": 305094958,
+      "tag": "v1.103.0",
+      "url": "https://github.com/F1bonacc1/process-compose/releases/tag/v1.103.0",
+      "published_at_utc": "2026-04-03T16:32:31Z",
+      "published_at_shanghai": "2026-04-04T00:32:31+08:00",
+      "updated_at_utc": "2026-04-03T16:32:31Z",
+      "prerelease": false,
+      "body_sha256_utf8": "ba92ccc9883c26402fb7043be5eb4a217a6381965acac4e21fec98fef4d22dd5",
+      "summary": "交互终端支持选字复制、应用方向键和焦点帮助；修复 ANSI 格式显示及退出后未回收僵尸进程。",
+      "category": "特性与修复",
+      "relevance": "dw首版"
+    },
+    {
+      "id": 299473465,
+      "tag": "v1.100.0",
+      "url": "https://github.com/F1bonacc1/process-compose/releases/tag/v1.100.0",
+      "published_at_utc": "2026-03-20T15:35:19Z",
+      "published_at_shanghai": "2026-03-20T23:35:19+08:00",
+      "updated_at_utc": "2026-03-20T15:35:19Z",
+      "prerelease": false,
+      "body_sha256_utf8": "404c7d0f24b3df1bb84c5108da7a376db9cdeac305f8af495ff7bc7acfaefb6d",
+      "summary": "加入进程环境文件、无颜色日志、信号操作、自更新和退出原因日志。修复后台管理器尚未就绪即返回、退出编辑未结束、编辑序列化类型及项目运行器并发问题。dw 只采纳符合后台脚本管理边界的能力。",
+      "category": "特性与修复",
+      "relevance": "dw首版"
+    },
+    {
+      "id": 289047611,
+      "tag": "v1.94.0",
+      "url": "https://github.com/F1bonacc1/process-compose/releases/tag/v1.94.0",
+      "published_at_utc": "2026-02-21T21:31:10Z",
+      "published_at_shanghai": "2026-02-22T05:31:10+08:00",
+      "updated_at_utc": "2026-02-21T21:31:32Z",
+      "prerelease": false,
+      "body_sha256_utf8": "f9ae388be1fb64933bcc7c5f2eb62108e67a6eebf9e3a9e90338ce28c5a3ac06",
+      "summary": "加入 REST/WebSocket token 认证、MCP stdio/SSE、关闭模板渲染及 JSON 日志美化；网络接入与控制能力需分开界定，后续 v1.120.0 又补齐 MCP SSE 信任边界。",
+      "category": "特性",
+      "relevance": "后续"
+    },
+    {
+      "id": 281835314,
+      "tag": "v1.90.0",
+      "url": "https://github.com/F1bonacc1/process-compose/releases/tag/v1.90.0",
+      "published_at_utc": "2026-01-31T20:56:54Z",
+      "published_at_shanghai": "2026-02-01T04:56:54+08:00",
+      "updated_at_utc": "2026-01-31T20:56:54Z",
+      "prerelease": false,
+      "body_sha256_utf8": "4b71ad4c8d8f6ec665292ae597e7122964f5a312f964905ad5e52705e1cf88e3",
+      "summary": "加入 CLI/TUI/API 分组启停重启、UDP 与子进程端口识别、交互终端历史滚动；修复连接地址环境变量及 Windows 停止处理。",
+      "category": "特性与修复",
+      "relevance": "dw首版"
+    },
+    {
+      "id": 274003661,
+      "tag": "v1.87.0",
+      "url": "https://github.com/F1bonacc1/process-compose/releases/tag/v1.87.0",
+      "published_at_utc": "2026-01-03T21:42:26Z",
+      "published_at_shanghai": "2026-01-04T05:42:26+08:00",
+      "updated_at_utc": "2026-01-03T21:42:26Z",
+      "prerelease": false,
+      "body_sha256_utf8": "f12016c4f14498fe56e985dd6aa2d27fcb2b48aace92892440a00182adb5ee0f",
+      "summary": "加入多格式依赖图、cron/间隔任务、交互终端鼠标与转义键；修复前台环境变量、go install 版本信息及终端布局。图与调度应分别取舍，定时任务不等于服务自动恢复。",
+      "category": "特性与修复",
+      "relevance": "参考"
+    },
+    {
+      "id": 267901631,
+      "tag": "v1.85.0",
+      "url": "https://github.com/F1bonacc1/process-compose/releases/tag/v1.85.0",
+      "published_at_utc": "2025-12-05T22:56:17Z",
+      "published_at_shanghai": "2025-12-06T06:56:17+08:00",
+      "updated_at_utc": "2025-12-06T00:27:09Z",
+      "prerelease": false,
+      "body_sha256_utf8": "357bd58f56909d5e9c58ad9dcf41d3f4b61a0772d8cbd036062dd2f511079e72",
+      "summary": "首次支持交互进程及返回界面的转义操作，并修复字形、颜色、特殊组合键、初始终端尺寸、shell 结束和输出排空问题。健康检查改用与进程相同的 shell 配置，扩充未知字段的严格/非严格校验，并修复进程克隆及改进递归资源采集性能。",
+      "category": "特性与修复",
+      "relevance": "dw首版"
+    },
+    {
+      "id": 262702229,
+      "tag": "v1.78.0",
+      "url": "https://github.com/F1bonacc1/process-compose/releases/tag/v1.78.0",
+      "published_at_utc": "2025-11-15T21:05:19Z",
+      "published_at_shanghai": "2025-11-16T05:05:19+08:00",
+      "updated_at_utc": "2025-11-15T21:05:19Z",
+      "prerelease": false,
+      "body_sha256_utf8": "a9c45ff6a2cd27a3a09c03a75f37acceb31e68bdc3661862618221e496b23aa9",
+      "summary": "新增 Wayland 剪贴板支持和 go install 安装方式；修复环境变量优先级、进程日志分页、分组日志中的空名称，并使客户端遵循 PC_LOG_LEVEL。",
+      "category": "特性与修复",
+      "relevance": "dw首版"
+    },
+    {
+      "id": 260070612,
+      "tag": "v1.76.1",
+      "url": "https://github.com/F1bonacc1/process-compose/releases/tag/v1.76.1",
+      "published_at_utc": "2025-11-05T22:14:27Z",
+      "published_at_shanghai": "2025-11-06T06:14:27+08:00",
+      "updated_at_utc": "2025-11-05T22:14:27Z",
+      "prerelease": false,
+      "body_sha256_utf8": "cdc8d3dd7b46abd1b9e646cfe3d7abbd7bb7b55f1baa8d6caf41f965e0854614",
+      "summary": "修复 v1.76.0 引入的进程健康状态处理回归，具体涉及 readiness 健康状态赋值。该版本是前一版本探针处理变更的纠正，不能把此历史回归写成当前仍存在的缺陷。",
+      "category": "回归修复",
+      "relevance": "dw首版"
+    },
+    {
+      "id": 259686614,
+      "tag": "v1.76.0",
+      "url": "https://github.com/F1bonacc1/process-compose/releases/tag/v1.76.0",
+      "published_at_utc": "2025-11-04T20:16:52Z",
+      "published_at_shanghai": "2025-11-05T04:16:52+08:00",
+      "updated_at_utc": "2025-11-04T20:16:52Z",
+      "prerelease": false,
+      "body_sha256_utf8": "9809108654a5cf3b3839fd66c1791b1fce3ff6809374f3b67083996913ea86fb",
+      "summary": "增加项目级严格校验模式，修复退出期间并发访问运行进程集合和主题参数缺失处理，使失败探针能够触发重启策略。此版本对健康状态的处理随后在 v1.76.1 修复了回归。",
+      "category": "特性与修复",
+      "relevance": "dw首版"
+    },
+    {
+      "id": 248727067,
+      "tag": "v1.75.2",
+      "url": "https://github.com/F1bonacc1/process-compose/releases/tag/v1.75.2",
+      "published_at_utc": "2025-09-19T21:15:19Z",
+      "published_at_shanghai": "2025-09-20T05:15:19+08:00",
+      "updated_at_utc": "2025-09-19T21:15:19Z",
+      "prerelease": false,
+      "body_sha256_utf8": "7b6d23a44addf8ccfc2c5d052cf0f675e2d7c04574faef96c0f7b044aed73092",
+      "summary": "修复关闭过程中的状态展示，使 TUI 能显示正在终止的进程，而非在长时间退出期间缺少可见状态。",
+      "category": "修复",
+      "relevance": "dw首版"
+    },
+    {
+      "id": 246995124,
+      "tag": "v1.75.1",
+      "url": "https://github.com/F1bonacc1/process-compose/releases/tag/v1.75.1",
+      "published_at_utc": "2025-09-13T13:52:48Z",
+      "published_at_shanghai": "2025-09-13T21:52:48+08:00",
+      "updated_at_utc": "2025-09-13T13:52:48Z",
+      "prerelease": false,
+      "body_sha256_utf8": "a1be4eb7f161ce790cd1c9f0ec9e012726bb6e0ddd0a72a1a337c437a05343e5",
+      "summary": "加入 recipes、envsubst 环境展开及通过环境变量启用/禁用进程；修复停止超时后向进程组发送 SIGKILL、非 TTY 错误处理、关闭未打开 WebSocket 的 panic，以及日志就绪等待与跳过退出的处理。还限制提示消息的并发处理，避免同时存在多个提示协程。",
+      "category": "特性与修复",
+      "relevance": "dw首版"
+    },
+    {
+      "id": 238781229,
+      "tag": "v1.73.0",
+      "url": "https://github.com/F1bonacc1/process-compose/releases/tag/v1.73.0",
+      "published_at_utc": "2025-08-09T16:00:49Z",
+      "published_at_shanghai": "2025-08-10T00:00:49+08:00",
+      "updated_at_utc": "2025-08-09T16:00:49Z",
+      "prerelease": false,
+      "body_sha256_utf8": "2165d1d0ec48ef0eeb35e8245dc26af3e91cfe73b4a640d083266576c61a50af",
+      "summary": "增加项目名称、按状态着色、HTTP 探针请求头、可配置日志级别和环境模板；资源采集默认使用较低开销模式并允许显式启用更精确采集。修复永远无法就绪的依赖导致下游无限等待、逆序关闭遗漏依赖，以及 up 未暴露独立资源刷新频率的问题。",
+      "category": "特性与修复",
+      "relevance": "dw首版"
+    },
+    {
+      "id": 217788492,
+      "tag": "v1.64.1",
+      "url": "https://github.com/F1bonacc1/process-compose/releases/tag/v1.64.1",
+      "published_at_utc": "2025-05-10T16:32:14Z",
+      "published_at_shanghai": "2025-05-11T00:32:14+08:00",
+      "updated_at_utc": "2025-05-10T16:32:14Z",
+      "prerelease": false,
+      "body_sha256_utf8": "ba6841173d41c56d288aa316639cec900e125d13630a89befba5e6012e4d8f08",
+      "summary": "增加不启动项目的 dry-run 配置校验及独立于状态表刷新的资源刷新频率。修复递归进程资源监控造成的 TUI 性能回退，表明增强观测不能牺牲控制与状态界面的响应。",
+      "category": "特性与性能修复",
+      "relevance": "dw首版"
+    },
+    {
+      "id": 216606087,
+      "tag": "v1.63.0",
+      "url": "https://github.com/F1bonacc1/process-compose/releases/tag/v1.63.0",
+      "published_at_utc": "2025-05-05T21:11:55Z",
+      "published_at_shanghai": "2025-05-06T05:11:55+08:00",
+      "updated_at_utc": "2025-05-05T21:11:55Z",
+      "prerelease": false,
+      "body_sha256_utf8": "52421ae10c417e320c5f14e5d03e9f42195e2b3cbfa5631b1c5278f777e04c00",
+      "summary": "增加项目就绪查询/等待、就绪后脱离 TUI、分组日志、日志缓冲清理、探针环境与调试输出、递归 CPU/内存采集和配置 Schema；以新增 is_disabled 字段绕过原 disabled 无法被 false 覆盖的问题。修复重复加载项目、IsRunning 状态序列化、设置文件错误处理和退出响应；脱离界面的提示不再误称关闭项目。",
+      "category": "特性与修复",
+      "relevance": "dw首版"
+    },
+    {
+      "id": 191935262,
+      "tag": "v1.46.0",
+      "url": "https://github.com/F1bonacc1/process-compose/releases/tag/v1.46.0",
+      "published_at_utc": "2024-12-20T22:22:48Z",
+      "published_at_shanghai": "2024-12-21T06:22:48+08:00",
+      "updated_at_utc": "2024-12-21T12:51:58Z",
+      "prerelease": false,
+      "body_sha256_utf8": "79ac21f365b491821adecce4a6f0ca77f2eaae7c2daf30d041e55fea6880c89a",
+      "summary": "增加 TUI 脱离/重新连接、多进程日志跟随、相对继承文件位置的工作目录、稳定进程颜色和命令生成环境变量。修复 process_started 依赖被跳过时关闭卡住、空 processes 配置崩溃，以及项目更新忽略 PC_CONFIG_FILES。",
+      "category": "特性与修复",
+      "relevance": "dw首版"
+    },
+    {
+      "id": 184583383,
+      "tag": "v1.40.1",
+      "url": "https://github.com/F1bonacc1/process-compose/releases/tag/v1.40.1",
+      "published_at_utc": "2024-11-10T22:58:44Z",
+      "published_at_shanghai": "2024-11-11T06:58:44+08:00",
+      "updated_at_utc": "2024-11-10T22:58:44Z",
+      "prerelease": false,
+      "body_sha256_utf8": "515afdce4fe4b1252493e21c47ee0667564db94b0b84536b756850aa0ff25618",
+      "summary": "通过跟踪已结束进程，修复进程过快退出时，对被跳过进程给出错误原因的问题。",
+      "category": "修复",
+      "relevance": "dw首版"
+    },
+    {
+      "id": 184520273,
+      "tag": "v1.40.0",
+      "url": "https://github.com/F1bonacc1/process-compose/releases/tag/v1.40.0",
+      "published_at_utc": "2024-11-09T17:25:27Z",
+      "published_at_shanghai": "2024-11-10T01:25:27+08:00",
+      "updated_at_utc": "2024-11-10T22:57:58Z",
+      "prerelease": false,
+      "body_sha256_utf8": "32bff8d1260ab03f8dd6cae7825ef96bc9b9df678002f64c4391eb22872ff873",
+      "summary": "增加单进程状态查询、配置继承、显式启动禁用进程及可配置 daemon 启动超时。修复非严格模式漏检依赖、daemon 处于启动中时 down 卡住、停止已被杀死 daemon 的竞态，以及重启等待期间收到 stop 后仍再次启动的问题。",
+      "category": "特性与修复",
+      "relevance": "dw首版"
+    },
+    {
+      "id": 178434077,
+      "tag": "v1.34.0",
+      "url": "https://github.com/F1bonacc1/process-compose/releases/tag/v1.34.0",
+      "published_at_utc": "2024-10-04T15:28:47Z",
+      "published_at_shanghai": "2024-10-04T23:28:47+08:00",
+      "updated_at_utc": "2024-10-04T15:28:47Z",
+      "prerelease": false,
+      "body_sha256_utf8": "b37ec9f97ccc383ae19e1a544673136d71eaf345ffb138a68a59e093c90722fc",
+      "summary": "增加进程在线编辑、项目配置重载、OpenAPI 3、IPv6 端口信息、TUI CPU/汇总资源和帮助面板执行操作。修复重载启动原本禁用进程、重载解析失败导致退出、SIGHUP 退出处理，以及不必要的提权密码提示。",
+      "category": "特性与修复",
+      "relevance": "后续"
+    },
+    {
+      "id": 175093695,
+      "tag": "v1.27.0",
+      "url": "https://github.com/F1bonacc1/process-compose/releases/tag/v1.27.0",
+      "published_at_utc": "2024-09-14T21:04:16Z",
+      "published_at_shanghai": "2024-09-15T05:04:16+08:00",
+      "updated_at_utc": "2024-09-14T21:04:16Z",
+      "prerelease": false,
+      "body_sha256_utf8": "9c359b5eba6e54b11ed34cf284163c9bd8543b2d2ff8acf553b43790d4e34d28",
+      "summary": "增加停止超时后的强制终止、后台执行长时间停止并显示进度、项目在线更新和 ls 简写。修复进程与日志竞态导致丢行、短生命周期项目或禁用任务造成 TUI 退出挂起，并改进初始选中对象。",
+      "category": "特性与修复",
+      "relevance": "dw首版"
+    },
+    {
+      "id": 171541791,
+      "tag": "v1.24.2",
+      "url": "https://github.com/F1bonacc1/process-compose/releases/tag/v1.24.2",
+      "published_at_utc": "2024-08-22T19:11:52Z",
+      "published_at_shanghai": "2024-08-23T03:11:52+08:00",
+      "updated_at_utc": "2024-08-22T19:11:52Z",
+      "prerelease": false,
+      "body_sha256_utf8": "d80f1e837aad586403ad8a586da05091a33a8f43132bf352334b2dc82fa37a58",
+      "summary": "修复单字符快捷键与命令输入模式冲突；进程信号发送改用 os.Process.Signal。",
+      "category": "修复",
+      "relevance": "dw首版"
+    },
+    {
+      "id": 170728553,
+      "tag": "v1.24.0",
+      "url": "https://github.com/F1bonacc1/process-compose/releases/tag/v1.24.0",
+      "published_at_utc": "2024-08-17T19:43:08Z",
+      "published_at_shanghai": "2024-08-18T03:43:08+08:00",
+      "updated_at_utc": "2024-08-17T19:43:08Z",
+      "prerelease": false,
+      "body_sha256_utf8": "19e7d45f38cf47df740d80338951119828384339a880c4ed0b91a9cb169f9d20",
+      "summary": "增加后台运行、无 TUI 配置、多环境文件、日志清屏/位置标记和跳过进程时退出的选项，并在后台启动前校验配置。修复创建 Unix socket 前未检查占用的问题，避免移除仍在使用的控制入口。",
+      "category": "特性与修复",
+      "relevance": "dw首版"
+    },
+    {
+      "id": 169623408,
+      "tag": "v1.18.0",
+      "url": "https://github.com/F1bonacc1/process-compose/releases/tag/v1.18.0",
+      "published_at_utc": "2024-08-10T12:06:27Z",
+      "published_at_shanghai": "2024-08-10T20:06:27+08:00",
+      "updated_at_utc": "2024-08-10T12:22:58Z",
+      "prerelease": false,
+      "body_sha256_utf8": "980537f681494447ac0a5518f87ea89196f14522e0628e361bfb3fab107d5337",
+      "summary": "增加即使所有进程停止仍保持项目运行、全屏/隐藏禁用项、HTTP 探针端口模板和更完整 CLI 文档；改进停止失败原因及批量停止，单目标失败不立即终止全部。批量停止 API 从名称列表改为逐目标结果映射，区分已停止与不存在，并修复缺失的状态提示。",
+      "category": "特性、修复与接口变更",
+      "relevance": "dw首版"
+    },
+    {
+      "id": 167211303,
+      "tag": "v1.9.0",
+      "url": "https://github.com/F1bonacc1/process-compose/releases/tag/v1.9.0",
+      "published_at_utc": "2024-07-25T21:28:17Z",
+      "published_at_shanghai": "2024-07-26T05:28:17+08:00",
+      "updated_at_utc": "2024-07-25T21:28:17Z",
+      "prerelease": false,
+      "body_sha256_utf8": "d2fb5899758c3d3efed72ffdb0a826ed15344281231d8e2b25c3b5afd61fc459",
+      "summary": "增加内存监控、sudo 进程、禁用 .env 加载，并允许就绪依赖跨越上游重启继续等待。修复管理器关闭竞态和高输出进程的远程日志通道竞态。",
+      "category": "特性与修复",
+      "relevance": "dw首版"
+    },
+    {
+      "id": 156336360,
+      "tag": "v1.6.1",
+      "url": "https://github.com/F1bonacc1/process-compose/releases/tag/v1.6.1",
+      "published_at_utc": "2024-05-17T21:20:02Z",
+      "published_at_shanghai": "2024-05-18T05:20:02+08:00",
+      "updated_at_utc": "2024-05-17T21:20:02Z",
+      "prerelease": false,
+      "body_sha256_utf8": "a3c938385485b0995ca9f69ffc17e524eb1a660462ee043627efed3d322d9f23",
+      "summary": "增加环境变量自动展开的转义或禁用方式，以及更灵活的 TUI 刷新间隔表达。修复点击 TUI 边框导致崩溃。",
+      "category": "特性与修复",
+      "relevance": "dw首版"
+    },
+    {
+      "id": 154478287,
+      "tag": "v1.5.0",
+      "url": "https://github.com/F1bonacc1/process-compose/releases/tag/v1.5.0",
+      "published_at_utc": "2024-05-06T21:30:03Z",
+      "published_at_shanghai": "2024-05-07T05:30:03+08:00",
+      "updated_at_utc": "2024-05-06T21:30:03Z",
+      "prerelease": false,
+      "body_sha256_utf8": "d111ac6f302d6f7df31c98a125351d3720bc362e90acf04dfea3bb2b9803ab35",
+      "summary": "增加日志就绪依赖、列表 wide/JSON 输出及供不可变环境使用的 read-only 模式；该模式不应误读为控制面授权只读。修复搜索取消、无界面模式加载设置的问题，并允许显式空值或 false 清除禁用 TUI 的环境开关。",
+      "category": "特性与修复",
+      "relevance": "dw首版"
+    },
+    {
+      "id": 150070216,
+      "tag": "v1.2.0",
+      "url": "https://github.com/F1bonacc1/process-compose/releases/tag/v1.2.0",
+      "published_at_utc": "2024-04-06T22:13:36Z",
+      "published_at_shanghai": "2024-04-07T06:13:36+08:00",
+      "updated_at_utc": "2024-04-06T22:13:36Z",
+      "prerelease": false,
+      "body_sha256_utf8": "5a0472f66f4a1f75424f03f73779a0c9b8a3c38bdb4a0917d024f6514122bccd",
+      "summary": "增加单字符快捷键、禁用依赖校验，以及 HTTP/WebSocket 使用 Unix domain socket 的支持。修复 liveness 逻辑与文档不一致、Windows 主题加载和带域用户名的日志路径问题，并让搜索选中首个匹配对象。",
+      "category": "特性与修复",
+      "relevance": "dw首版"
+    },
+    {
+      "id": 148064535,
+      "tag": "v1.0.1",
+      "url": "https://github.com/F1bonacc1/process-compose/releases/tag/v1.0.1",
+      "published_at_utc": "2024-03-24T00:29:47Z",
+      "published_at_shanghai": "2024-03-24T08:29:47+08:00",
+      "updated_at_utc": "2024-03-24T00:29:47Z",
+      "prerelease": false,
+      "body_sha256_utf8": "1c8baa0d46ecc892813a68e2502be51748e59982f723b2969ab32f945d4694fc",
+      "summary": "新增浅色主题，修复主题选择回退、自定义样式保存和白色背景主题支持。",
+      "category": "特性与修复",
+      "relevance": "后续"
+    },
+    {
+      "id": 148049673,
+      "tag": "v1.0.0",
+      "url": "https://github.com/F1bonacc1/process-compose/releases/tag/v1.0.0",
+      "published_at_utc": "2024-03-23T15:55:11Z",
+      "published_at_shanghai": "2024-03-23T23:55:11+08:00",
+      "updated_at_utc": "2024-03-23T15:55:11Z",
+      "prerelease": false,
+      "body_sha256_utf8": "8b0e8f6c0aae2e5cc08d82287abb4e976c4e7a1a67d5f60d6cb45c8a79321e54",
+      "summary": "增加主题与显示设置持久化、全屏切换、临时进入后台 shell、逆依赖关闭和列表/日志焦点切换，退出搜索后保留选择。修复人工停止后仍自动重启，以及 process_started 条件未真正等待依赖启动；加强依赖合法性校验。",
+      "category": "特性与修复",
+      "relevance": "dw首版"
+    },
+    {
+      "id": 144509878,
+      "tag": "v0.88.0",
+      "url": "https://github.com/F1bonacc1/process-compose/releases/tag/v0.88.0",
+      "published_at_utc": "2024-03-02T20:02:14Z",
+      "published_at_shanghai": "2024-03-03T04:02:14+08:00",
+      "updated_at_utc": "2024-03-02T20:02:14Z",
+      "prerelease": false,
+      "body_sha256_utf8": "896c3301f2ae37f5fc570d0a9ab7d9236825779c59b3f69e0f6d78b201891dd4",
+      "summary": "引入仅输出方向的初期 PTY 支持，改善进程搜索/筛选，并允许编译时定制 TUI 品牌。不能将该版本的 PTY 能力描述为完整交互输入。",
+      "category": "特性",
+      "relevance": "参考"
+    },
+    {
+      "id": 141091663,
+      "tag": "v0.85.0",
+      "url": "https://github.com/F1bonacc1/process-compose/releases/tag/v0.85.0",
+      "published_at_utc": "2024-02-09T17:41:08Z",
+      "published_at_shanghai": "2024-02-10T01:41:08+08:00",
+      "updated_at_utc": "2024-02-09T17:41:42Z",
+      "prerelease": false,
+      "body_sha256_utf8": "547bf6e6cd495ad08fcc22a63588a384bb55e583ab4d6b688f10602f960ef0e2",
+      "summary": "增加快捷键帮助和按名称过滤服务，可切换隐藏禁用项；少量服务时列表自动收缩，为日志留出空间。",
+      "category": "特性",
+      "relevance": "dw首版"
+    },
+    {
+      "id": 138831365,
+      "tag": "v0.81.4",
+      "url": "https://github.com/F1bonacc1/process-compose/releases/tag/v0.81.4",
+      "published_at_utc": "2024-01-28T21:20:21Z",
+      "published_at_shanghai": "2024-01-29T05:20:21+08:00",
+      "updated_at_utc": "2024-01-28T21:20:21Z",
+      "prerelease": false,
+      "body_sha256_utf8": "8b57eebdfa7830274c684258c6e8b1d1b9dc430409dd07eb9352c9d9488162d4",
+      "summary": "增加全部进程退出后保留 TUI 的选项，改善空值显示。修复超长日志行导致输出停滞，并将致命错误送到 stderr。",
+      "category": "特性与修复",
+      "relevance": "dw首版"
+    },
+    {
+      "id": 136961277,
+      "tag": "v0.80.0",
+      "url": "https://github.com/F1bonacc1/process-compose/releases/tag/v0.80.0",
+      "published_at_utc": "2024-01-13T23:49:03Z",
+      "published_at_shanghai": "2024-01-14T07:49:03+08:00",
+      "updated_at_utc": "2024-01-17T21:38:09Z",
+      "prerelease": false,
+      "body_sha256_utf8": "6c12a13f6a6963301c02f257e4d3f8b74dedb2c3a6971bbd12fa1ad0d077aa2a",
+      "summary": "增加 TUI namespace 选择、状态图标和关闭 HTTP 服务的选项；修复状态竞态及搜索显示。Wayland 复制限制和无界面日志噪声也得到处理。",
+      "category": "特性与修复",
+      "relevance": "dw首版"
+    },
+    {
+      "id": 136038182,
+      "tag": "v0.77.8",
+      "url": "https://github.com/F1bonacc1/process-compose/releases/tag/v0.77.8",
+      "published_at_utc": "2024-01-06T00:26:47Z",
+      "published_at_shanghai": "2024-01-06T08:26:47+08:00",
+      "updated_at_utc": "2024-01-06T00:27:24Z",
+      "prerelease": false,
+      "body_sha256_utf8": "5eda20081cc702d562ff9d744cc680fb88a8524c360c5e573b0e06101bdeacbe",
+      "summary": "修复按进程清单启动时未保留完整进程集合的问题，并修复命令模板渲染。",
+      "category": "修复",
+      "relevance": "dw首版"
+    },
+    {
+      "id": 134102724,
+      "tag": "v0.77.6",
+      "url": "https://github.com/F1bonacc1/process-compose/releases/tag/v0.77.6",
+      "published_at_utc": "2023-12-15T14:32:24Z",
+      "published_at_shanghai": "2023-12-15T22:32:24+08:00",
+      "updated_at_utc": "2023-12-15T14:32:24Z",
+      "prerelease": false,
+      "body_sha256_utf8": "eeb5ec7aac654892e757a9db130897bb1a227074b202c0bac533966ec15908dd",
+      "summary": "修复命令模板渲染；配置文件缺失时增加直接错误提示，避免用户只能查内部日志。",
+      "category": "修复",
+      "relevance": "dw首版"
+    },
+    {
+      "id": 133232748,
+      "tag": "v0.77.4",
+      "url": "https://github.com/F1bonacc1/process-compose/releases/tag/v0.77.4",
+      "published_at_utc": "2023-12-08T21:37:51Z",
+      "published_at_shanghai": "2023-12-09T05:37:51+08:00",
+      "updated_at_utc": "2023-12-08T21:37:51Z",
+      "prerelease": false,
+      "body_sha256_utf8": "120385bb582b143dd78c368e837f864e89e39f4de0f5c6ef310b678ca1741e99",
+      "summary": "增加前台进程及项目内存信息查询。修复 readiness 探针 goroutine 泄漏和失败时传递依赖跳过问题；前台业务托管不属于 dw 当前范围。",
+      "category": "特性与修复",
+      "relevance": "参考"
+    },
+    {
+      "id": 130161738,
+      "tag": "v0.75.1",
+      "url": "https://github.com/F1bonacc1/process-compose/releases/tag/v0.75.1",
+      "published_at_utc": "2023-11-18T23:55:34Z",
+      "published_at_shanghai": "2023-11-19T07:55:34+08:00",
+      "updated_at_utc": "2023-11-18T23:58:02Z",
+      "prerelease": false,
+      "body_sha256_utf8": "95527b0c8d557515c04ee4d58cefa7974a152e2848dfd8911bbf92307f970570",
+      "summary": "增加全局/局部变量、Go 模板、严格校验、服务描述和项目状态查询，支持直接执行程序以及依赖在后台时连接主程序输入输出。日志可按行刷出，配置接入和执行边界更加明确。",
+      "category": "特性",
+      "relevance": "dw首版"
+    },
+    {
+      "id": 123404807,
+      "tag": "v0.69.0",
+      "url": "https://github.com/F1bonacc1/process-compose/releases/tag/v0.69.0",
+      "published_at_utc": "2023-10-02T22:25:32Z",
+      "published_at_shanghai": "2023-10-03T06:25:32+08:00",
+      "updated_at_utc": "2023-10-02T22:25:32Z",
+      "prerelease": false,
+      "body_sha256_utf8": "d81c5d1386cd3dfd687344c07eabc55b0fb5c00c12541d03d81a131d672fc165",
+      "summary": "增加远程关闭项目、日志轮转/压缩/配置，以及 CLI 指定排序列和正反序。dw 可借鉴排序与日志体验，不能将关闭项目等同于单纯断开界面。",
+      "category": "特性",
+      "relevance": "参考"
+    },
+    {
+      "id": 121457504,
+      "tag": "v0.65.1",
+      "url": "https://github.com/F1bonacc1/process-compose/releases/tag/v0.65.1",
+      "published_at_utc": "2023-09-17T19:34:00Z",
+      "published_at_shanghai": "2023-09-18T03:34:00+08:00",
+      "updated_at_utc": "2023-09-17T21:17:12Z",
+      "prerelease": false,
+      "body_sha256_utf8": "b1a16b5b3200b421d9e0e2d40deab10aaffb906e174202571ac16da43cedffd0",
+      "summary": "支持设置 TUI 刷新频率、隐藏禁用进程和仅运行选定 namespace；修复状态竞态。未设置 USER 或日志目录不存在的环境也可正常启动。",
+      "category": "特性与修复",
+      "relevance": "dw首版"
+    },
+    {
+      "id": 113165701,
+      "tag": "v0.60.0",
+      "url": "https://github.com/F1bonacc1/process-compose/releases/tag/v0.60.0",
+      "published_at_utc": "2023-07-21T22:21:22Z",
+      "published_at_shanghai": "2023-07-22T06:21:22+08:00",
+      "updated_at_utc": "2023-07-21T22:22:37Z",
+      "prerelease": false,
+      "body_sha256_utf8": "ba07e0526b35632f2bc6710838f15021116f79ec56c0031b01f53092fd7fc3ee",
+      "summary": "增加副本与动态扩缩容、端口查看、批量停止、父进程停止选项和指定进程结束后退出项目。补充依赖环检查、探针工作目录，修复端口冲突、CLI 失败返回码、重启竞态及日志特殊字符显示。",
+      "category": "特性与修复",
+      "relevance": "参考"
+    },
+    {
+      "id": 111696357,
+      "tag": "v0.55.0",
+      "url": "https://github.com/F1bonacc1/process-compose/releases/tag/v0.55.0",
+      "published_at_utc": "2023-07-10T21:21:22Z",
+      "published_at_shanghai": "2023-07-11T05:21:22+08:00",
+      "updated_at_utc": "2023-07-10T21:37:39Z",
+      "prerelease": true,
+      "body_sha256_utf8": "c4c13aed91ea02af60308babeeb890463671d0b1b2ec278a644ba57495e8b9ce",
+      "summary": "预发布验证副本与动态扩缩容、端口查看、依赖环检查，以及 CLI 错误提示和非零返回码；不能把预发布等同于正式版本承诺。",
+      "category": "预发布特性",
+      "relevance": "参考"
+    },
+    {
+      "id": 108914060,
+      "tag": "v0.51.4",
+      "url": "https://github.com/F1bonacc1/process-compose/releases/tag/v0.51.4",
+      "published_at_utc": "2023-06-16T18:27:44Z",
+      "published_at_shanghai": "2023-06-17T02:27:44+08:00",
+      "updated_at_utc": "2023-06-16T18:27:44Z",
+      "prerelease": false,
+      "body_sha256_utf8": "17cf650618f1f7eb63cf7f7972548039350ac5d750f1d2532bcb48ca04b67f41",
+      "summary": "单进程日志文件改为进程启动时创建，允许先由准备步骤建立目录。修复关闭客户端 TUI 时误提示将停业务，以及关闭管理器时的少见崩溃。",
+      "category": "特性与修复",
+      "relevance": "dw首版"
+    },
+    {
+      "id": 108119764,
+      "tag": "v0.51.0",
+      "url": "https://github.com/F1bonacc1/process-compose/releases/tag/v0.51.0",
+      "published_at_utc": "2023-06-10T22:12:27Z",
+      "published_at_shanghai": "2023-06-11T06:12:27+08:00",
+      "updated_at_utc": "2023-06-10T22:21:18Z",
+      "prerelease": false,
+      "body_sha256_utf8": "9bd9b75e95a95767b8637ab3458429a3bfb6331317e3841903e9a6c283b6ff42",
+      "summary": "客户端可通过 attach 使用与服务器相同的 TUI；增加 namespace 和进程表列排序。",
+      "category": "特性",
+      "relevance": "dw首版"
+    },
+    {
+      "id": 102812733,
+      "tag": "v0.45.0",
+      "url": "https://github.com/F1bonacc1/process-compose/releases/tag/v0.45.0",
+      "published_at_utc": "2023-06-10T21:56:35Z",
+      "published_at_shanghai": "2023-06-11T05:56:35+08:00",
+      "updated_at_utc": "2023-06-10T21:56:35Z",
+      "prerelease": false,
+      "body_sha256_utf8": "18e3ef11cf3f334c20f7f79308e4e43cd7b19a35c566ed4d2c93ceac94a7c09f",
+      "summary": "增加日志正则搜索及上/下一个匹配，进入选择模式时保持当前阅读位置，并改善日志处理性能。",
+      "category": "特性",
+      "relevance": "dw首版"
+    },
+    {
+      "id": 93860616,
+      "tag": "v0.43.1",
+      "url": "https://github.com/F1bonacc1/process-compose/releases/tag/v0.43.1",
+      "published_at_utc": "2023-05-12T16:28:33Z",
+      "published_at_shanghai": "2023-05-13T00:28:33+08:00",
+      "updated_at_utc": "2023-05-12T16:28:33Z",
+      "prerelease": false,
+      "body_sha256_utf8": "b917ee9330679cd2ed59558ccf8fbc45b6dcb6a808976a77864bab23682a28df",
+      "summary": "支持通过环境设置端口、TUI 和配置路径，客户端可持续读取单进程日志。修复客户端与服务器共用内部日志文件的问题。",
+      "category": "特性与修复",
+      "relevance": "dw首版"
+    },
+    {
+      "id": 92960468,
+      "tag": "v0.40.2",
+      "url": "https://github.com/F1bonacc1/process-compose/releases/tag/v0.40.2",
+      "published_at_utc": "2023-02-19T20:03:48Z",
+      "published_at_shanghai": "2023-02-20T04:03:48+08:00",
+      "updated_at_utc": "2023-02-19T20:03:48Z",
+      "prerelease": false,
+      "body_sha256_utf8": "f6569314e8c61fcb47c7c6f3b7069a2b226d6b71b0e5b072c3246a9205798d16",
+      "summary": "正文仅有依赖维护，没有可提炼的独立用户功能或行为修复。",
+      "category": "维护",
+      "relevance": "无直接影响"
+    },
+    {
+      "id": 90897631,
+      "tag": "v0.40.1",
+      "url": "https://github.com/F1bonacc1/process-compose/releases/tag/v0.40.1",
+      "published_at_utc": "2023-01-31T21:40:48Z",
+      "published_at_shanghai": "2023-02-01T05:40:48+08:00",
+      "updated_at_utc": "2023-01-31T21:40:48Z",
+      "prerelease": false,
+      "body_sha256_utf8": "a1a57d705935e54ba7f157b0ec650a46c3367e2e09a082c036a7b6d32396db69",
+      "summary": "修复收到 SIGTERM 后未等待进程真正结束的问题；退出结果需要以清理完成为依据。",
+      "category": "修复",
+      "relevance": "dw首版"
+    },
+    {
+      "id": 89850995,
+      "tag": "v0.40.0",
+      "url": "https://github.com/F1bonacc1/process-compose/releases/tag/v0.40.0",
+      "published_at_utc": "2023-01-22T20:27:13Z",
+      "published_at_shanghai": "2023-01-23T04:27:13+08:00",
+      "updated_at_utc": "2023-01-22T20:27:13Z",
+      "prerelease": false,
+      "body_sha256_utf8": "13963269020a429832ad47dc5fc6a2dfa72758489ded300feac5c7388386ff73",
+      "summary": "支持显式指定并合并多个配置文件，形成基础配置与覆盖配置的接入方式。",
+      "category": "特性",
+      "relevance": "dw首版"
+    },
+    {
+      "id": 88210004,
+      "tag": "v0.29.7",
+      "url": "https://github.com/F1bonacc1/process-compose/releases/tag/v0.29.7",
+      "published_at_utc": "2023-01-07T14:25:30Z",
+      "published_at_shanghai": "2023-01-07T22:25:30+08:00",
+      "updated_at_utc": "2023-01-07T14:25:30Z",
+      "prerelease": false,
+      "body_sha256_utf8": "8fb48d05ecc81b8f12a4af50e15f614b35a6fbc713d0bbfc7f54c2e1c0cc0632",
+      "summary": "修复合并日志的并发竞态及 TUI 模式终止信号处理，增加 SIGHUP 支持。",
+      "category": "修复",
+      "relevance": "dw首版"
+    },
+    {
+      "id": 88061485,
+      "tag": "v0.29.4",
+      "url": "https://github.com/F1bonacc1/process-compose/releases/tag/v0.29.4",
+      "published_at_utc": "2023-01-05T20:55:19Z",
+      "published_at_shanghai": "2023-01-06T04:55:19+08:00",
+      "updated_at_utc": "2023-01-05T20:55:19Z",
+      "prerelease": false,
+      "body_sha256_utf8": "1699c51f1cf4c9875c72d1f7b42421eacbfaa7ae562c9b34cf50d260a9d154f3",
+      "summary": "改进 YAML 解析错误输出并提示此前被忽略的配置拼写错误；增加配置/日志路径查询和版本构建信息。",
+      "category": "特性与修复",
+      "relevance": "dw首版"
+    },
+    {
+      "id": 86379196,
+      "tag": "v0.29.1",
+      "url": "https://github.com/F1bonacc1/process-compose/releases/tag/v0.29.1",
+      "published_at_utc": "2022-12-17T00:13:17Z",
+      "published_at_shanghai": "2022-12-17T08:13:17+08:00",
+      "updated_at_utc": "2022-12-17T00:13:17Z",
+      "prerelease": false,
+      "body_sha256_utf8": "5f2476fd48d100143e09632815c8f9eee780c8cae741717d26a6a97537173aa4",
+      "summary": "明确 Unix/macOS 默认使用 Bash，允许在配置中指定 shell，并使用专用环境变量避免继承用户 SHELL 带来的歧义。",
+      "category": "行为调整",
+      "relevance": "dw首版"
+    },
+    {
+      "id": 85484968,
+      "tag": "v0.29.0",
+      "url": "https://github.com/F1bonacc1/process-compose/releases/tag/v0.29.0",
+      "published_at_utc": "2022-12-08T21:08:47Z",
+      "published_at_shanghai": "2022-12-09T05:08:47+08:00",
+      "updated_at_utc": "2022-12-08T21:08:47Z",
+      "prerelease": false,
+      "body_sha256_utf8": "28a9d7b32bfb3cd893a30fc234858509b5e32bd0a7e4a1f02c82bce19bd7e075",
+      "summary": "增加日志文本选择与复制；修复调整日志或进程区域大小后对话框无法显示的问题。",
+      "category": "特性与修复",
+      "relevance": "后续"
+    },
+    {
+      "id": 83801368,
+      "tag": "v0.28.0",
+      "url": "https://github.com/F1bonacc1/process-compose/releases/tag/v0.28.0",
+      "published_at_utc": "2022-11-21T20:58:01Z",
+      "published_at_shanghai": "2022-11-22T04:58:01+08:00",
+      "updated_at_utc": "2022-11-21T20:58:01Z",
+      "prerelease": false,
+      "body_sha256_utf8": "c8c0a7398d059de83526b5c2daf496e1d972e229891e98bec0d85f7bc4fce7a2",
+      "summary": "增加进程工作目录、指定子集启动和服务详情，显示运行数量与总数；补充正式 macOS 支持。",
+      "category": "特性",
+      "relevance": "dw首版"
+    },
+    {
+      "id": 82211242,
+      "tag": "v0.24.1",
+      "url": "https://github.com/F1bonacc1/process-compose/releases/tag/v0.24.1",
+      "published_at_utc": "2022-11-06T22:18:46Z",
+      "published_at_shanghai": "2022-11-07T06:18:46+08:00",
+      "updated_at_utc": "2022-11-06T22:21:48Z",
+      "prerelease": false,
+      "body_sha256_utf8": "dfb7834c1c15eb7fb574db6a1a42b8e2dacdcd92a1e5a5227ebce2e7e2a41f36",
+      "summary": "修复项目运行时间极短时触发竞态并偶发崩溃的问题。",
+      "category": "修复",
+      "relevance": "dw首版"
+    },
+    {
+      "id": 82178395,
+      "tag": "v0.24.0",
+      "url": "https://github.com/F1bonacc1/process-compose/releases/tag/v0.24.0",
+      "published_at_utc": "2022-11-05T23:07:01Z",
+      "published_at_shanghai": "2022-11-06T07:07:01+08:00",
+      "updated_at_utc": "2022-11-05T23:07:01Z",
+      "prerelease": false,
+      "body_sha256_utf8": "9d4a122c520335f2709c575c8f2787707b6490171bacf92da63ab6905ee8cfdb",
+      "summary": "支持 ANSI 彩色日志和可配置快捷键/描述，明确管理器内部日志位置。",
+      "category": "特性",
+      "relevance": "参考"
+    },
+    {
+      "id": 81693305,
+      "tag": "v0.21.0",
+      "url": "https://github.com/F1bonacc1/process-compose/releases/tag/v0.21.0",
+      "published_at_utc": "2022-11-01T18:03:55Z",
+      "published_at_shanghai": "2022-11-02T02:03:55+08:00",
+      "updated_at_utc": "2022-11-01T18:03:55Z",
+      "prerelease": false,
+      "body_sha256_utf8": "7b431fe6af3187019d1a9023e034a807e5356b6de651a26105dc05a9ab4c925b",
+      "summary": "增加某进程失败后退出项目的策略；修复进程结束后 readiness 探针仍运行及 TUI 不退出的问题。恢复策略名称由 on-failure 改为 on_failure，体现配置兼容迁移需求。",
+      "category": "特性与修复",
+      "relevance": "参考"
+    },
+    {
+      "id": 80827750,
+      "tag": "v0.20.0",
+      "url": "https://github.com/F1bonacc1/process-compose/releases/tag/v0.20.0",
+      "published_at_utc": "2022-10-24T18:58:44Z",
+      "published_at_shanghai": "2022-10-25T02:58:44+08:00",
+      "updated_at_utc": "2022-10-24T18:58:44Z",
+      "prerelease": false,
+      "body_sha256_utf8": "bbb55ac6500a375a12617ecca22026a237bc70604973109abea89fcc617b223e",
+      "summary": "增加客户端模式和进程重启操作，调整 Swagger 默认地址并保留旧地址兼容。",
+      "category": "特性",
+      "relevance": "dw首版"
+    },
+    {
+      "id": 78294020,
+      "tag": "v0.17.2",
+      "url": "https://github.com/F1bonacc1/process-compose/releases/tag/v0.17.2",
+      "published_at_utc": "2022-09-27T13:19:38Z",
+      "published_at_shanghai": "2022-09-27T21:19:38+08:00",
+      "updated_at_utc": "2022-09-27T13:19:38Z",
+      "prerelease": false,
+      "body_sha256_utf8": "02de7645808a147f9377a03a989c8ceec239b63fc20c610e68e434fb8cef4539",
+      "summary": "正文仅有运行工具链与依赖维护，没有独立用户功能或行为修复说明。",
+      "category": "维护",
+      "relevance": "无直接影响"
+    },
+    {
+      "id": 74865230,
+      "tag": "v0.17.0",
+      "url": "https://github.com/F1bonacc1/process-compose/releases/tag/v0.17.0",
+      "published_at_utc": "2022-08-19T17:55:55Z",
+      "published_at_shanghai": "2022-08-20T01:55:55+08:00",
+      "updated_at_utc": "2022-08-19T17:55:55Z",
+      "prerelease": false,
+      "body_sha256_utf8": "b2a6e4da471e0720935eeff13858c54dabfd2e8190546da6c446441dd4665660",
+      "summary": "增加日志区和进程区的全屏/半屏切换快捷键。",
+      "category": "特性",
+      "relevance": "dw首版"
+    },
+    {
+      "id": 72256834,
+      "tag": "v0.16.0",
+      "url": "https://github.com/F1bonacc1/process-compose/releases/tag/v0.16.0",
+      "published_at_utc": "2022-07-18T18:37:45Z",
+      "published_at_shanghai": "2022-07-19T02:37:45+08:00",
+      "updated_at_utc": "2022-07-18T18:37:45Z",
+      "prerelease": false,
+      "body_sha256_utf8": "f13d886d4d7f42009ed702433273b6ce3d707c07b53e6fe5658fe4966a98ffbf",
+      "summary": "增加等待依赖达到健康条件后启动的能力，并加入启动时检查新版本。dw 可采纳依赖条件，版本联网检查不是首版必要功能。",
+      "category": "特性",
+      "relevance": "dw首版"
+    },
+    {
+      "id": 71628340,
+      "tag": "v0.15.0",
+      "url": "https://github.com/F1bonacc1/process-compose/releases/tag/v0.15.0",
+      "published_at_utc": "2022-07-09T19:10:41Z",
+      "published_at_shanghai": "2022-07-10T03:10:41+08:00",
+      "updated_at_utc": "2022-07-09T19:10:41Z",
+      "prerelease": false,
+      "body_sha256_utf8": "d6b0ff49f7488b9aa2592ff3b06e868a3e7da451e3cf722475b8c188e708315e",
+      "summary": "增加后台 daemon 管理、存活与就绪探针，并同时提供 HTTP 与脚本检查。",
+      "category": "特性",
+      "relevance": "dw首版"
+    },
+    {
+      "id": 70563935,
+      "tag": "v0.12.0",
+      "url": "https://github.com/F1bonacc1/process-compose/releases/tag/v0.12.0",
+      "published_at_utc": "2022-06-25T20:11:18Z",
+      "published_at_shanghai": "2022-06-26T04:11:18+08:00",
+      "updated_at_utc": "2022-06-25T20:11:18Z",
+      "prerelease": false,
+      "body_sha256_utf8": "5b2e9f9f91f18f353f2ec9c61959a71aa57eeba5bd514ddea8b4b32d7d54128f",
+      "summary": "增加管理器优雅退出能力。",
+      "category": "特性",
+      "relevance": "dw首版"
+    },
+    {
+      "id": 70095709,
+      "tag": "v0.11.0",
+      "url": "https://github.com/F1bonacc1/process-compose/releases/tag/v0.11.0",
+      "published_at_utc": "2022-06-22T22:41:11Z",
+      "published_at_shanghai": "2022-06-23T06:41:11+08:00",
+      "updated_at_utc": "2022-06-22T22:41:11Z",
+      "prerelease": false,
+      "body_sha256_utf8": "b7af6907cd4cbc2ff16b336348ef1f03e6ee71b8917c0e5be72f4bf1877ba0bc",
+      "summary": "支持配置进程终止参数，默认终止方式从 SIGKILL 改为 SIGTERM。dw 应将优雅停止和超时处置表达为声明的脚本能力。",
+      "category": "特性与行为调整",
+      "relevance": "dw首版"
+    },
+    {
+      "id": 68989089,
+      "tag": "v0.10.2",
+      "url": "https://github.com/F1bonacc1/process-compose/releases/tag/v0.10.2",
+      "published_at_utc": "2022-06-08T18:58:13Z",
+      "published_at_shanghai": "2022-06-09T02:58:13+08:00",
+      "updated_at_utc": "2022-06-08T18:58:13Z",
+      "prerelease": false,
+      "body_sha256_utf8": "685bd9232a0ed090f573eb3ade585ba7d06f1aa56c09b9e7b393e337dfde1b82",
+      "summary": "增加 Darwin 初期支持及退出确认；停止进程时扩展到后代进程清理。dw 仍不能据此承诺清理已经 daemonize 的任意业务后代。",
+      "category": "特性与行为调整",
+      "relevance": "参考"
+    },
+    {
+      "id": 68187601,
+      "tag": "v0.10.0",
+      "url": "https://github.com/F1bonacc1/process-compose/releases/tag/v0.10.0",
+      "published_at_utc": "2022-05-30T21:19:21Z",
+      "published_at_shanghai": "2022-05-31T05:19:21+08:00",
+      "updated_at_utc": "2022-05-30T21:19:21Z",
+      "prerelease": false,
+      "body_sha256_utf8": "57d9a3f13801ec55e0a08d857e5a02e4ad41e6a5cb3218b3fcbc56a53fd63ce4",
+      "summary": "增加日志折行、跟随开关和屏幕缓冲上限控制，并改善日志处理性能。",
+      "category": "特性",
+      "relevance": "dw首版"
+    },
+    {
+      "id": 66417568,
+      "tag": "v0.8.0",
+      "url": "https://github.com/F1bonacc1/process-compose/releases/tag/v0.8.0",
+      "published_at_utc": "2022-05-09T21:26:57Z",
+      "published_at_shanghai": "2022-05-10T05:26:57+08:00",
+      "updated_at_utc": "2022-05-09T21:26:57Z",
+      "prerelease": false,
+      "body_sha256_utf8": "eb1d4678a6032fc2fd8e172625b2627a23398e1a72d79f1c3e9887e30b361abd",
+      "summary": "引入 TUI、REST/Swagger 和 PID、状态、退出码、重启次数、运行时长展示；修复进程快速退出造成日志丢失的问题。",
+      "category": "特性与修复",
+      "relevance": "dw首版"
+    },
+    {
+      "id": 64585192,
+      "tag": "v0.6.0",
+      "url": "https://github.com/F1bonacc1/process-compose/releases/tag/v0.6.0",
+      "published_at_utc": "2022-04-16T16:25:10Z",
+      "published_at_shanghai": "2022-04-17T00:25:10+08:00",
+      "updated_at_utc": "2022-04-16T16:25:10Z",
+      "prerelease": false,
+      "body_sha256_utf8": "fe1df880b9ce9e75a28a5902bb3206fac5721fddb4da6c53c8d128e15b2c9596",
+      "summary": "增加 Windows 支持，并修复进程结束后日志文件未关闭的问题；跨平台扩展不属于 dw 首版必要范围。",
+      "category": "特性与修复",
+      "relevance": "参考"
+    },
+    {
+      "id": 63805256,
+      "tag": "v0.5.2",
+      "url": "https://github.com/F1bonacc1/process-compose/releases/tag/v0.5.2",
+      "published_at_utc": "2022-04-06T21:38:16Z",
+      "published_at_shanghai": "2022-04-07T05:38:16+08:00",
+      "updated_at_utc": "2022-04-06T21:38:16Z",
+      "prerelease": true,
+      "body_sha256_utf8": "7bd6e1c7d29513341a93b8f64f7944e01fa745e688427ff33176622ea0ccd9bc",
+      "summary": "预发布增加日志级别设置。",
+      "category": "预发布特性",
+      "relevance": "参考"
+    },
+    {
+      "id": 63690153,
+      "tag": "v0.4.2",
+      "url": "https://github.com/F1bonacc1/process-compose/releases/tag/v0.4.2",
+      "published_at_utc": "2022-04-05T21:39:25Z",
+      "published_at_shanghai": "2022-04-06T05:39:25+08:00",
+      "updated_at_utc": "2022-04-05T21:39:25Z",
+      "prerelease": true,
+      "body_sha256_utf8": "bb7d515c001d57a2d1fefde4b5aee662dfeb60d98d0d150b13b2ca16353bbfc9",
+      "summary": "首次预发布；正文仅说明初始版本状态，没有列出可独立映射的功能。",
+      "category": "首次预发布",
+      "relevance": "参考"
+    }
+  ],
+  "tags": [
+    {
+      "tag": "v0.4.2",
+      "tag_object_oid": "3cab6a9d7255a63552486477b8f04fd9ea2b5348",
+      "commit_oid": "03458d14d1a9d5958d0387ecff7c2301a07b26c6",
+      "has_public_release": true
+    },
+    {
+      "tag": "v0.5.2",
+      "tag_object_oid": "74ecc883db714b3f299fa8d6d97508b968dbc2aa",
+      "commit_oid": "4c9d6eacf924e437f0ba7c2a2cf4d8e5b19cb796",
+      "has_public_release": true
+    },
+    {
+      "tag": "v0.6.0",
+      "tag_object_oid": "06e61a692921ab607cd0fc27208de6b035b4a04c",
+      "commit_oid": "5984b405e942c1851ef8f2470c040d85b9d8cf89",
+      "has_public_release": true
+    },
+    {
+      "tag": "v0.8.0",
+      "tag_object_oid": "0283803159165e062ddf730c3fec8272f5f24930",
+      "commit_oid": "298adaf9fb203fcab430d61134614479a43c6e8b",
+      "has_public_release": true
+    },
+    {
+      "tag": "v0.10.0",
+      "tag_object_oid": "ba7d532d935f712fd0d10d3dc642ba477694ffdf",
+      "commit_oid": "2f9880ba7cc2c18e25bec17a24a4846317c5d4cd",
+      "has_public_release": true
+    },
+    {
+      "tag": "v0.10.1",
+      "tag_object_oid": "52e214c4fa96e771cb53bb999d511a77646fdcf4",
+      "commit_oid": "52e214c4fa96e771cb53bb999d511a77646fdcf4",
+      "has_public_release": false
+    },
+    {
+      "tag": "v0.10.2",
+      "tag_object_oid": "5bf17c1ed3cdea48c48bfb8e3f15e8b399d20ec3",
+      "commit_oid": "9c3ab226c9ee12b87cfb5369a1f251e203a94387",
+      "has_public_release": true
+    },
+    {
+      "tag": "v0.11.0",
+      "tag_object_oid": "4b519fbac8edabc0a3adaab9f98e810fbc65db16",
+      "commit_oid": "abf1145d46956ce89ab527c52c932f28dc3591ac",
+      "has_public_release": true
+    },
+    {
+      "tag": "v0.12.0",
+      "tag_object_oid": "2e519ae99efe443b348d8c32efcf5a7febfc877e",
+      "commit_oid": "08621f00bd71829a27ba07f80f7bc0c761f45276",
+      "has_public_release": true
+    },
+    {
+      "tag": "v0.15.0",
+      "tag_object_oid": "a1c9d441fa50c3335f8f3ce8ccab5df69daa6257",
+      "commit_oid": "4e32ff4f1fff67c1f28f4d6f73be9f2507cbfc01",
+      "has_public_release": true
+    },
+    {
+      "tag": "v0.16.0",
+      "tag_object_oid": "a04528eb206ccd74f4a9eb076566db5790cadc68",
+      "commit_oid": "bd6fcc9e722a9d5fb7328e8103f9f0c6b393a01e",
+      "has_public_release": true
+    },
+    {
+      "tag": "v0.17.0",
+      "tag_object_oid": "52be5b7c349f3a23e91c1665642a1b1b9b1cdb9a",
+      "commit_oid": "8454d8a7e908745cf67dcddcb787f6e1bc44b7e6",
+      "has_public_release": true
+    },
+    {
+      "tag": "v0.17.2",
+      "tag_object_oid": "ed55181114c743b9a16062f227a29e14021f9f5f",
+      "commit_oid": "daab483111475a1c1d506c3a7c08f75315b6c88b",
+      "has_public_release": true
+    },
+    {
+      "tag": "v0.20.0",
+      "tag_object_oid": "074d66d05b2388da8af0a684b435458a767113fa",
+      "commit_oid": "496b987d98731574261067c38137efee7aa8ce62",
+      "has_public_release": true
+    },
+    {
+      "tag": "v0.21.0",
+      "tag_object_oid": "00427d1c4bca900a96742ab1b485cf07655f896e",
+      "commit_oid": "5ea31860e8133675c8eef39248ee4a354c0348b8",
+      "has_public_release": true
+    },
+    {
+      "tag": "v0.24.0",
+      "tag_object_oid": "b544c6bb014fbc75928bb6a290d3530e5dc71d63",
+      "commit_oid": "6308227521c102bb91227407258950412c3aa1ed",
+      "has_public_release": true
+    },
+    {
+      "tag": "v0.24.1",
+      "tag_object_oid": "ae6eb5726396ddacac91253e7b9bf95f9f6c5ff8",
+      "commit_oid": "b89f5e3cb077662f9194a7857070de102a02dfb6",
+      "has_public_release": true
+    },
+    {
+      "tag": "v0.28.0",
+      "tag_object_oid": "90a0dcd30050da203d69e88c23524df9c58cbfc1",
+      "commit_oid": "dec269226acba1a38f498d4368e1a71d9d21f078",
+      "has_public_release": true
+    },
+    {
+      "tag": "v0.29.0",
+      "tag_object_oid": "ed6e57a906ff872fcf414f411b95b67b35f18932",
+      "commit_oid": "6f96d2e0a62624128d1fab347ae2de9356898e6b",
+      "has_public_release": true
+    },
+    {
+      "tag": "v0.29.1",
+      "tag_object_oid": "af32b088cf721647de2a7454e9af4e26550f53b5",
+      "commit_oid": "df0022b821d7ea118ee3f7284135cefff6595888",
+      "has_public_release": true
+    },
+    {
+      "tag": "v0.29.4",
+      "tag_object_oid": "695550868d50cee68f5ab5c66af53c6794625b3a",
+      "commit_oid": "695550868d50cee68f5ab5c66af53c6794625b3a",
+      "has_public_release": true
+    },
+    {
+      "tag": "v0.29.5",
+      "tag_object_oid": "c0393f7d645de1c8a647aa3725dd46879675e3ba",
+      "commit_oid": "eb277eebd001ca91975db80b780f5f1379b113ca",
+      "has_public_release": false
+    },
+    {
+      "tag": "v0.29.7",
+      "tag_object_oid": "f180c8f87cd64ef9aa8aa92e50b67b3a8af18b15",
+      "commit_oid": "f180c8f87cd64ef9aa8aa92e50b67b3a8af18b15",
+      "has_public_release": true
+    },
+    {
+      "tag": "v0.40.0",
+      "tag_object_oid": "177a9c4fbd08e42d8508061a43e52452e627c833",
+      "commit_oid": "db93aa457ffa6a778ab31cc4337db2acfb671216",
+      "has_public_release": true
+    },
+    {
+      "tag": "v0.40.1",
+      "tag_object_oid": "6fdf90c4c02fe73a2ab5e64dd373252bbe9441f6",
+      "commit_oid": "10b7e80c89f1cd8edeb915229438cf927beab985",
+      "has_public_release": true
+    },
+    {
+      "tag": "v0.40.2",
+      "tag_object_oid": "2562050f7698e87475c1151c235c375a4b844057",
+      "commit_oid": "1e2cbc4298877d0a1558199638a747e9a144c538",
+      "has_public_release": true
+    },
+    {
+      "tag": "v0.43.1",
+      "tag_object_oid": "33b0dda7cfefa5199732fb1da9580a9e3c9d7f60",
+      "commit_oid": "0134910a9a4a6aec9ef4755a0c59555a909ab0b7",
+      "has_public_release": true
+    },
+    {
+      "tag": "v0.45.0",
+      "tag_object_oid": "e6cce992096727c63d472196c5b74ec94016951d",
+      "commit_oid": "4b3dcb2799efff2d5b6a1f58e41945e269aa0031",
+      "has_public_release": true
+    },
+    {
+      "tag": "v0.50.0",
+      "tag_object_oid": "b72145bf32cb60979b774772be13fc49f09c8693",
+      "commit_oid": "cdbf5ecf82a38fd0cc5e3ac56b493a56e6c7cf45",
+      "has_public_release": false
+    },
+    {
+      "tag": "v0.51.0",
+      "tag_object_oid": "c0e9fcc73c651fc3b3f9128927293d4857b291f1",
+      "commit_oid": "d7356d71340de7ec403d8c5ad80f25ef626cb244",
+      "has_public_release": true
+    },
+    {
+      "tag": "v0.51.4",
+      "tag_object_oid": "80d8323bdf3ed0d03eca00bdf66d5ffd9d1d0204",
+      "commit_oid": "e3cc52e33373dce1870aa604b9c3f1816436cf46",
+      "has_public_release": true
+    },
+    {
+      "tag": "v0.55.0",
+      "tag_object_oid": "9ec37a9eca354405c5378c9ac7778964047b4628",
+      "commit_oid": "dd19b517623c2e3ab7a4c244c19823f4d94c4a0f",
+      "has_public_release": true
+    },
+    {
+      "tag": "v0.60.0",
+      "tag_object_oid": "62dd7bbe8e70b596151e3c4af3c1bcf093b24bbd",
+      "commit_oid": "0eaaa69fb5498a74155963ac23b3838353c7b396",
+      "has_public_release": true
+    },
+    {
+      "tag": "v0.65.0",
+      "tag_object_oid": "d52af53c57f3fdfb9671429e3f2c57cd45021a1d",
+      "commit_oid": "6ea26fdd13d5de631a7bb54d43b6374cffe1e8d2",
+      "has_public_release": false
+    },
+    {
+      "tag": "v0.65.1",
+      "tag_object_oid": "eae7e82e7a40713a87724cfd93cf752db0f7bee3",
+      "commit_oid": "846cf14753420f36f1471ff95a824ff57764b18a",
+      "has_public_release": true
+    },
+    {
+      "tag": "v0.69.0",
+      "tag_object_oid": "cd29d8376eca205505e0e5525bb88e4986d44f39",
+      "commit_oid": "e38b11310021c33718d32a8663e389766928f315",
+      "has_public_release": true
+    },
+    {
+      "tag": "v0.75.0",
+      "tag_object_oid": "5e59d1404c434b6ef4916f6cb3dffcfb5a814693",
+      "commit_oid": "fec4d3ad5160537cadf89fe64b28f261bf6a62c4",
+      "has_public_release": false
+    },
+    {
+      "tag": "v0.75.1",
+      "tag_object_oid": "10f6bd3e82ded5afa7d35e63c66eaed7628d77bf",
+      "commit_oid": "a0dceeefa0b3d2fab2ce7b0106273295b993891d",
+      "has_public_release": true
+    },
+    {
+      "tag": "v0.77.4",
+      "tag_object_oid": "4986f3580f2fd8d7f5ed4ab7432643fc7fdaa2e3",
+      "commit_oid": "41cab02ed98badf698eb322ef72fd6fe1732f3dc",
+      "has_public_release": true
+    },
+    {
+      "tag": "v0.77.6",
+      "tag_object_oid": "16fdb2a077557dbd77f3e60d39d7c43e6ece6e34",
+      "commit_oid": "7777214b652304d3bbb107fdc60321aa4ad6cce2",
+      "has_public_release": true
+    },
+    {
+      "tag": "v0.77.8",
+      "tag_object_oid": "3ca39c63eaf2c65dc39df61e0cd7489b16a77d7e",
+      "commit_oid": "24238b4c1a3d7f1629ff796d76d4d3ba5a797fb5",
+      "has_public_release": true
+    },
+    {
+      "tag": "v0.80.0",
+      "tag_object_oid": "26bf2120d3e6992758a753b15eb81915fecb4dbf",
+      "commit_oid": "363b0af699d1f34511f0f908016a6484ddf42ac5",
+      "has_public_release": true
+    },
+    {
+      "tag": "v0.81.4",
+      "tag_object_oid": "8dfe078e5cbc31675a2f0fd9c6280023bbbb6d44",
+      "commit_oid": "047927eb79fca1dd595d374c0715044015dd276a",
+      "has_public_release": true
+    },
+    {
+      "tag": "v0.85.0",
+      "tag_object_oid": "c3439878c9ac501b947eb3783f422d48a6b94975",
+      "commit_oid": "b7989c77b6edb255140e236cc2793856a3808a61",
+      "has_public_release": true
+    },
+    {
+      "tag": "v0.88.0",
+      "tag_object_oid": "4be7004ae085b2b1d05eb894c7b932670d477a51",
+      "commit_oid": "82b51bae9d179f294405e1e0362a9d24979d5b3d",
+      "has_public_release": true
+    },
+    {
+      "tag": "v1.0.0",
+      "tag_object_oid": "62b9d196cd405d8f0408ef911287a15702aa81d2",
+      "commit_oid": "e03d4f292338dc1dc84cde086f1e83c1463cb11f",
+      "has_public_release": true
+    },
+    {
+      "tag": "v1.0.1",
+      "tag_object_oid": "811e52c7c7169303760f6000caaf1ebfc581ac37",
+      "commit_oid": "caa1a4d28793520f28643004bd5de62496ebaad7",
+      "has_public_release": true
+    },
+    {
+      "tag": "v1.2.0",
+      "tag_object_oid": "530f463bf97acd65b43b49d801d97a547b3210ef",
+      "commit_oid": "5a7b83ed8a0f6be58efa9e4940ff41517892eca2",
+      "has_public_release": true
+    },
+    {
+      "tag": "v1.5.0",
+      "tag_object_oid": "9fb2c1994289865256815d12ef8123e20279c0c7",
+      "commit_oid": "a5d39a70b4c453189ca0087ec5113531b11cfa2c",
+      "has_public_release": true
+    },
+    {
+      "tag": "v1.6.1",
+      "tag_object_oid": "5dd85436e313c2721dfb8df241084ed921e2e535",
+      "commit_oid": "3cd252df8d3a6852aea56efddf5f77eece7d5406",
+      "has_public_release": true
+    },
+    {
+      "tag": "v1.9.0",
+      "tag_object_oid": "a04f6185dbbbca7791ad7452a2fbbbb2377e7e03",
+      "commit_oid": "8382b85f6f697ad2bce2258250e21a72c51a3d80",
+      "has_public_release": true
+    },
+    {
+      "tag": "v1.18.0",
+      "tag_object_oid": "53a82e292c4f4551360e0b8ef7d0ac84a1d83673",
+      "commit_oid": "044b71dbbbbeafee46d150de0c8e8dde324de936",
+      "has_public_release": true
+    },
+    {
+      "tag": "v1.24.0",
+      "tag_object_oid": "3a8233d52dc75723131bb7ede4c51d0e895e63b8",
+      "commit_oid": "cb9a6883e0b880f5bca5e5b0673e71011efc1daf",
+      "has_public_release": true
+    },
+    {
+      "tag": "v1.24.2",
+      "tag_object_oid": "daeb916f215f67189414044ddd054dd472654155",
+      "commit_oid": "2540374e305b0ac683ad88e06c637fe2fa7c0e5c",
+      "has_public_release": true
+    },
+    {
+      "tag": "v1.27.0",
+      "tag_object_oid": "84c7c1c3ad4b117139dc5159a5c38cf064e0647e",
+      "commit_oid": "2b65c790b27be25399c8e9450d2db956de711f37",
+      "has_public_release": true
+    },
+    {
+      "tag": "v1.34.0",
+      "tag_object_oid": "0419cb87e702fac4dbbd64d8465e8cab8aee0a67",
+      "commit_oid": "bc0a2280ba4db86a60f9f283df5731a4758b4b27",
+      "has_public_release": true
+    },
+    {
+      "tag": "v1.40.0",
+      "tag_object_oid": "63cc0ad4593990bd1494f84e6bbe29d3d7df0db7",
+      "commit_oid": "b9bca9fc55237b9300a5bc814bd74d9afd8f9746",
+      "has_public_release": true
+    },
+    {
+      "tag": "v1.40.1",
+      "tag_object_oid": "1efe5cddf57e8598d6ec54e4dcafe4b9bdcd590c",
+      "commit_oid": "4fc9e1eb156ba10ee0eb84b4609e16cc4f51a3df",
+      "has_public_release": true
+    },
+    {
+      "tag": "v1.46.0",
+      "tag_object_oid": "d0b3132d36c7a10eea56d94fd6b4007b43e80265",
+      "commit_oid": "6a1799ef6340ae95f051ddf3de2ed29f0f97acde",
+      "has_public_release": true
+    },
+    {
+      "tag": "v1.63.0",
+      "tag_object_oid": "48ef015e9a8c59799102ffbc4915677a75c596c3",
+      "commit_oid": "e81e54906dd09774a3faf813e516c82a82d170da",
+      "has_public_release": true
+    },
+    {
+      "tag": "v1.64.1",
+      "tag_object_oid": "f6893a077466c99645cf8204c4207e364cce1d39",
+      "commit_oid": "d1fd7c36db0b3e40a1c079e9f6f98083af22eb5c",
+      "has_public_release": true
+    },
+    {
+      "tag": "v1.73.0",
+      "tag_object_oid": "8f8df2545712bd11e3436774f719dd7ce405bc97",
+      "commit_oid": "81ef36d80b4850ca11b6a63c57d9f96d4dc4e914",
+      "has_public_release": true
+    },
+    {
+      "tag": "v1.75.0",
+      "tag_object_oid": "cc99f7821b94981c9cd62d91d53bd9024ddca0f9",
+      "commit_oid": "e9adf53e2a51df628790b853fe84d7f6bbc6707b",
+      "has_public_release": false
+    },
+    {
+      "tag": "v1.75.1",
+      "tag_object_oid": "583339e3cbe0185ed7319ed4cc0aa71eba3f82be",
+      "commit_oid": "4e613ff9868ff4409a8baa09eade677a8032d8d0",
+      "has_public_release": true
+    },
+    {
+      "tag": "v1.75.2",
+      "tag_object_oid": "d91f233305fec981926e580f0fbf57a6f79a96df",
+      "commit_oid": "d83409b3216099ee15c5825cf8413eb94c79ffd6",
+      "has_public_release": true
+    },
+    {
+      "tag": "v1.76.0",
+      "tag_object_oid": "f7bbf798b1b5c03ed711703de824e85842de0300",
+      "commit_oid": "4eccbd6258911854f937f4a54f1af33b06a56d39",
+      "has_public_release": true
+    },
+    {
+      "tag": "v1.76.1",
+      "tag_object_oid": "5739c1da31a3a736b454145ee718e4561ee5eac0",
+      "commit_oid": "dc18cb4ef24729f96e3ec18b38a77d30ee075fc2",
+      "has_public_release": true
+    },
+    {
+      "tag": "v1.78.0",
+      "tag_object_oid": "bc059d72e0b959438954208f3a9965edf3cc7105",
+      "commit_oid": "cfd3801af8f6704daacc16d1b16edba79c75c087",
+      "has_public_release": true
+    },
+    {
+      "tag": "v1.85.0",
+      "tag_object_oid": "44927666e2876ca1c98d9ffed1a2ce008b4129a1",
+      "commit_oid": "5c346e39fa07a88f86ce753ee6c93a184d94acb9",
+      "has_public_release": true
+    },
+    {
+      "tag": "v1.87.0",
+      "tag_object_oid": "40d79c4de7f1fbbc1ed0a0af34429955e950cd0f",
+      "commit_oid": "1750f868c49c84fa6dff47c98733d2f36eabc1e7",
+      "has_public_release": true
+    },
+    {
+      "tag": "v1.90.0",
+      "tag_object_oid": "5f11956c15e24aa4afbc2b3f3781129feebabc94",
+      "commit_oid": "50c81a8912fff6dbf0a1e62df8c916f79d680947",
+      "has_public_release": true
+    },
+    {
+      "tag": "v1.94.0",
+      "tag_object_oid": "14a8dc7fbe161ee13ff6efe4664c645c15f3fbb2",
+      "commit_oid": "14a8dc7fbe161ee13ff6efe4664c645c15f3fbb2",
+      "has_public_release": true
+    },
+    {
+      "tag": "v1.100.0",
+      "tag_object_oid": "d9f386a0afaae1f3752b6cbf4699cfd33de9a4af",
+      "commit_oid": "db5fd09282fae2c5e864ad2628fb7b9c97939232",
+      "has_public_release": true
+    },
+    {
+      "tag": "v1.103.0",
+      "tag_object_oid": "b0943ef5647682ed3b0a6fd8c71d05e586979449",
+      "commit_oid": "4582f338adbd89f2761e8af8ef2634ce06d6d6f4",
+      "has_public_release": true
+    },
+    {
+      "tag": "v1.110.0",
+      "tag_object_oid": "63a85e388ae41e3f1944ad099f5b5585bf37059f",
+      "commit_oid": "d8e7d509601ea342a3778632cfd92a33dc5dcf37",
+      "has_public_release": true
+    },
+    {
+      "tag": "v1.116.0",
+      "tag_object_oid": "bae112e67b93dbb1b3c98626400657ec9c018293",
+      "commit_oid": "1057510943cfa642cf34cb001bb356350e2da87b",
+      "has_public_release": true
+    },
+    {
+      "tag": "v1.120.0",
+      "tag_object_oid": "f67f7ab54f186eb4f7b2d09a117056f75c57dbe1",
+      "commit_oid": "0f3a8e6868f592f044a2ecd9387ff3025825ad46",
+      "has_public_release": true
+    },
+    {
+      "tag": "v1.122.0",
+      "tag_object_oid": "c1b34612c727e12ceeb0c7ae99a8ad838dceae21",
+      "commit_oid": "673850dd20683ef14b33890444ca3416d02c751c",
+      "has_public_release": true
+    },
+    {
+      "tag": "v1.124.0",
+      "tag_object_oid": "6f1d70618f9ea6bfa9d22dd0263f4b8540aaa4a2",
+      "commit_oid": "f471d83a5dfa4779d589d0a73182b6d6e22736b2",
+      "has_public_release": true
+    }
+  ],
+  "tag_only_evidence": [
+    {
+      "tag": "v0.10.1",
+      "evidence_type": "local_tag_and_commits_not_public_release_note",
+      "object_type": "commit",
+      "tagged_at": null,
+      "subject": "Updated the description",
+      "summary": "轻量 tag 指向描述更新；最近提交增加退出确认和停止后代进程，相关正式 Release 说明后来见 v0.10.2。",
+      "recent_commits": [
+        {
+          "sha": "52e214c4fa96e771cb53bb999d511a77646fdcf4",
+          "committed_at": "2022-06-08T01:24:14+03:00",
+          "subject": "Updated the description"
+        },
+        {
+          "sha": "44556d9ec1187c242acbd9014b6005cc3d40d74c",
+          "committed_at": "2022-06-05T13:32:12+03:00",
+          "subject": "added exit confirmation on F10 press"
+        },
+        {
+          "sha": "ebf46eebb42e08db3a2340bc1a59e2fe9f32e71c",
+          "committed_at": "2022-06-05T13:31:23+03:00",
+          "subject": "On stop, kill also all process descendants"
+        },
+        {
+          "sha": "2621cb7234e17d21b0757f372a3c16d635d44558",
+          "committed_at": "2022-05-31T22:01:02+03:00",
+          "subject": "Bump all the dependencies up"
+        },
+        {
+          "sha": "773c93ddabd5b48f824d013cada7da846f9da6e3",
+          "committed_at": "2022-05-31T00:13:17+03:00",
+          "subject": "Merge branch 'main' of https://github.com/F1bonacc1/process-compose"
+        },
+        {
+          "sha": "982c2de8739540268fdbf203ef34bc1f0ca240d3",
+          "committed_at": "2022-05-31T00:10:44+03:00",
+          "subject": "Better Logs Management"
+        },
+        {
+          "sha": "2f9880ba7cc2c18e25bec17a24a4846317c5d4cd",
+          "committed_at": "2022-05-31T00:01:05+03:00",
+          "subject": "Better Logs Management"
+        },
+        {
+          "sha": "2389a4af66944c0a0baeadee917251943eed0486",
+          "committed_at": "2022-05-27T23:19:48+03:00",
+          "subject": "Merge branch 'main' of https://github.com/F1bonacc1/process-compose"
+        }
+      ]
+    },
+    {
+      "tag": "v0.29.5",
+      "evidence_type": "local_tag_and_commits_not_public_release_note",
+      "object_type": "tag",
+      "tagged_at": "2023-01-06T01:10:48+02:00",
+      "subject": "Log race condition",
+      "summary": "annotated tag 注释为 Log race condition；目标提交修复 unified log 竞态，公开 Release v0.29.7 也记录此项。",
+      "recent_commits": [
+        {
+          "sha": "eb277eebd001ca91975db80b780f5f1379b113ca",
+          "committed_at": "2023-01-06T01:09:30+02:00",
+          "subject": "Fix unified log race condition"
+        },
+        {
+          "sha": "695550868d50cee68f5ab5c66af53c6794625b3a",
+          "committed_at": "2023-01-05T22:44:18+02:00",
+          "subject": "Updated nix ver"
+        },
+        {
+          "sha": "c75d3182c4c654fce9fc9b07d47b32b9cadc7862",
+          "committed_at": "2023-01-05T22:41:04+02:00",
+          "subject": "Log location documentation update"
+        },
+        {
+          "sha": "cf66870a189c2f91cd1aa27555233ba0a0573904",
+          "committed_at": "2023-01-05T22:27:36+02:00",
+          "subject": "Print project marshaling errors before exit"
+        },
+        {
+          "sha": "e052de68d22cd333562f05562868b15996601612",
+          "committed_at": "2023-01-05T22:27:36+02:00",
+          "subject": "Print configuration info"
+        },
+        {
+          "sha": "82b43e8e920a7cdccccd9afdee92c5fdceae479b",
+          "committed_at": "2023-01-05T22:27:36+02:00",
+          "subject": "Log process version"
+        },
+        {
+          "sha": "fd1eab32e00b449c95194c5cff189bb73f4b49ab",
+          "committed_at": "2023-01-05T21:37:54+02:00",
+          "subject": "Merge pull request #39 from JoshuaBehrens/patch-1"
+        },
+        {
+          "sha": "710d60af92e0510ea216083d0bc9e290dae86ae8",
+          "committed_at": "2023-01-05T20:09:42+01:00",
+          "subject": "Fix link behind maintained badge"
+        }
+      ]
+    },
+    {
+      "tag": "v0.50.0",
+      "evidence_type": "local_tag_and_commits_not_public_release_note",
+      "object_type": "tag",
+      "tagged_at": "2023-06-11T00:35:21+03:00",
+      "subject": "v0.50.0",
+      "summary": "tag 注释只有版本号；最近提交涉及 namespace、TUI 排序和客户端 TUI，公开 Release v0.51.0 记录相应功能。",
+      "recent_commits": [
+        {
+          "sha": "cdbf5ecf82a38fd0cc5e3ac56b493a56e6c7cf45",
+          "committed_at": "2023-06-11T00:34:43+03:00",
+          "subject": "Bunpm version to v0.50.0"
+        },
+        {
+          "sha": "780a0e5b26d10609e3ba6f2a9636158c3dc4e1cc",
+          "committed_at": "2023-06-11T00:32:04+03:00",
+          "subject": "Namespaces and TUI sorting"
+        },
+        {
+          "sha": "5b68e8b7dbcb1568c1bb9feebbdb18fe869c04f7",
+          "committed_at": "2023-06-09T18:07:46+03:00",
+          "subject": "TUI Client Mode"
+        },
+        {
+          "sha": "2d8ffedf4aa595db7fdbbe5f4b51dfe511e7b7ca",
+          "committed_at": "2023-05-12T19:49:17+03:00",
+          "subject": "brew support documentation"
+        },
+        {
+          "sha": "4b3dcb2799efff2d5b6a1f58e41945e269aa0031",
+          "committed_at": "2023-05-12T19:23:54+03:00",
+          "subject": "brew support"
+        },
+        {
+          "sha": "9510c0368915058d9dd5f214336321a5294c62c7",
+          "committed_at": "2023-05-12T19:22:48+03:00",
+          "subject": "v0.45.0"
+        },
+        {
+          "sha": "6c005d7d879a7d33c1f7faad2812e4baa095c36b",
+          "committed_at": "2023-05-12T19:13:27+03:00",
+          "subject": "Search Logs"
+        },
+        {
+          "sha": "53a877680a3ea7c94c2e71d48f17d709f72165d5",
+          "committed_at": "2023-05-12T19:00:36+03:00",
+          "subject": "Dependencies update"
+        }
+      ]
+    },
+    {
+      "tag": "v0.65.0",
+      "evidence_type": "local_tag_and_commits_not_public_release_note",
+      "object_type": "tag",
+      "tagged_at": "2023-09-17T22:01:44+03:00",
+      "subject": "v0.65.0",
+      "summary": "tag 注释只有版本号；最近提交涉及日志结构、隐藏禁用项和 namespace 过滤，公开 Release v0.65.1 记录相关变化。",
+      "recent_commits": [
+        {
+          "sha": "6ea26fdd13d5de631a7bb54d43b6374cffe1e8d2",
+          "committed_at": "2023-09-17T21:59:29+03:00",
+          "subject": "More log structure"
+        },
+        {
+          "sha": "6e57bbc5bfda82db77f49ffd5068e6132e922d4d",
+          "committed_at": "2023-09-17T21:05:37+03:00",
+          "subject": "Hide Disabled Processes"
+        },
+        {
+          "sha": "6267d243e06de5194796527557e9f0ea54e99204",
+          "committed_at": "2023-09-17T19:05:49+03:00",
+          "subject": "Support NS filters"
+        },
+        {
+          "sha": "1dcd0b1a67c27b294bc8c86320e1c5f81f58e537",
+          "committed_at": "2023-09-16T15:08:29+03:00",
+          "subject": "Rename log to l"
+        },
+        {
+          "sha": "4c8570b4db863275b882a2cfcc2b32ff18ecf5b9",
+          "committed_at": "2023-09-16T15:07:54+03:00",
+          "subject": "Configurable refresh rate"
+        },
+        {
+          "sha": "bcfd8f51209e678a69231e7666640901a05a5952",
+          "committed_at": "2023-09-16T12:52:12+03:00",
+          "subject": "Fix state race"
+        },
+        {
+          "sha": "6f9ea1c5dd81153c33590ceb1eb03725b514db04",
+          "committed_at": "2023-09-16T12:47:18+03:00",
+          "subject": "Use config flags"
+        },
+        {
+          "sha": "7c39b0d166a780d96a451e458bc76e48de4d4350",
+          "committed_at": "2023-09-11T23:38:54+03:00",
+          "subject": "Create log dir if doesn't exist"
+        }
+      ]
+    },
+    {
+      "tag": "v0.75.0",
+      "evidence_type": "local_tag_and_commits_not_public_release_note",
+      "object_type": "tag",
+      "tagged_at": "2023-11-19T00:13:03+02:00",
+      "subject": "v0.75.0",
+      "summary": "tag 注释只有版本号；目标提交改发布名称大小写，近期提交增加 process run 命令，相应公开 Release 为 v0.75.1。",
+      "recent_commits": [
+        {
+          "sha": "fec4d3ad5160537cadf89fe64b28f261bf6a62c4",
+          "committed_at": "2023-11-19T00:11:48+02:00",
+          "subject": "lowercase release name template"
+        },
+        {
+          "sha": "73a99bebb344f3bed686ffdf2b09906a99ce63d6",
+          "committed_at": "2023-11-18T23:55:04+02:00",
+          "subject": "process run command support"
+        },
+        {
+          "sha": "48e771156c3dcb5d4bb8b3d526329cca2ca2a479",
+          "committed_at": "2023-11-18T17:27:28+02:00",
+          "subject": "Merge branch 'run-cmd'"
+        },
+        {
+          "sha": "84b141d8597c6890a46f83b64bfc5bc6674b3ed7",
+          "committed_at": "2023-11-18T15:05:43+02:00",
+          "subject": "gitignore www/.cache"
+        },
+        {
+          "sha": "d89c100585b8812c12dbbbd01fae828d0da7bc45",
+          "committed_at": "2023-11-18T15:03:58+02:00",
+          "subject": "Documentation updates"
+        },
+        {
+          "sha": "3587329f1c247a7211fb16c2e7282904ec283544",
+          "committed_at": "2023-11-18T15:03:30+02:00",
+          "subject": "Support only local vars"
+        },
+        {
+          "sha": "27bc0a860c8c7bfba9d65bc71ae932789d3ad213",
+          "committed_at": "2023-11-17T23:37:50+02:00",
+          "subject": "Support local vars"
+        },
+        {
+          "sha": "33c56ee32bbe6f91d19f221b48629325048454c3",
+          "committed_at": "2023-11-17T19:53:59+02:00",
+          "subject": "Added process description (optional)"
+        }
+      ]
+    },
+    {
+      "tag": "v1.75.0",
+      "evidence_type": "local_tag_and_commits_not_public_release_note",
+      "object_type": "tag",
+      "tagged_at": "2025-09-13T14:40:28+03:00",
+      "subject": "v1.75.0",
+      "summary": "tag 注释只有版本号；目标提交更新 Nix 版本，近期提交涉及 recipe 和等待 ready 日志/跳过后的退出修复。仅作为本地 tag/提交线索，不视为公开 Release 正文。",
+      "recent_commits": [
+        {
+          "sha": "e9adf53e2a51df628790b853fe84d7f6bbc6707b",
+          "committed_at": "2025-09-13T14:40:03+03:00",
+          "subject": "chore: bump nix to 1.75.0"
+        },
+        {
+          "sha": "46e1db2b1da1970173eef4843c22ce3c4caa0c61",
+          "committed_at": "2025-09-13T14:15:05+03:00",
+          "subject": "docs: Updated documentation - features and contributing"
+        },
+        {
+          "sha": "3ea78275e3b9634dabbde5a63a6b7ea763bd4292",
+          "committed_at": "2025-09-12T20:01:31+03:00",
+          "subject": "fix #400: process penfing on ready log line and exit on skipped"
+        },
+        {
+          "sha": "ef9d9cb14cb99eb856ff9577645896a1a3f19a9c",
+          "committed_at": "2025-09-12T19:00:13+03:00",
+          "subject": "Merge branch 'main' of github.com:F1bonacc1/process-compose"
+        },
+        {
+          "sha": "bdb5175e48f3d176536bb356cc054f400a264e8d",
+          "committed_at": "2025-09-12T18:58:29+03:00",
+          "subject": "chore: add zed dubug.json"
+        },
+        {
+          "sha": "785581e746e76a9c0a003340dc8da4ca1e1f74b0",
+          "committed_at": "2025-09-12T18:55:57+03:00",
+          "subject": "feat: add recipe support"
+        },
+        {
+          "sha": "3f277f7f1fbc937ca6561cc04e42f9ceba096cff",
+          "committed_at": "2025-09-03T00:07:55+03:00",
+          "subject": "fix typo in launcher doc"
+        },
+        {
+          "sha": "6f11e70177bd0bdc296fd0382617aa44619984f0",
+          "committed_at": "2025-08-30T13:52:33+03:00",
+          "subject": "avoid installing external tool on nix"
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,176 @@
+use super::state::{Core, ExitInfo, HangState, Live, Observation};
+use crate::config::{Management, Mode};
+use crate::store::model::*;
+use crate::util::now_ms;
+use serde::Serialize;
+use std::collections::BTreeMap;
+
+// Snapshot projection (API DTOs)
+
+#[derive(Serialize, Clone, Debug)]
+pub struct ServiceView {
+    pub kind: &'static str,
+    pub service_id: String,
+    pub service_uid: Option<String>,
+    pub display_name: String,
+    pub mode: Mode,
+    pub enabled: bool,
+    pub management: Management,
+    pub included: bool,
+    pub desired_state: Option<Desired>,
+    pub intent_revision: Option<u64>,
+    pub observed_liveness: Live,
+    pub observation: Observation,
+    pub observation_fresh: bool,
+    pub process: Option<super::resources::ProcessMetrics>,
+    pub hang: Option<HangState>,
+    pub instance: Option<serde_json::Value>,
+    pub operation: Option<serde_json::Value>,
+    pub recovery: serde_json::Value,
+    pub blockers: Vec<String>,
+    pub suppressions: Vec<Suppression>,
+    pub safety_blocks: Vec<SafetyBlock>,
+    pub depends_on: BTreeMap<String, crate::config::Coupling>,
+    pub last_exit: Option<ExitInfo>,
+    pub log_sources: Vec<String>,
+    pub capabilities: Vec<String>,
+}
+
+pub fn service_views(c: &Core) -> Vec<ServiceView> {
+    let now = now_ms();
+    c.cfg
+        .services
+        .values()
+        .map(|s| {
+            let rec = c.state.services.get(&s.id).filter(|r| r.included);
+            let rt = c.rt.get(&s.id).cloned().unwrap_or_default();
+            let uid = rec.map(|r| r.uid.clone());
+            let sups: Vec<Suppression> = uid.as_ref().map(|u| c.state.suppressions.iter().filter(|x| x.targets.contains(u)).cloned().collect()).unwrap_or_default();
+            let blocks: Vec<SafetyBlock> = uid.as_ref().map(|u| c.state.safety_blocks.iter().filter(|x| &x.service_uid == u).cloned().collect()).unwrap_or_default();
+            let fresh_window = match s.mode {
+                Mode::Foreground => i64::MAX,
+                Mode::Daemon => s.daemon.as_ref().map(|d| d.watch_interval.0 as i64 * 3 + 5000).unwrap_or(15000),
+            };
+            let fresh = rt.obs.at_ms > 0 && (s.mode == Mode::Foreground || now - rt.obs.at_ms <= fresh_window);
+            let op = rt.claim.as_ref().and_then(|id| c.state.op(id)).map(|o| {
+                serde_json::json!({"operation_id": o.id, "action": o.action.name(), "source": o.source, "phase": o.phase, "started_ms": o.created_ms})
+            });
+            let budget = rec.map(|r| &r.budget);
+            let recovery = serde_json::json!({
+                "enabled": s.recovery.enabled,
+                "max_attempts": s.recovery.max_attempts,
+                "used": budget.map(|b| b.used),
+                "reserved": budget.map(|b| b.reserved.len()),
+                "limit": budget.map(|b| b.limit),
+                "epoch": budget.map(|b| b.epoch),
+                "next_allowed_ms": budget.map(|b| b.next_allowed_ms),
+                "state": recovery_state(c, s, rec, &sups, &blocks),
+                "on_hang": s.recovery.on_hang,
+            });
+            let mut caps = vec!["start", "stop", "restart"];
+            if s.can_reload() {
+                caps.push("reload");
+            }
+            if s.mode == Mode::Daemon && s.daemon.as_ref().map(|d| d.force_stop.is_none()).unwrap_or(false) {
+                caps.push("no_force_stop");
+            }
+            if s.management == Management::Observe {
+                caps = vec!["observe_only"];
+            }
+            let mut log_sources = vec![];
+            if s.mode == Mode::Foreground {
+                log_sources.push(format!("svc:{}", s.id));
+            }
+            for l in &s.logs {
+                log_sources.push(format!("svc:{}:{}", s.id, l.id));
+            }
+            ServiceView {
+                kind: "service",
+                service_id: s.id.clone(),
+                service_uid: uid,
+                display_name: s.display_name.clone(),
+                mode: s.mode,
+                enabled: s.enabled,
+                management: s.management,
+                included: rec.is_some(),
+                desired_state: rec.map(|r| r.desired),
+                intent_revision: rec.map(|r| r.intent_revision),
+                observed_liveness: rt.obs.liveness,
+                observation: rt.obs.clone(),
+                observation_fresh: fresh,
+                process: rt.metrics.clone().filter(|p| {
+                    rt.obs.liveness == Live::Alive && now - p.sampled_at_ms <= 3000
+                        && rec.and_then(|r| r.instance.as_ref()).is_some_and(|i| i.instance_id == p.instance_id)
+                }),
+                hang: rt.hang.clone(),
+                instance: rec.and_then(|r| r.instance.as_ref()).map(|i| serde_json::json!({"instance_id": i.instance_id, "generation": i.generation, "pid": i.pid, "uid": i.uid, "members": i.members.len(), "started_ms": i.started_ms, "run": i.manager_run_id})),
+                operation: op,
+                recovery,
+                blockers: if matches!(rt.obs.liveness, Live::Absent | Live::Zombie) || rt.hang.as_ref().and_then(|h| h.confirmed_hung).unwrap_or(false) { rt.recovery_blockers.clone() } else { vec![] },
+                suppressions: sups,
+                safety_blocks: blocks,
+                depends_on: s.depends_on.clone(),
+                last_exit: rt.last_exit.clone(),
+                log_sources,
+                capabilities: caps.into_iter().map(String::from).collect(),
+            }
+        })
+        .collect()
+}
+
+fn recovery_state(c: &Core, s: &crate::config::ServiceConfig, rec: Option<&ServiceRecord>, sups: &[Suppression], blocks: &[SafetyBlock]) -> &'static str {
+    let Some(r) = rec else { return "not_included" };
+    if !s.recovery.enabled || !s.enabled || s.management == Management::Observe {
+        return "disabled";
+    }
+    if r.desired == Desired::Stopped {
+        return "stopped_by_user";
+    }
+    if !blocks.is_empty() {
+        return "blocked";
+    }
+    if sups.iter().any(|x| {
+        matches!(
+            x.kind,
+            SuppressionKind::UserPause | SuppressionKind::RecoveryCancel | SuppressionKind::TaskPause
+        )
+    }) {
+        return "paused";
+    }
+    if !sups.is_empty() {
+        return "suppressed";
+    }
+    if r.budget.exhausted() {
+        return "exhausted";
+    }
+    if r.budget.next_allowed_ms > now_ms() {
+        return "waiting_retry";
+    }
+    let _ = c;
+    "allowed"
+}
+
+pub fn op_view(o: &Operation) -> serde_json::Value {
+    serde_json::json!({
+        "kind": "operation",
+        "operation_id": o.id,
+        "request_id": o.request_id,
+        "action": o.action.name(),
+        "source": o.source,
+        "targets": o.targets,
+        "groups": o.groups,
+        "phase": o.phase,
+        "outcome": o.outcome,
+        "items": o.items,
+        "steps": o.steps.iter().map(|s| serde_json::json!({"step_id": s.step_id, "service_id": s.service_id, "action": s.action, "state": s.state, "result": s.result, "exit_code": s.exit_code, "signal": s.signal, "started_ms": s.started_ms, "ended_ms": s.ended_ms})).collect::<Vec<_>>(),
+        "created_ms": o.created_ms,
+        "deadline_ms": o.deadline_ms,
+        "ended_ms": o.ended_ms,
+        "cancel_requested": o.cancel_requested,
+        "config_revision": o.config_revision,
+        "manager_run_id": o.run_id,
+        "error": o.error,
+        "extra": o.extra,
+        "output_source": format!("op:{}", o.id),
+    })
+}

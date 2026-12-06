@@ -1,0 +1,76 @@
+use super::daemon::{start_daemon, stop_daemon};
+use super::foreground::{start_foreground, stop_foreground};
+use super::gate::Fence;
+use crate::app::{Core, M, Manager};
+use crate::config::Mode;
+use crate::store::model::*;
+
+// Start
+
+pub(super) fn item(sid: &str, uid: &str) -> TargetResult {
+    TargetResult {
+        service_id: sid.into(),
+        uid: uid.into(),
+        ..Default::default()
+    }
+}
+
+pub fn uid_of(m: &Manager, sid: &str) -> String {
+    m.lock().state.services.get(sid).map(|r| r.uid.clone()).unwrap_or_default()
+}
+
+pub(super) fn fail(mut it: TargetResult, msg: impl Into<String>) -> TargetResult {
+    it.outcome = Some(Outcome::Failed);
+    it.message = Some(msg.into());
+    it
+}
+
+/// Pre-start safety: no unresolved blocks, no conflicting executor.
+pub fn start_blockers(c: &Core, sid: &str) -> Vec<String> {
+    let mut v = vec![];
+    if let Some(r) = c.state.services.get(sid) {
+        for b in c.state.safety_blocks.iter().filter(|b| b.service_uid == r.uid) {
+            v.push(format!("safety block {} ({:?}): {}", b.id, b.kind, b.reason));
+        }
+    }
+    v
+}
+
+pub async fn start_service(m: &M, op_id: &str, sid: &str, fence: Fence) -> TargetResult {
+    let cfg = m.cfg();
+    let Some(s) = cfg.services.get(sid).cloned() else {
+        return fail(item(sid, ""), "unknown service");
+    };
+    let uid = uid_of(m, sid);
+    let it = item(sid, &uid);
+    {
+        let c = m.lock();
+        let b = start_blockers(&c, sid);
+        if !b.is_empty() {
+            return fail(it, b.join("; "));
+        }
+    }
+    match s.mode {
+        Mode::Foreground => start_foreground(m, op_id, &s, it, fence).await,
+        Mode::Daemon => start_daemon(m, op_id, &s, it, fence).await,
+    }
+}
+
+// Stop
+
+pub async fn stop_service(m: &M, op_id: &str, sid: &str) -> TargetResult {
+    let cfg = m.cfg();
+    let uid = uid_of(m, sid);
+    let it = item(sid, &uid);
+    let Some(s) = cfg.services.get(sid).cloned() else {
+        return fail(it, "unknown service");
+    };
+    match s.mode {
+        Mode::Foreground => stop_foreground(m, op_id, &s, it).await,
+        Mode::Daemon => stop_daemon(m, op_id, &s, it).await,
+    }
+}
+
+pub(super) fn svc_uid(m: &Manager, sid: &str) -> String {
+    m.lock().state.services.get(sid).map(|r| r.uid.clone()).unwrap_or_default()
+}

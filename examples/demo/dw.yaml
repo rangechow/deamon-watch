@@ -1,0 +1,51 @@
+schema_version: 1
+project_id: demo
+defaults:
+  recovery: {enabled: true, max_attempts: 3, interval: 1s}
+services:
+  db:
+    mode: daemon
+    daemon:
+      inspect: {argv: [/usr/bin/python3, ./admin/daemon.py, inspect], response: dw-script-v2, timeout: 5s}
+      start: {argv: [/usr/bin/python3, ./admin/daemon.py, start], response: dw-script-v2, timeout: 10s}
+      stop: {argv: [/usr/bin/python3, ./admin/daemon.py, stop], response: dw-script-v2, timeout: 10s}
+      force_stop: {argv: [/usr/bin/python3, ./admin/daemon.py, force_stop], response: dw-script-v2, timeout: 5s}
+      confirmation: {interval: 200ms, timeout: 5s}
+      watch_interval: 1s
+    checks:
+      hang:
+        exec: {argv: [/usr/bin/python3, ./admin/daemon.py, check], response: dw-script-v2}
+        interval: 1s
+        timeout: 3s
+        failure_threshold: 2
+        success_threshold: 1
+    recovery: {on_hang: restart}
+    logs:
+      - {id: main, path: run/db.log}
+  api:
+    mode: foreground
+    foreground:
+      run: {argv: [/bin/sh, -c, 'echo "api up $$"; i=0; while true; do i=$((i+1)); echo "api tick $i 中文"; sleep 1; done']}
+      stop_timeout: 3s
+    depends_on:
+      db: {coupling: order}
+  worker:
+    mode: foreground
+    foreground:
+      run: {argv: [/bin/sh, -c, 'echo worker; sleep 3600']}
+      stop_timeout: 3s
+    depends_on:
+      api: {coupling: strong}
+groups:
+  backend: [api, worker]
+tools:
+  shell:
+    argv: [/bin/sh]
+    idle_timeout: 10m
+    max_runtime: 1h
+actions:
+  hello:
+    steps:
+      - {argv: [/bin/sh, -c, 'echo hello $DW_PARAM_NAME']}
+    params:
+      name: {type: string, required: true}
