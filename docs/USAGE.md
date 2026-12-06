@@ -16,7 +16,7 @@ export PATH="$PWD/target/release:$PATH"
 dw --version
 ```
 
-产物是 `target/release/dw`，当前版本输出 `dw 0.1.0`。上面的 `PATH` 只在当前 shell 及其子进程生效。若要在其他终端长期使用，可以把这个二进制安装到自己的 `PATH` 目录中。要运行仓库测试，执行 `cargo +stable test --locked`，端到端和终端测试需要环境允许创建本地 Unix 套接字和 PTY。
+产物是 `target/release/dw`，`dw --version` 显示当前版本号。上面的 `PATH` 只在当前 shell 及其子进程生效。若要在其他终端长期使用，可以把这个二进制安装到自己的 `PATH` 目录中。要运行仓库测试，执行 `cargo +stable test --locked`，端到端和终端测试需要环境允许创建本地 Unix 套接字和 PTY。
 
 ## 跑通仓库示例
 
@@ -171,7 +171,21 @@ dw 根据 PID 读取 UID、进程名和 OS 出生身份，生成内部实例 ID�
 | 跑维护任务并读输出 | `dw task run hello --param name=world --wait` 返回操作结果。用实际操作 ID 替换 `dw logs --source op:<操作ID>` 中的占位符，可读到 `hello world`。 |
 | 打开交互工具 | `dw tool start shell --attach`。依次按 Ctrl-A、Esc 可离开并保留工具。`dw tool list` 显示任务 ID，可用于 `dw tool attach <任务ID>` 或 `dw tool stop <任务ID>`。 |
 
-在脚本里要根据操作结果决定下一步时，加 `--wait`。异步命令不加它时，退出码 0 只表示管理器已受理。用 `dw operation list` 找到操作 ID，再用 `dw operation get <操作ID> --wait` 查看最终结果和各目标的失败原因。`dw status --format json` 适合自动读取状态。完整退出码见 [README](../README.md#cli-exit-codes)。
+在脚本里要根据操作结果决定下一步时，加 `--wait`。异步命令不加它时，退出码 0 只表示管理器已受理。用 `dw operation list` 找到操作 ID，再用 `dw operation get <操作ID> --wait` 查看最终结果和各目标的失败原因。`dw status --format json` 适合自动读取状态。
+
+### 退出码
+
+| 退出码 | 含义 |
+| --- | --- |
+| 0 | 成功、已受理，或启动结果为 `started` / `existing` |
+| 1 | 业务操作失败 |
+| 2 | 用法或配置错误 |
+| 3 | 部分失败 |
+| 4 | 等待或操作超时 |
+| 5 | 已取消 |
+| 6 | 结果未知 |
+| 7 | 连接、身份或兼容性问题，包括管理器未运行 |
+| 8 | 权限或协调冲突，包括已有管理器时执行 `run` |
 
 ## 修改并应用配置
 

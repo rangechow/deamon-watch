@@ -1,99 +1,98 @@
 # deamon-watch (`dw`)
 
-[中文使用指南](docs/USAGE.md) · 从源码编译，跑通示例，接入自己的服务并查看运行结果。
+**Manage multiple services on one machine or in one container, especially services that run in the background.**
 
-A Rust process supervisor that runs as a single binary. Each deployment root has at most one resident manager, which manages one project:
+dw is a Rust process supervisor delivered as a single executable. It brings a project's databases, APIs, workers, and existing daemons under one resident manager, with a shared CLI and TUI for control and observation.
 
-- **Foreground services:** dw starts long-running commands and supervises them directly.
-- **Daemon services:** dw can take over a running background service or start it on demand.
-- **Clients:** any number of CLI/TUI clients connect to the manager over local Unix sockets.
+[Usage guide (中文)](docs/USAGE.md) · [Example project](examples/demo/dw.yaml) · [Script integration](docs/SCRIPT-PROTOCOL.md)
 
-The design is in [docs/TECHNICAL-DESIGN.md](docs/TECHNICAL-DESIGN.md), the [detailed design](docs/design/README.md) and the [script protocol](docs/SCRIPT-PROTOCOL.md). Implementation status and differences from the design are in [docs/IMPLEMENTATION.md](docs/IMPLEMENTATION.md).
+## Core idea
 
-## Minimum requirements for a daemon service
+- **Manage services together.** Describe services, dependencies, groups, and recovery policies in YAML, then operate them individually or as a group.
+- **Work with existing background services.** Connect their start and stop commands, plus a reliable PID file or a read-only inspection script. dw can adopt an instance that is already running.
+- **Confirm the actual process state.** dw identifies the business process and checks its state before and after management actions. An unknown state blocks another launch; a successful start requires both a successful command and an observed live process.
+- **Keep management independent of the terminal.** The resident manager owns supervision and state. CLI and TUI clients can connect, disconnect, and reconnect while services remain managed.
 
-Provide a `start` command, a `stop` command, and one way to locate the running service. If your service maintains a reliable PID file for its main process, use `pid_file`. You can also supply a read-only `inspect` script that reports the instance through the three-field `dw-script-v2` response (`ret_code`, `message`, `pid`); existing `dw-script-v1` adapters remain supported. Existing start and stop scripts can report their results through exit codes or the same protocol.
+## Architecture
 
-Before starting a daemon, dw checks for a running instance and adopts it if found. When dw runs a start or stop command, it checks both the command result and the actual service state. Start succeeds once the command succeeds and dw observes the process alive. The application may still be initializing. Stop succeeds once the command succeeds and dw confirms the service and its known members have exited. [Daemon setup guide (中文)](docs/USAGE.md#后台服务的最小托管能力)
+```mermaid
+flowchart TB
+  subgraph host["One machine or container"]
+    direction TB
+    config["Project YAML<br/>Services, dependencies, recovery"]
+    clients["dw CLI / TUI"]
+    manager["dw manager<br/>One resident control process"]
+    adapter["Daemon adapter<br/>Start / stop commands + PID file or inspect"]
+    daemons["Background services<br/>Already running or started on demand"]
+    foreground["Foreground services<br/>Started directly by dw"]
+    deployment["Deployment root<br/>Locks, sockets, saved state and logs"]
 
-## Deployment root
+    config --> manager
+    clients <-->|"Local Unix sockets"| manager
+    manager <-->|"Inspect and control"| adapter
+    adapter <-->|"Locate, start, stop"| daemons
+    manager -->|"Launch and supervise"| foreground
+    manager <-->|"State and discovery"| deployment
+  end
 
-Any directory can host a deployment: pass `--root <dir>` (global flag) or set `DW_ROOT`.
-Uniqueness is enforced **per root** by `manager.lock` inside it. Without either, the
-install-level `/etc/deamon-watch/deployment-root` and then the platform default
-(`/var/lib/deamon-watch`, `/Library/Application Support/deamon-watch`) are used. Clients must
-use the same root as the manager.
+  classDef control fill:#dbeafe,stroke:#2563eb,color:#172554
+  classDef background fill:#dcfce7,stroke:#16a34a,color:#14532d
+  class manager control
+  class adapter,daemons background
+```
 
-## Build
+Each deployment root has at most one manager, managing one project with multiple services. Clients use the same root to find the manager and connect over local Unix sockets. The root is selected with `DW_ROOT` or `--root`; separate roots are separate deployments.
 
-The guide uses macOS arm64. The current Linux arm64 build fails a type check in the call to `getgrouplist`.
+The arrows show communication and control. Background services retain their own process lifecycle, while dw locates, observes, and manages their instances.
+
+## Background services come first
+
+A background service may already have its own launcher, PID file, and log files. To bring it under management, provide three capabilities:
+
+| Capability | What the service provides | What dw does |
+| --- | --- | --- |
+| Locate | A reliable main-process PID file or a read-only `inspect` script | Identifies the actual business process and observes whether it is running. |
+| Start | A command that launches the service into the background | Adopts an existing live instance, or starts one after confirming it is absent. |
+| Stop | A command that stops the intended instance | Checks the command result and confirms the service and its known members have exited. |
+
+Existing start and stop scripts can report results through exit codes. Inspection scripts can use the three-field `dw-script-v2` response (`ret_code`, `message`, `pid`); `dw-script-v1` remains supported. See the [daemon setup guide](docs/USAGE.md#后台服务的最小托管能力) for configuration and process-identity requirements.
+
+When the manager shuts down normally, daemon services keep running unless explicitly selected for stopping. The next manager checks surviving instances and adopts them again. Foreground services are stopped during normal manager shutdown. Services inside a container also remain subject to the container's lifetime.
+
+A live process can still be initializing. Application readiness must be checked with the application's own probes.
+
+## Run on a machine or in a container
+
+Choose how the **manager** runs independently of whether individual services use `daemon` or `foreground` mode:
+
+| Environment | Manager command | Behaviour |
+| --- | --- | --- |
+| A machine where management should continue after the terminal closes | `dw start -f dw.yaml` | Starts a detached resident manager. |
+| A container entrypoint or an external supervisor such as systemd / launchd | `dw run -f dw.yaml` | Keeps the manager in the foreground. |
+
+Both modes use the same service configuration, control rules, and CLI/TUI clients. Initialize a writable deployment root before starting; use a persistent directory when state must survive restarts. The [usage guide](docs/USAGE.md) covers setup and shutdown, including how to explicitly stop daemon services.
+
+## Control and visibility in one place
+
+- **Coordinate services:** start, stop, and restart services or groups with dependency ordering.
+- **Recover from failures:** configure restart budgets and hang checks, pause recovery for maintenance, and preserve manual stop intent across manager restarts.
+- **See what is running:** inspect process state, main-process CPU usage, RSS memory, uptime, live output, declared log files, and persisted log history.
+- **Operate the project:** run parameterized maintenance tasks and detachable interactive tools through the same manager.
+
+Use the CLI for scripts and the TUI for interactive work. JSON status output and documented [exit codes](docs/USAGE.md#退出码) support automation; asynchronous commands need `--wait` when the caller must know the final result.
+
+## Get started
+
+Build from the repository root:
 
 ```sh
-cargo build --release --locked # produces target/release/dw
+cargo build --release --locked
 export PATH="$PWD/target/release:$PATH"
-cargo test                     # unit tests + end-to-end tests (tests/e2e.rs)
+dw --version
 ```
 
-The PTY tests (`cargo test terminal`) need an environment where `openpty` is allowed.
+The current implementation is verified on **macOS arm64**. Linux arm64 currently fails to compile because of a `getgrouplist` argument type mismatch; see [implementation status](docs/IMPLEMENTATION.md) and [known issues](docs/TODO.md).
 
-## Quick start
+Follow the [usage guide](docs/USAGE.md) to run the included database/API/worker example, connect your own services, and inspect their status and logs. The [example configuration](examples/demo/dw.yaml) includes both service modes, dependencies, recovery, a maintenance task, and a terminal tool; its [Python daemon adapter](examples/demo/admin/daemon.py) demonstrates script integration.
 
-```sh
-# 1. Prepare the fixed deployment root once (default: /var/lib/deamon-watch on Linux,
-#    /Library/Application Support/deamon-watch on macOS; needs privileges).
-#    For local trials, relocate it for the whole deployment:
-export DW_ROOT="$HOME/.dw-deploy"           # use the same value in every client shell
-dw deployment init
-
-# 2. Validate and start (detached) — or `dw run` for container/systemd/launchd use
-dw config validate -f examples/demo/dw.yaml
-dw start -f examples/demo/dw.yaml
-dw wait -s db,api,worker --condition alive --timeout 30s
-
-# 3. Observe and control
-dw status
-dw service restart -s @backend --yes --wait
-dw logs --service api --follow
-dw logs --service db --source main          # declared log file
-dw recovery pause -s db
-dw recovery resume -s db
-dw task run hello --param name=world --wait
-dw tool start shell --attach                # Ctrl-A Esc detaches; the tool keeps running
-dw tui                                      # or: dw tui --read-only
-
-# 4. Apply new configuration (restarts the manager, keeps start/run mode, daemons keep running)
-dw config apply -f examples/demo/dw.yaml --yes --wait
-
-# 5. Inspect a running deployment
-dw diag bundle -o ./diag              # excludes business output by default
-dw logs --service api --persisted     # durable history across manager restarts
-# If a state commit failed, fix the storage issue and run: dw manager storage-retry
-
-# 6. Finish the demo. Omit --stop-daemons db to leave the daemon running.
-dw manager shutdown --stop-daemons db --wait
-dw state check --project demo         # offline: validate state.json, list backups
-# To restore a chosen backup: dw state restore --project demo --backup <file>
-dw completion zsh                     # shell completions
-```
-
-## CLI exit codes
-
-| code | meaning |
-|---|---|
-| 0 | success / accepted / `started` / `existing` |
-| 1 | business failure |
-| 2 | usage or configuration error |
-| 3 | partial failure |
-| 4 | wait or operation timeout |
-| 5 | cancelled |
-| 6 | result unknown |
-| 7 | connection, identity or compatibility problem (including "no manager") |
-| 8 | permission or coordination conflict (including `run` while a manager exists) |
-
-Without `--wait`, an exit code of 0 on an asynchronous command only means *accepted*. Use `dw status --format json` for a machine-readable service snapshot.
-
-## Configuration example
-
-`dw status` also displays main-process CPU%, RSS memory and uptime, sampled by dw directly from the OS. Unknown or expired samples display `-`; worker processes are not included.
-
-See [examples/demo/dw.yaml](examples/demo/dw.yaml). It contains a daemon service with a Python `dw-script-v2` adapter in [examples/demo/admin/daemon.py](examples/demo/admin/daemon.py), with an exec hang check and `on_hang: restart`. It also contains two foreground services with order/strong dependencies, a group, a PTY tool and a parameterised maintenance task.
+For implementation details, see the [technical design](docs/TECHNICAL-DESIGN.md), [module designs](docs/design/README.md), and [script protocol](docs/SCRIPT-PROTOCOL.md). Run `cargo test` to validate the project in an environment that allows OS process inspection, local Unix sockets, and PTYs.
