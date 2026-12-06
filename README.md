@@ -1,19 +1,30 @@
 # deamon-watch (`dw`)
 
+[![Version](https://img.shields.io/badge/dynamic/toml?url=https%3A%2F%2Fraw.githubusercontent.com%2Frangechow%2Fdeamon-watch%2Fmain%2FCargo.toml&query=%24.package.version&label=version&color=blue)](Cargo.toml)
+[![GitHub stars](https://img.shields.io/github/stars/rangechow/deamon-watch?style=flat)](https://github.com/rangechow/deamon-watch/stargazers)
+[![GitHub forks](https://img.shields.io/github/forks/rangechow/deamon-watch?style=flat)](https://github.com/rangechow/deamon-watch/forks)
+[![Open issues](https://img.shields.io/github/issues/rangechow/deamon-watch?style=flat)](https://github.com/rangechow/deamon-watch/issues)
+[![Last commit](https://img.shields.io/github/last-commit/rangechow/deamon-watch?style=flat)](https://github.com/rangechow/deamon-watch/commits/main/)
+[![Repository size](https://img.shields.io/github/repo-size/rangechow/deamon-watch?style=flat)](https://github.com/rangechow/deamon-watch)
+
 **Manage multiple services on one machine or in one container, especially services that run in the background.**
 
 dw is a Rust process supervisor delivered as a single executable. It brings a project's databases, APIs, workers, and existing daemons under one resident manager, with a shared CLI and TUI for control and observation.
 
-[Usage guide (中文)](docs/USAGE.md) · [Example project](examples/demo/dw.yaml) · [Script integration](docs/SCRIPT-PROTOCOL.md)
+[📖 Usage guide (中文)](docs/USAGE.md) · [🧪 Example project](examples/demo/dw.yaml) · [🔌 Script integration](docs/SCRIPT-PROTOCOL.md)
 
-## Core idea
+<a id="core-idea"></a>
+
+## 💡 Core idea
 
 - **Manage services together.** Describe services, dependencies, groups, and recovery policies in YAML, then operate them individually or as a group.
 - **Work with existing background services.** Connect their start and stop commands, plus a reliable PID file or a read-only inspection script. dw can adopt an instance that is already running.
 - **Confirm the actual process state.** dw identifies the business process and checks its state before and after management actions. An unknown state blocks another launch; a successful start requires both a successful command and an observed live process.
 - **Keep management independent of the terminal.** The resident manager owns supervision and state. CLI and TUI clients can connect, disconnect, and reconnect while services remain managed.
 
-## Architecture
+<a id="architecture"></a>
+
+## 🏗️ Architecture
 
 ```mermaid
 flowchart TB
@@ -45,7 +56,9 @@ Each deployment root has at most one manager, managing one project with multiple
 
 The arrows show communication and control. Background services retain their own process lifecycle, while dw locates, observes, and manages their instances.
 
-## Background services come first
+<a id="background-services-come-first"></a>
+
+## 🌙 Background services come first
 
 A background service may already have its own launcher, PID file, and log files. To bring it under management, provide three capabilities:
 
@@ -61,7 +74,9 @@ When the manager shuts down normally, daemon services keep running unless explic
 
 A live process can still be initializing. Application readiness must be checked with the application's own probes.
 
-## Run on a machine or in a container
+<a id="run-on-a-machine-or-in-a-container"></a>
+
+## 🖥️ Run on a machine or in a container
 
 Choose how the **manager** runs independently of whether individual services use `daemon` or `foreground` mode:
 
@@ -72,7 +87,9 @@ Choose how the **manager** runs independently of whether individual services use
 
 Both modes use the same service configuration, control rules, and CLI/TUI clients. Initialize a writable deployment root before starting; use a persistent directory when state must survive restarts. The [usage guide](docs/USAGE.md) covers setup and shutdown, including how to explicitly stop daemon services.
 
-## Control and visibility in one place
+<a id="control-and-visibility-in-one-place"></a>
+
+## 🎛️ Control and visibility in one place
 
 - **Coordinate services:** start, stop, and restart services or groups with dependency ordering.
 - **Recover from failures:** configure restart budgets and hang checks, pause recovery for maintenance, and preserve manual stop intent across manager restarts.
@@ -81,7 +98,9 @@ Both modes use the same service configuration, control rules, and CLI/TUI client
 
 Use the CLI for scripts and the TUI for interactive work. JSON status output and documented [exit codes](docs/USAGE.md#退出码) support automation; asynchronous commands need `--wait` when the caller must know the final result.
 
-## Get started
+<a id="get-started"></a>
+
+## 🚀 Get started
 
 Build from the repository root:
 
