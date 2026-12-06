@@ -5,7 +5,7 @@ mod lock;
 mod process;
 mod resources;
 
-pub use deployment::{DEFAULT_ROOT_LINUX, DEFAULT_ROOT_MACOS, DeploymentRoot, INSTALL_CONF, deployment_root};
+pub use deployment::{DEFAULT_ROOT_LINUX, DEFAULT_ROOT_MACOS, DeploymentRoot, EXECUTABLE_CONF, INSTALL_CONF, deployment_root};
 pub use lock::{FileLock, lock_held, set_cloexec};
 #[cfg(target_os = "macos")]
 pub use process::boot_time;

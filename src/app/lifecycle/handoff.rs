@@ -28,6 +28,7 @@ pub(super) fn spawn_handoff_helper(m: &M, digest: &str, op_id: &str, nonce: &str
         "--old-identity",
         &ident,
     ]);
+    cmd.arg("--root").arg(&m.ident.deployment_root);
     cmd.stdin(std::process::Stdio::null()).stdout(log.try_clone()?).stderr(log);
     unsafe {
         cmd.pre_exec(|| {

@@ -18,6 +18,28 @@ dw --version
 
 产物是 `target/release/dw`，`dw --version` 显示当前版本号。上面的 `PATH` 只在当前 shell 及其子进程生效。若要在其他终端长期使用，可以把这个二进制安装到自己的 `PATH` 目录中。要运行仓库测试，执行 `cargo +stable test --locked`，端到端和终端测试需要环境允许创建本地 Unix 套接字和 PTY。
 
+## 固定程序使用的部署目录
+
+可以在 `dw` 可执行文件旁放一个名为 `deployment-root` 的纯文本文件，内容为部署目录路径。路径可以是绝对路径，也可以相对 `dw` 所在目录；切换终端的工作目录不影响它。例如程序位于 `income_runtime/scripts/dw`，管理器部署在 `income_runtime/.dw-collection`，在 `scripts` 目录中设置一次：
+
+```sh
+printf '%s\n' '../.dw-collection' > deployment-root
+./dw deployment show
+./dw status
+```
+
+已有管理器可直接查询，无需重启。首次创建新部署时，再执行 `./dw deployment init` 和 `./dw start -f <服务配置.yaml>`。
+
+部署目录按以下优先级选择：
+
+1. `--root <目录>`。
+2. 非空的 `DW_ROOT` 环境变量。
+3. 可执行文件旁的 `deployment-root` 文件。
+4. `/etc/deamon-watch/deployment-root` 文件。
+5. 平台默认目录：macOS 为 `/Library/Application Support/deamon-watch`，Linux 为 `/var/lib/deamon-watch`。
+
+路径文件缺失、无法读取或内容为空时继续使用下一项。`dw deployment show` 的 `source` 字段会显示来源，程序旁配置为 `exe:deployment-root`。通过符号链接调用时，读取实际二进制所在目录的配置。`--root`、`DW_ROOT` 和系统配置中的相对路径仍以当前工作目录为基准。服务 YAML 继续由 `-f` 显式指定。
+
 ## 跑通仓库示例
 
 示例中，前台服务 `api` 依赖后台服务 `db`，前台服务 `worker` 又依赖 `api`。配置使用 `/usr/bin/python3` 和 `/bin/sh`。如果 Python 安装在其他位置，将下方示例副本的 `dw.yaml` 中所有 `/usr/bin/python3` 改为实际解释器的绝对路径。参见[示例配置](../examples/demo/dw.yaml)。

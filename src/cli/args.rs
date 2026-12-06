@@ -4,7 +4,7 @@ use std::path::PathBuf;
 #[derive(Parser, Debug)]
 #[command(name = "dw", version, about = "deamon-watch: resident manager for foreground and daemon services")]
 pub struct Cli {
-    /// Deployment root (any directory; one manager per root). Also DW_ROOT.
+    /// Deployment root (also DW_ROOT); defaults to deployment-root beside the executable, then system settings.
     #[arg(long, global = true, env = "DW_ROOT")]
     pub root: Option<PathBuf>,
     #[command(subcommand)]

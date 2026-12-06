@@ -27,9 +27,13 @@ Platform: developed and verified on **macOS arm64** only. Linux code paths (`/pr
 
 ## Deployment root
 
-Any directory may hold a deployment: `--root <dir>` (global flag) or `DW_ROOT`. Defaults and
-an install-level file are still honoured (`/etc/deamon-watch/deployment-root`, then the
-platform default). Uniqueness is enforced **per root** by `manager.lock` inside it: one
+Any directory may hold a deployment. Selection order: `--root <dir>` (global flag), `DW_ROOT`,
+a `deployment-root` file beside the actual executable, `/etc/deamon-watch/deployment-root`,
+then the platform default. Pointer files contain a plain path; missing, unreadable or empty
+files are ignored. Relative paths in the executable-local file use the executable's directory
+(symlinks resolved); flag, environment and install-file relative paths retain cwd semantics.
+Apply handoffs pass the selected root explicitly to their child processes.
+Uniqueness is enforced **per root** by `manager.lock` inside it: one
 resident manager per root, not per machine (this is the decision taken for this
 implementation; see TODO for the machine-wide option). Clients must use the same root as the
 manager; `dw instances list` shows which root is in effect.

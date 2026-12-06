@@ -264,6 +264,8 @@ async fn exit_flow(m: &M, op: &Operation) {
                 let argv = vec![
                     exe,
                     "__successor".into(),
+                    "--root".into(),
+                    m.ident.deployment_root.display().to_string(),
                     "--project".into(),
                     m.ident.project_id.clone(),
                     "--candidate".into(),

@@ -688,6 +688,123 @@ fn persisted_output_and_diagnostics() {
 }
 
 #[test]
+fn executable_local_deployment_root() {
+    // Copy the binary so each test has its own executable-local configuration.
+    // Keep the relative deployment path within macOS's Unix socket path limit.
+    let work = tempfile::tempdir_in("/tmp").unwrap();
+    let root = tempfile::Builder::new().prefix(".dw-collection-").tempdir_in(work.path()).unwrap();
+    let e = Env { root, work };
+    let scripts = e.work.path().join("scripts");
+    let elsewhere = e.work.path().join("elsewhere");
+    std::fs::create_dir(&scripts).unwrap();
+    std::fs::create_dir(&elsewhere).unwrap();
+    let scripts = scripts.canonicalize().unwrap();
+    let elsewhere = elsewhere.canonicalize().unwrap();
+    let bin = scripts.join("dw");
+    std::fs::copy(BIN, &bin).unwrap();
+    let pointer = scripts.join("deployment-root");
+    let run = |exe: &Path, args: &[&str], env_root: Option<&Path>| {
+        let mut cmd = Command::new(exe);
+        cmd.args(args).current_dir(&elsewhere).env_remove("DW_ROOT");
+        if let Some(root) = env_root {
+            cmd.env("DW_ROOT", root);
+        }
+        let o = cmd.output().unwrap();
+        (
+            o.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&o.stdout).into_owned(),
+            String::from_utf8_lossy(&o.stderr).into_owned(),
+        )
+    };
+    let show = ["deployment", "show", "--format", "json"];
+    let (code, baseline, err) = run(&bin, &show, None);
+    assert_eq!(code, 0, "{baseline}{err}");
+    assert!(err.is_empty(), "{err}");
+    // An empty local pointer retains the existing system/default selection.
+    std::fs::write(&pointer, " \n\t").unwrap();
+    let (code, empty, err) = run(&bin, &show, None);
+    assert_eq!(code, 0, "{empty}{err}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&empty).unwrap(),
+        serde_json::from_str::<Value>(&baseline).unwrap()
+    );
+    // A pointer in cwd must not affect selection. Relative paths use the binary directory.
+    std::fs::write(elsewhere.join("deployment-root"), "/wrong-cwd-root").unwrap();
+    let relative = format!("../{}", e.root.path().file_name().unwrap().to_str().unwrap());
+    std::fs::write(&pointer, format!("  {relative}\n")).unwrap();
+    let (code, out, err) = run(&bin, &show, None);
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(err.is_empty(), "{err}");
+    let v: Value = serde_json::from_str(&out).unwrap();
+    let selected = scripts.join(&relative);
+    assert_eq!(v["deployment_root"], selected.to_str().unwrap());
+    assert_eq!(v["source"], "exe:deployment-root");
+    // Absolute pointers are accepted too, including when invoked via a symlink elsewhere.
+    std::fs::write(&pointer, e.root.path().to_str().unwrap()).unwrap();
+    let link = elsewhere.join("dw");
+    std::os::unix::fs::symlink(&bin, &link).unwrap();
+    let (code, out, err) = run(&link, &show, None);
+    assert_eq!(code, 0, "{out}{err}");
+    let v: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["deployment_root"], e.root.path().to_str().unwrap());
+    assert_eq!(v["source"], "exe:deployment-root");
+    // DW_ROOT overrides the local pointer, and --root overrides DW_ROOT.
+    let (code, out, err) = run(&bin, &show, Some(Path::new("env-root")));
+    assert_eq!(code, 0, "{out}{err}");
+    let v: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["deployment_root"], elsewhere.join("env-root").to_str().unwrap());
+    assert_eq!(v["source"], "env:DW_ROOT");
+    let (code, out, err) = run(&bin, &["--root", "flag-root", "deployment", "show", "--format", "json"], Some(e.root.path()));
+    assert_eq!(code, 0, "{out}{err}");
+    let v: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["deployment_root"], elsewhere.join("flag-root").to_str().unwrap());
+    // Exercise init, missing-manager diagnostics, detached startup, status and apply.
+    std::fs::write(&pointer, &relative).unwrap();
+    let (code, out, err) = run(&bin, &["deployment", "init"], None);
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(out.starts_with("deployment "), "{out}");
+    assert!(err.is_empty(), "{err}");
+    let (code, out, err) = run(&bin, &["status"], None);
+    assert_eq!(code, 7, "{out}{err}");
+    assert!(out.is_empty(), "{out}");
+    assert!(err.contains(&format!("no manager in deployment {}", selected.display())), "{err}");
+    let cfg = e.write("local.yaml", &fg_config(""));
+    let (code, out, err) = run(&bin, &["start", "-f", cfg.to_str().unwrap()], None);
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(out.starts_with("started: manager run "), "{out}");
+    assert!(err.is_empty(), "{err}");
+    let (code, out, err) = run(&bin, &["wait", "-s", "a,b", "--condition", "alive", "--timeout", "20s"], None);
+    assert_eq!(code, 0, "{out}{err}");
+    // A running manager must retain its deployment during apply if the pointer changes.
+    std::fs::write(&pointer, "../different-deployment").unwrap();
+    std::fs::write(&cfg, fg_config("groups:\n  all: [a, b]\n")).unwrap();
+    let (code, out, err) = run(
+        &bin,
+        &[
+            "--root",
+            e.root.path().to_str().unwrap(),
+            "config",
+            "apply",
+            "-f",
+            cfg.to_str().unwrap(),
+            "--yes",
+            "--wait",
+        ],
+        None,
+    );
+    assert_eq!(code, 0, "{out}{err}");
+    std::fs::write(&pointer, &relative).unwrap();
+    let (code, out, err) = run(&bin, &["status"], None);
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(out.contains("project t"), "{out}");
+    assert!(out.contains("foreground"), "{out}");
+    assert!(err.is_empty(), "{err}");
+    let (code, out, err) = run(&bin, &["manager", "shutdown", "--wait"], None);
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(err.is_empty(), "{err}");
+}
+
+#[test]
 fn arbitrary_root_via_flag_and_env() {
     // the deployment root may be any directory; uniqueness is per root
     let a = tempfile::tempdir().unwrap();
@@ -1182,7 +1299,10 @@ services:
     let (code, out, err) = e.dw(&["config", "validate", "-f", p.to_str().unwrap()]);
     assert_eq!(code, 0, "{out}{err}");
     e.dw(&["start", "-f", p.to_str().unwrap()]);
-    e.wait_for("alive", |e| e.svc("a")["observed_liveness"] == "alive");
+    e.wait_for("startup complete", |e| {
+        let service = e.svc("a");
+        service["observed_liveness"] == "alive" && service["operation"].is_null()
+    });
     // reads work
     let (code, _, _) = e.dw(&["status"]);
     assert_eq!(code, 0);

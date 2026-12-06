@@ -50,7 +50,7 @@ flowchart TB
   class adapter,daemons background
 ```
 
-Each deployment root has at most one manager, managing one project with multiple services. Clients use the same root to find the manager and connect over local Unix sockets. The root is selected with `DW_ROOT` or `--root`; separate roots are separate deployments.
+Each deployment root has at most one manager, managing one project with multiple services. Clients use the same root to find the manager and connect over local Unix sockets. Select the root with `--root`, `DW_ROOT`, or a `deployment-root` file beside the executable (in that order); separate roots are separate deployments. Relative paths in that file are resolved from the executable's directory. See the [usage guide](docs/USAGE.md#固定程序使用的部署目录) for setup and system defaults.
 
 The arrows show communication and control. Background services retain their own process lifecycle, while dw locates, observes, and manages their instances.
 
