@@ -1,11 +1,9 @@
 # deamon-watch (`dw`)
 
 [![Version](https://img.shields.io/badge/dynamic/toml?url=https%3A%2F%2Fraw.githubusercontent.com%2Frangechow%2Fdeamon-watch%2Fmain%2FCargo.toml&query=%24.package.version&label=version&color=blue)](Cargo.toml)
-[![GitHub stars](https://img.shields.io/github/stars/rangechow/deamon-watch?style=flat)](https://github.com/rangechow/deamon-watch/stargazers)
-[![GitHub forks](https://img.shields.io/github/forks/rangechow/deamon-watch?style=flat)](https://github.com/rangechow/deamon-watch/forks)
-[![Open issues](https://img.shields.io/github/issues/rangechow/deamon-watch?style=flat)](https://github.com/rangechow/deamon-watch/issues)
-[![Last commit](https://img.shields.io/github/last-commit/rangechow/deamon-watch?style=flat)](https://github.com/rangechow/deamon-watch/commits/main/)
-[![Repository size](https://img.shields.io/github/repo-size/rangechow/deamon-watch?style=flat)](https://github.com/rangechow/deamon-watch)
+[![Rust edition](https://img.shields.io/badge/dynamic/toml?url=https%3A%2F%2Fraw.githubusercontent.com%2Frangechow%2Fdeamon-watch%2Fmain%2FCargo.toml&query=%24.package.edition&label=Rust%20edition&logo=rust&color=93450a)](https://doc.rust-lang.org/edition-guide/rust-2024/index.html)
+[![Code style: rustfmt](https://img.shields.io/badge/code%20style-rustfmt-blue)](rustfmt.toml)
+[![Lint: Clippy](https://img.shields.io/badge/lint-Clippy-blue)](https://doc.rust-lang.org/clippy/)
 
 **Manage multiple services on one machine or in one container, especially services that run in the background.**
 
@@ -114,4 +112,6 @@ The current implementation is verified on **macOS arm64**. Linux arm64 currently
 
 Follow the [usage guide](docs/USAGE.md) to run the included database/API/worker example, connect your own services, and inspect their status and logs. The [example configuration](examples/demo/dw.yaml) includes both service modes, dependencies, recovery, a maintenance task, and a terminal tool; its [Python daemon adapter](examples/demo/admin/daemon.py) demonstrates script integration.
 
-For implementation details, see the [technical design](docs/TECHNICAL-DESIGN.md), [module designs](docs/design/README.md), and [script protocol](docs/SCRIPT-PROTOCOL.md). Run `cargo test` to validate the project in an environment that allows OS process inspection, local Unix sockets, and PTYs.
+For implementation details, see the [technical design](docs/TECHNICAL-DESIGN.md), [module designs](docs/design/README.md), and [script protocol](docs/SCRIPT-PROTOCOL.md).
+
+Development checks use `cargo fmt --all -- --check`, `cargo clippy --locked --all-targets -- -D warnings`, and `cargo test`. Tests need an environment that allows OS process inspection, local Unix sockets, and PTYs.

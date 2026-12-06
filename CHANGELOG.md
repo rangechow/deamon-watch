@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.4 - 2026-12-06
+
+- 移除 README 中的 GitHub 仓库统计徽章，改为 Rust edition、rustfmt 和 Clippy 工具徽章，保留动态版本徽章。
+- 补充格式检查、Clippy 静态检查和测试命令。
+
 ## 0.1.3 - 2026-12-06
 
 - 为 README 的章节和文档导航添加 emoji，并保留原有章节锚点。
