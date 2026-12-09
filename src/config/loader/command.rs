@@ -45,7 +45,7 @@ pub(super) fn decode_command(
         node,
         path,
         &[
-            "argv",
+            "command",
             "cwd",
             "env",
             "response",
@@ -89,11 +89,11 @@ pub(super) fn decode_command(
         }
         s
     };
-    let argv_raw = o.req(cx, "argv").and_then(|_| o.str_list(cx, "argv"));
+    let argv_raw = o.command_list(cx);
     let mut argv = Vec::new();
     if let Some(raw) = argv_raw {
         if raw.is_empty() && !cx.partial {
-            cx.err("invalid_value", o.get("argv").map(|n| &n.loc), &o.p("argv"), "argv must not be empty");
+            cx.err("invalid_value", o.get("command").map(|n| &n.loc), &o.p("command"), "command must not be empty");
         }
         for i in &literal {
             if *i >= raw.len() {
@@ -106,15 +106,22 @@ pub(super) fn decode_command(
             } else {
                 match interpolate(&a, &env) {
                     Ok(v) => argv.push(v),
-                    Err(e) => cx.err("missing_env", None, &format!("{}[{i}]", o.p("argv")), e),
+                    Err(e) => cx.err("missing_env", None, &format!("{}[{i}]", o.p("command")), e),
                 }
             }
         }
-        if let Some(first) = argv.first_mut()
-            && first.contains('/')
-            && !first.starts_with('/')
-        {
-            *first = res.path(&cwd, first).display().to_string();
+        if let Some(first) = argv.first_mut() {
+            if first.is_empty() && !cx.partial {
+                cx.err(
+                    "invalid_value",
+                    o.get("command").map(|n| &n.loc),
+                    &format!("{}[0]", o.p("command")),
+                    "command[0] (the executable) must not be empty",
+                );
+            }
+            if first.contains('/') && !first.starts_with('/') {
+                *first = res.path(&cwd, first).display().to_string();
+            }
         }
     }
     let response = match (o.str_opt(cx, "response"), kind) {

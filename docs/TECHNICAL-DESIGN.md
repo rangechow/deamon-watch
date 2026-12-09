@@ -215,15 +215,17 @@ IO 任务持有增量解码器、完整帧缓冲及写入偏移。select! 或超
 - 每个有效值保留来源文件、字段路径和覆盖位置。运行配置查询只读管理器快照，不重新解释客户端当前目录下的文件。
 - 根目录缺省为第一个基础配置文件所在目录，加载后固定为绝对路径；配置/环境文件相对路径以此为基准，动作可显式指定服务工作目录。
 - 执行环境优先级：管理器启动时选定的环境快照 → 项目环境文件 → 项目 env → 服务环境文件 → 服务 env → 动作 env。每层独立构造，通过子进程 Command 的环境接口设置，不在运行期修改管理器全局环境。
-- 仅指定字段支持 `${VAR}` 插值，缺失报错；`$$` 保留字面 `$`，结果不二次展开。argv 参数保留空格与等号；不先插值整份 YAML 文本。
-- 已声明 shell 的脚本文本按配置交给明确 shell 执行，默认不做 dw 插值；需要 dw 提供的变量通过显式环境传入，避免 shell 与配置重复展开。
+- 仅指定字段支持 `${VAR}` 插值，缺失报错；`$$` 保留字面 `$`，结果不二次展开。`command` 参数保留空格与等号；不先插值整份 YAML 文本。
+- 已声明 shell 的脚本文本通过 `literal_args` 标注对应的 `command` 下标后，原样交给明确 shell 执行，不做 dw 插值；需要 dw 提供的变量通过显式环境传入，避免 shell 与配置重复展开。
 
 ### 5.2 配置形态示例
+
+dw 0.6.0 起采用配置 schema 2，命令字段统一为 `command` 非空数组，旧 `argv` 不再作为 YAML 别名接受。`daemon` 保留固定生命周期动作，`actions` 保留自定义维护动作；Shell 必须显式声明。所有命令入口与配置查询同步使用新字段，内部持久格式保持兼容，边界见[配置详细设计](design/05-CONFIGURATION.md#11-配置-schema-2-与命令字段)，迁移操作见[使用指南](USAGE.md#从-05-及更早版本升级配置)。
 
 以下数值仅说明字段类型与关系，不是首版性能指标或业务默认参数。`daemon` 的脚本接口概要见第 7 节，完整请求、响应及兼容规则见 [脚本协议](SCRIPT-PROTOCOL.md)。
 
 ```yaml
-schema_version: 1
+schema_version: 2
 project_id: example-local
 root_dir: /opt/example
 defaults:
@@ -240,10 +242,10 @@ services:
     management: managed
     resource_key: example-db
     daemon:
-      inspect: {argv: [./admin/db, inspect], response: dw-script-v2, timeout: 2s}
-      start: {argv: [./admin/db, start], response: dw-script-v2, timeout: 20s}
-      stop: {argv: [./admin/db, stop], response: dw-script-v2, timeout: 20s}
-      force_stop: {argv: [./admin/db, force-stop], response: dw-script-v2, timeout: 5s}
+      inspect: {command: [./admin/db, inspect], response: dw-script-v2, timeout: 2s}
+      start: {command: [./admin/db, start], response: dw-script-v2, timeout: 20s}
+      stop: {command: [./admin/db, stop], response: dw-script-v2, timeout: 20s}
+      force_stop: {command: [./admin/db, force-stop], response: dw-script-v2, timeout: 5s}
       confirmation: {interval: 250ms, timeout: 5s}
     logs:
       - {id: main, type: file, path: logs/db.log}
@@ -252,13 +254,13 @@ services:
     enabled: true
     management: managed
     foreground:
-      run: {argv: [./bin/api, --config, conf/api.yaml]}
+      run: {command: [./bin/api, --config, conf/api.yaml]}
       stop_timeout: 15s
     depends_on:
       db: {coupling: order}
     checks:
       hang:
-        exec: {argv: [./admin/api-progress], response: dw-script-v2}
+        exec: {command: [./admin/api-progress], response: dw-script-v2}
         interval: 5s
         timeout: 2s
         failure_threshold: 3
@@ -271,7 +273,7 @@ services:
     enabled: true
     management: managed
     foreground:
-      run: {argv: [./bin/worker]}
+      run: {command: [./bin/worker]}
       stop_timeout: 15s
     depends_on:
       api: {coupling: strong}
@@ -280,7 +282,7 @@ frontend_sessions:
   max_lifetime: 8h
 tools:
   diagnostics:
-    argv: [/bin/sh]
+    command: [/bin/sh]
     cwd: /opt/example
     targets: []
     concurrency: none
@@ -294,10 +296,10 @@ actions:
     continue_on_failure: false
     timeout: 30m
     steps:
-      - argv: [./admin/db, cleartsm]
+      - command: [./admin/db, cleartsm]
         timeout: 2m
     cleanup:
-      - argv: [/bin/sh, ./admin/after-cleartsm.sh]
+      - command: [/bin/sh, ./admin/after-cleartsm.sh]
 ```
 
 命令级前后置步骤与启动裁决的写法：
@@ -305,17 +307,17 @@ actions:
 ```yaml
 daemon:
   start:
-    argv: [./admin/db, start]
+    command: [./admin/db, start]
     response: exit_code
     alive_overrides_command: lax        # strict（默认）/ lax / error
     before:
-      - {argv: [./admin/prepare-start.sh], timeout: 30s}
+      - {command: [./admin/prepare-start.sh], timeout: 30s}
     after_success:
-      - {argv: [./admin/notify.sh, ok]}
+      - {command: [./admin/notify.sh, ok]}
     after_failure:
-      - {argv: [./admin/notify.sh, fail]}
+      - {command: [./admin/notify.sh, fail]}
     cleanup:
-      - {argv: [./admin/release-start.sh], timeout: 5s}
+      - {command: [./admin/release-start.sh], timeout: 5s}
 ```
 
 服务映射的键就是稳定 `service_id`，显示名称另设。首次纳入时另分配持久 service_uid 标识这次服务登记，所有实例、预算和暂停绑定此 UID。仅改显示名保留 UID；已完成解除管理后重用同名 ID 建立新登记，旧记录保留为历史而不自动继承。替换为不同业务应使用新 ID，不能以修改启动命令作为隐含身份迁移；同一业务的命令升级不自动清空控制记录。管理方式变化须先处置旧实例，再显式应用，相关影响展示给用户。
@@ -326,7 +328,7 @@ daemon:
 
 ### 5.2.1 命令级前后置步骤
 
-前后置步骤绑定到具体命令，不设服务级集合。`CommandSpec` 增加四个字段，均为命名 argv 动作列表，各自可声明执行截止时间：
+前后置步骤绑定到具体命令，不设服务级集合。`CommandSpec` 增加四个字段，均为命令对象列表，每项使用 `command` 数组，各自可声明执行截止时间：
 
 | 字段 | 时机 | 失败影响 |
 |---|---|---|
@@ -349,7 +351,7 @@ daemon:
 
 **迁移**：服务级 `hooks`（`prepare`/`after_success`/`on_failure`/`cleanup`）已删除。旧配置中的该字段按未知字段拒绝，不静默忽略；原四相位按需迁移到各命令的同名字段。
 
-不用 YAML 表达任意循环、条件编程或自动补偿语言。参数按声明类型和允许值校验，作为 argv 或环境值传入，不拼接为未声明 shell 文本。
+不用 YAML 表达任意循环、条件编程或自动补偿语言。参数按声明类型和允许值校验，作为独立参数或环境值传入，不拼接为未声明 shell 文本。
 
 各命令的前后置步骤，以及已声明的实例检查命令，在执行时由 dw 注入本次操作的实际来源与本次已用恢复次数，供动作据此分支。注入只发生在受控命令的执行环境与结构化请求中，不写入业务日志、不写入业务进程环境，也不进入业务状态文件。
 
@@ -388,11 +390,11 @@ exec 前必须冻结 argv/env、停止运行时及写线程、关闭旧入口和
 
 Rust 管理器通过操作系统启动外部解释器或可执行文件，业务脚本不需要改写为 Rust，也不需要嵌入 Python 运行时或编写 FFI。Tokio 的 Command 支持程序路径、逐项参数、工作目录、子进程环境及标准流配置。[Tokio Command 文档](https://docs.rs/tokio/latest/tokio/process/struct.Command.html)
 
-以下分别为 daemon.start 和 daemon.stop 的命令对象片段，不是完整服务配置；路径均为示意，应替换为部署环境的实际位置。普通维护/钩子同样可用这些解释器和 argv 形式，但沿用任务参数与退出码执行契约，不要求输出脚本协议 JSON。
+以下分别为 daemon.start 和 daemon.stop 的命令对象片段，不是完整服务配置；路径均为示意，应替换为部署环境的实际位置。普通维护/钩子同样可用这些解释器和 `command` 数组形式，但沿用任务参数与退出码执行契约，不要求输出脚本协议 JSON。
 
 ```yaml
 # Python 管理动作：直接指定虚拟环境解释器，不依赖 activate。
-argv: [/opt/example/.venv/bin/python, -u, /opt/example/scripts/manage.py, start]
+command: [/opt/example/.venv/bin/python, -u, /opt/example/scripts/manage.py, start]
 response: dw-script-v2
 cwd: /opt/example
 env:
@@ -402,7 +404,7 @@ timeout: 30s
 
 ```yaml
 # shell 管理动作：脚本需要 bash 语法时，必须指定实际安装的 bash。
-argv: [/bin/bash, /opt/example/scripts/manage.sh, stop]
+command: [/bin/bash, /opt/example/scripts/manage.sh, stop]
 response: exit_code
 success_exit_codes: [0]
 cwd: /opt/example
@@ -412,7 +414,7 @@ timeout: 30s
 - Python 解释器、第三方包和所需 shell 由业务运行环境提供；dw 不隐式安装依赖、激活虚拟环境或读取登录 shell 初始化。解释器缺失与脚本执行失败分别报告。
 - 优先声明解释器绝对路径；使用程序名时只按已加载执行环境中的 PATH 解析。每个服务可以使用不同的 Python 虚拟环境，客户端目录或当前 shell 不改变该选择。
 - 显式解释器方式要求解释器可执行、脚本可读；直接执行脚本则需有效 shebang 与执行权限。配置校验只检查声明和允许的文件元数据，不运行脚本来验证它。
-- argv 每项是一个参数，不自动做 shell 拆词、通配符展开、管道或重定向。需要这些语义时声明 shell 脚本或固定的 shell -c 动作；用户参数单独传递，不拼进 shell 源码。
+- `command` 每项是一个参数，不自动做 shell 拆词、通配符展开、管道或重定向。需要这些语义时声明 shell 脚本或固定的 shell -c 动作；用户参数单独传递，不拼进 shell 源码。
 - 普通有限动作关闭交互 stdin；本协议覆盖的单服务管理/检查动作通过 `DW_REQUEST_FILE` 读取不可变 JSON 请求。结构化模式 stdout 只输出一个协议 JSON、日志写 stderr；显式 `exit_code` 模式允许 stdout/stderr 均为日志。两者均持续有界读取并保留退出结果。Python 持续日志可声明 -u 或由脚本主动刷新；dw 无法读取仍留在解释器缓冲区的内容。需要输入的脚本声明为工具任务，使用 PTY。
 - 长期前台运行的 Python/shell 程序按 foreground 托管，不套用上述有限动作 timeout；脚本自行后台化或调用已有管理器则按 daemon 接入。shell 包装长期程序时可使用 exec 简化实例归属；否则需保持等待并明确子进程范围。
 - 脚本退出码只说明动作执行结果。后台脚本启动或停止后，仍要核实真正的业务实例；解释器 PID 不能替代业务 PID，取消脚本也不能直接报告业务已停止。
@@ -566,7 +568,7 @@ stdio、控制 FD、CLOEXEC、进程组/会话和信号状态在 exec 前明确�
 
 ### 7.2 前台适配器
 
-- manager 启动明确 argv 的业务命令；默认 stdin 不连接用户终端，stdout/stderr 持续送入业务日志来源。
+- manager 启动 `command` 明确声明的业务命令；默认 stdin 不连接用户终端，stdout/stderr 持续送入业务日志来源。
 - 为受管实例建立独立进程组，注册身份与唯一退出等待者。业务命令必须长期前台运行，不自行 daemonize；需要后台化的命令改用 daemon 接入方式。
 - 启动操作在确认实例存活且非僵尸后完成，不等待业务命令执行结束，不增加 ready 检查。
 - 默认停止先正常终止，再按配置截止时间强制终止已确认的受管目标；可使用专用停止动作。信号或停止命令结束后重新确认实际状态。
@@ -600,7 +602,7 @@ PID 文件内置适配器接受两种内容形态：仅基础定位信息，或�
 
 | 协议部分 | 必须遵守的规则 |
 |---|---|
-| 输入 | 配置固定 argv/cwd/env；`DW_REQUEST_FILE` 指向 JSON 请求，包含调用/步骤/操作身份、action、截止时间、预期实例及参数；普通 stdin 关闭 |
+| 输入 | 配置固定 command/cwd/env；`DW_REQUEST_FILE` 指向 JSON 请求，包含调用/步骤/操作身份、action、截止时间、预期实例及参数；普通 stdin 关闭 |
 | 输出 | 显式 `response: dw-script-v2` 时 stdout 仅一个 JSON，stderr 为日志；`response: exit_code` 时 stdout/stderr 为日志，按 success_exit_codes 判定动作结果，不自动探测或降级 |
 | inspect | v2 返回 ret_code=0/1/2、message 和 pid；dw 补齐出生身份、UID、内部代次及僵尸状态，得到 alive/absent/zombie/unknown；多个候选、权限不足和冲突为 unknown |
 | 动作 | 退出结果、协议动作结果（v2 ret_code / v1 action_result）、实际业务后置条件分别保存；脚本成功不等于业务启动/停止，收到 JSON 不等于执行器结束 |

@@ -4,9 +4,9 @@
 use super::checks::{apply_verdict, run_check};
 use super::recovery::{maybe_reset_stable_window, reconsider};
 use crate::app::{HangState, HangStatus, Live, M, svc};
+use crate::config::model::LogSourceConfig;
 use crate::protocol::script::Verdict;
 use crate::util::now_ms;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::task::JoinHandle;
@@ -20,7 +20,7 @@ pub struct Watchers {
 
 struct Tailer {
     source: String,
-    path: PathBuf,
+    config: LogSourceConfig,
     max_line_bytes: usize,
     cancel: CancellationToken,
     worker: JoinHandle<()>,
@@ -63,7 +63,7 @@ pub async fn restart_watchers(m: &M) {
                 service
                     .logs
                     .iter()
-                    .any(|log| format!("svc:{sid}:{}", log.id) == tailer.source && log.path == tailer.path)
+                    .any(|log| format!("svc:{sid}:{}", log.id) == tailer.source && log == &tailer.config)
             }) && cfg.limits.max_line_bytes as usize == tailer.max_line_bytes;
             if unchanged {
                 retained.push(tailer);
@@ -122,16 +122,26 @@ fn install_watchers(m: &M, mut tailers: Vec<Tailer>) {
                 continue;
             }
             let token = m.shutdown.child_token();
-            let worker = crate::output::spawn_file_tailer(
-                m.logs.source(&source),
-                log.path.clone(),
-                cfg.limits.max_line_bytes as usize,
-                Duration::from_millis(500),
-                token.clone(),
-            );
+            let worker = match &log.path {
+                Some(path) => crate::output::spawn_file_tailer(
+                    m.logs.source(&source),
+                    path.clone(),
+                    cfg.limits.max_line_bytes as usize,
+                    Duration::from_millis(500),
+                    token.clone(),
+                ),
+                None => crate::output::spawn_file_set_tailer(
+                    m.logs.source(&source),
+                    log.paths.clone(),
+                    log.exclude.clone(),
+                    cfg.limits.max_line_bytes as usize,
+                    Duration::from_millis(500),
+                    token.clone(),
+                ),
+            };
             tailers.push(Tailer {
                 source,
-                path: log.path.clone(),
+                config: log.clone(),
                 max_line_bytes: cfg.limits.max_line_bytes as usize,
                 cancel: token,
                 worker,

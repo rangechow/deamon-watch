@@ -112,7 +112,11 @@ impl TerminalTask {
                 })
             });
         }
-        self.shared.parser.lock().unwrap().parser.set_size(nz(rows), nz(cols));
+        {
+            let mut state = self.shared.parser.lock().unwrap();
+            state.parser.set_size(nz(rows), nz(cols));
+            state.provenance.resize(rows, cols);
+        }
         self.shared.bump_revision();
         self.last_input_ms.store(now_ms(), Ordering::SeqCst);
         Ok(())

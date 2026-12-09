@@ -2,6 +2,7 @@ use super::command::{CmdKind, Steps, decode_command};
 use super::diagnostics::Ctx;
 use super::environment::{env_files, env_layer, interpolate};
 use super::fields::Obj;
+use super::logs::decode_logs;
 use super::paths::Res;
 use super::project::decode_recovery;
 use crate::config::model::*;
@@ -386,35 +387,7 @@ pub(super) fn decode_service(
         }
     }
     let recovery = decode_recovery(cx, o.get("recovery"), &o.p("recovery"));
-    let mut logs = Vec::new();
-    if let Some(ln) = o.get("logs") {
-        match &ln.kind {
-            NodeKind::Seq(v) => {
-                for (i, x) in v.iter().enumerate() {
-                    let lp = format!("{}[{i}]", o.p("logs"));
-                    if let Some(lo) = Obj::new(cx, x, &lp, &["id", "type", "path"]) {
-                        let id = lo.str_req(cx, "id").unwrap_or_default();
-                        match lo.str_opt(cx, "type").as_deref() {
-                            None | Some("file") => {}
-                            Some(t) => cx.err(
-                                "invalid_value",
-                                lo.get("type").map(|n| &n.loc),
-                                &lo.p("type"),
-                                format!("unknown log type '{t}'"),
-                            ),
-                        }
-                        if let Some(p) = lo.str_req(cx, "path") {
-                            match interpolate(&p, &senv) {
-                                Ok(p) => logs.push(LogSourceConfig { id, path: res.path(&cwd, &p) }),
-                                Err(e) => cx.err("missing_env", None, &lo.p("path"), e),
-                            }
-                        }
-                    }
-                }
-            }
-            _ => cx.err("invalid_type", Some(&ln.loc), &o.p("logs"), "expected list"),
-        }
-    }
+    let logs = decode_logs(cx, &o, &cwd, &senv, res);
     let display_name = o.str_opt(cx, "display_name").unwrap_or_else(|| sid.to_string());
     let resource_key = o.str_opt(cx, "resource_key");
     let mode = mode?;

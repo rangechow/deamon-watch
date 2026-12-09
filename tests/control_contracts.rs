@@ -119,13 +119,13 @@ impl Drop for Env {
     }
 }
 
-const SERVICE: &str = "mode: foreground, foreground: {run: {argv: [/bin/sleep, '120']}, stop_timeout: 1s}";
+const SERVICE: &str = "mode: foreground, foreground: {run: {command: [/bin/sleep, '120']}, stop_timeout: 1s}";
 
 #[test]
 fn planned_start_respects_disabled_recovery_without_charging_enabled_services() {
     let env = Env::new();
     let config =
-        format!("schema_version: 1\nproject_id: controls\nservices:\n  disabled: {{{SERVICE}, recovery: {{enabled: false}}}}\n  enabled: {{{SERVICE}}}\n");
+        format!("schema_version: 2\nproject_id: controls\nservices:\n  disabled: {{{SERVICE}, recovery: {{enabled: false}}}}\n  enabled: {{{SERVICE}}}\n");
     env.start(&config);
     env.wait("both initially running", || {
         env.service("disabled")["observed_liveness"] == "alive" && env.service("enabled")["observed_liveness"] == "alive"
@@ -143,7 +143,7 @@ fn planned_start_respects_disabled_recovery_without_charging_enabled_services() 
 #[test]
 fn exclusive_tool_keeps_its_claim_until_it_has_ended() {
     let env = Env::new();
-    env.start(&format!("schema_version: 1\nproject_id: controls\nservices:\n  a: {{{SERVICE}}}\ntools:\n  diagnostic:\n    argv: [/bin/sleep, '120']\n    targets: [a]\n    concurrency: exclusive\n"));
+    env.start(&format!("schema_version: 2\nproject_id: controls\nservices:\n  a: {{{SERVICE}}}\ntools:\n  diagnostic:\n    command: [/bin/sleep, '120']\n    targets: [a]\n    concurrency: exclusive\n"));
     env.wait("service alive", || env.service("a")["observed_liveness"] == "alive");
     env.idle();
     let tool = env.json(&["tool", "start", "diagnostic"]);
@@ -163,7 +163,7 @@ fn exclusive_tool_keeps_its_claim_until_it_has_ended() {
 #[test]
 fn runtime_task_preview_preserves_order_and_different_params_do_not_merge() {
     let env = Env::new();
-    env.start(&format!("schema_version: 1\nproject_id: controls\nservices:\n  a: {{{SERVICE}}}\n  b: {{{SERVICE}}}\nactions:\n  work:\n    targets_from: runtime\n    params:\n      value: {{type: string, required: true}}\n    steps:\n      - {{argv: [/bin/sleep, '2'], response: exit_code}}\n"));
+    env.start(&format!("schema_version: 2\nproject_id: controls\nservices:\n  a: {{{SERVICE}}}\n  b: {{{SERVICE}}}\nactions:\n  work:\n    targets_from: runtime\n    params:\n      value: {{type: string, required: true}}\n    steps:\n      - {{command: [/bin/sleep, '2'], response: exit_code}}\n"));
     env.wait("services alive", || {
         env.service("a")["observed_liveness"] == "alive" && env.service("b")["observed_liveness"] == "alive"
     });
@@ -182,7 +182,7 @@ fn runtime_task_preview_preserves_order_and_different_params_do_not_merge() {
 fn hang_recovery_waits_for_health_and_reports_persistent_hang_as_failure() {
     let env = Env::new();
     let check = env.write("check.py", "import json, os\nr=json.load(open(os.environ['DW_REQUEST_FILE']))\nprint(json.dumps({'ret_code':1,'message':'still hung','pid':r['expected_instance']['pid']}))\n");
-    env.start(&format!("schema_version: 1\nproject_id: controls\nservices:\n  a:\n    mode: foreground\n    foreground: {{run: {{argv: [/bin/sleep, '120']}}, stop_timeout: 1s}}\n    checks:\n      hang:\n        exec: {{argv: [/usr/bin/python3, '{}'], response: dw-script-v2}}\n        interval: 100ms\n        timeout: 1s\n        failure_threshold: 1\n        success_threshold: 2\n    recovery: {{on_hang: restart, max_attempts: 1, interval: 100ms, confirm_timeout: 700ms}}\n", check.display()));
+    env.start(&format!("schema_version: 2\nproject_id: controls\nservices:\n  a:\n    mode: foreground\n    foreground: {{run: {{command: [/bin/sleep, '120']}}, stop_timeout: 1s}}\n    checks:\n      hang:\n        exec: {{command: [/usr/bin/python3, '{}'], response: dw-script-v2}}\n        interval: 100ms\n        timeout: 1s\n        failure_threshold: 1\n        success_threshold: 2\n    recovery: {{on_hang: restart, max_attempts: 1, interval: 100ms, confirm_timeout: 700ms}}\n", check.display()));
     env.wait("recovery complete", || {
         env.json(&["operation", "list"])["items"]
             .as_array()
@@ -254,7 +254,7 @@ while True:
 "#,
     );
     // The child retains the PTY slave after leaving the original process group.
-    env.start(&format!("schema_version: 1\nproject_id: controls\nservices:\n  a: {{{SERVICE}}}\ntools:\n  escape:\n    argv: [/usr/bin/python3, '{}']\n    targets: [a]\n    concurrency: exclusive\n    pause_recovery: true\n", script.display()));
+    env.start(&format!("schema_version: 2\nproject_id: controls\nservices:\n  a: {{{SERVICE}}}\ntools:\n  escape:\n    command: [/usr/bin/python3, '{}']\n    targets: [a]\n    concurrency: exclusive\n    pause_recovery: true\n", script.display()));
     env.wait("service alive", || env.service("a")["observed_liveness"] == "alive");
     env.idle();
     env.ok(&["recovery", "pause", "-s", "a"]);

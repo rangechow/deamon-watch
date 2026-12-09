@@ -123,16 +123,16 @@ fn a46_acceptance_and_display_latency() {
     };
     e.dw(&["deployment", "init"]);
     // 12 foreground services, 200ms checks on one of them, one noisy writer
-    let mut cfg = String::from("schema_version: 1\nproject_id: load\nservices:\n");
+    let mut cfg = String::from("schema_version: 2\nproject_id: load\nservices:\n");
     for i in 0..12 {
-        cfg.push_str(&format!("  s{i}:\n    mode: foreground\n    foreground: {{run: {{argv: [/bin/sh, -c, \"i=0; while true; do echo tick-$i-{i}; sleep 0.05; done\"]}}, stop_timeout: 2s}}\n"));
+        cfg.push_str(&format!("  s{i}:\n    mode: foreground\n    foreground: {{run: {{command: [/bin/sh, -c, \"i=0; while true; do echo tick-$i-{i}; sleep 0.05; done\"]}}, stop_timeout: 2s}}\n"));
         cfg.push_str("    recovery: {max_attempts: 2, interval: 500ms}\n");
     }
     let pids = e.work.path().join("pids");
     std::fs::create_dir_all(&pids).unwrap();
     let adapter = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/daemon_pidfile.py");
     cfg.push_str(&format!(
-        "  slow:\n    mode: daemon\n    env: {{DEMO_STATE: '{}'}}\n    daemon:\n      inspect: {{argv: [/usr/bin/python3, '{}', inspect], response: dw-script-v1, timeout: 5s}}\n      start: {{argv: [/usr/bin/python3, '{}', start], response: dw-script-v1, timeout: 5s}}\n      stop: {{argv: [/usr/bin/python3, '{}', stop], response: dw-script-v1, timeout: 5s}}\n      force_stop: {{argv: [/usr/bin/python3, '{}', force_stop], response: dw-script-v1, timeout: 5s}}\n      confirmation: {{interval: 100ms, timeout: 3s}}\n      watch_interval: 1s\n    checks:\n      hang:\n        exec: {{argv: [/usr/bin/python3, '{}', check], response: dw-script-v1}}\n        interval: 200ms\n        timeout: 2s\n        failure_threshold: 100\n        success_threshold: 1\n",
+        "  slow:\n    mode: daemon\n    env: {{DEMO_STATE: '{}'}}\n    daemon:\n      inspect: {{command: [/usr/bin/python3, '{}', inspect], response: dw-script-v1, timeout: 5s}}\n      start: {{command: [/usr/bin/python3, '{}', start], response: dw-script-v1, timeout: 5s}}\n      stop: {{command: [/usr/bin/python3, '{}', stop], response: dw-script-v1, timeout: 5s}}\n      force_stop: {{command: [/usr/bin/python3, '{}', force_stop], response: dw-script-v1, timeout: 5s}}\n      confirmation: {{interval: 100ms, timeout: 3s}}\n      watch_interval: 1s\n    checks:\n      hang:\n        exec: {{command: [/usr/bin/python3, '{}', check], response: dw-script-v1}}\n        interval: 200ms\n        timeout: 2s\n        failure_threshold: 100\n        success_threshold: 1\n",
         pids.display(), adapter.display(), adapter.display(), adapter.display(), adapter.display(), adapter.display()
     ));
     let cfgp = e.work.path().join("load.yaml");

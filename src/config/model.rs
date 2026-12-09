@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-pub const SCHEMA_VERSION: u32 = 1;
+pub const SCHEMA_VERSION: u32 = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -84,6 +84,8 @@ pub enum Concurrency {
 /// level deep by construction.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CommandSpec {
+    /// Private wire name retained for frozen-candidate digests and pending cleanups.
+    /// YAML and public config views use `command`.
     pub argv: Vec<String>,
     pub cwd: PathBuf,
     pub env: BTreeMap<String, String>,
@@ -219,7 +221,14 @@ impl RecoveryConfig {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LogSourceConfig {
     pub id: String,
-    pub path: PathBuf,
+    /// A single literal path; retained for existing configurations and snapshots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<PathBuf>,
+    /// Absolute glob patterns, including an escaped literal service working directory.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paths: Vec<PathBuf>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude: Vec<PathBuf>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -291,6 +300,7 @@ pub struct GroupConfig {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ToolConfig {
     pub id: String,
+    /// Private wire name; YAML and public config views use `command`.
     pub argv: Vec<String>,
     pub cwd: PathBuf,
     pub env: BTreeMap<String, String>,
@@ -553,28 +563,5 @@ impl FrozenCandidate {
     }
 }
 
-/// Redacted view of the effective config for queries: environment values are masked.
-pub fn redacted(cfg: &ProjectConfig) -> serde_json::Value {
-    let mut v = serde_json::to_value(cfg).unwrap_or_default();
-    fn walk(v: &mut serde_json::Value) {
-        match v {
-            serde_json::Value::Object(m) => {
-                for (k, val) in m.iter_mut() {
-                    if k == "env" {
-                        if let serde_json::Value::Object(env) = val {
-                            for (_, ev) in env.iter_mut() {
-                                *ev = serde_json::Value::String("***".into());
-                            }
-                        }
-                    } else {
-                        walk(val);
-                    }
-                }
-            }
-            serde_json::Value::Array(a) => a.iter_mut().for_each(walk),
-            _ => {}
-        }
-    }
-    walk(&mut v);
-    v
-}
+// Preserve both config::redacted and config::model::redacted for callers.
+pub use super::view::redacted;

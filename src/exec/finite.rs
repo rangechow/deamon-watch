@@ -149,6 +149,17 @@ pub async fn finish_finite(
 
 /// Run a read-only finite command directly (inspect/check): no gate needed, bounded.
 pub async fn run_readonly(spec: &CommandSpec, extra_env: &BTreeMap<String, String>, timeout: Duration, sink: LineSink) -> FiniteResult {
+    run_readonly_cancellable(spec, extra_env, timeout, sink, tokio_util::sync::CancellationToken::new()).await
+}
+
+/// Cancellation is handled by the executor; callers must await this future through cleanup.
+pub async fn run_readonly_cancellable(
+    spec: &CommandSpec,
+    extra_env: &BTreeMap<String, String>,
+    timeout: Duration,
+    sink: LineSink,
+    cancel: tokio_util::sync::CancellationToken,
+) -> FiniteResult {
     match prepare(spec, extra_env, StdioMode::Piped) {
         Ok(mut p) => {
             match p.gate.try_release() {
@@ -168,7 +179,7 @@ pub async fn run_readonly(spec: &CommandSpec, extra_env: &BTreeMap<String, Strin
                     };
                 }
             }
-            finish_finite(p, timeout, true, sink, tokio_util::sync::CancellationToken::new(), false).await
+            finish_finite(p, timeout, true, sink, cancel, false).await
         }
         Err(e) => FiniteResult {
             exit_code: None,

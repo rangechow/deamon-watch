@@ -92,8 +92,8 @@ fn cross_uid_discovery_control_conflict_handoff_and_stale_entry_are_enforced() {
     };
     let first = dir.path().join("first.yaml");
     let second = dir.path().join("second.yaml");
-    std::fs::write(&first, "schema_version: 1\nproject_id: first-user\naccess: {read_uids: [1002]}\nservices: {}\n").unwrap();
-    std::fs::write(&second, "schema_version: 1\nproject_id: second-user\nservices: {}\n").unwrap();
+    std::fs::write(&first, "schema_version: 2\nproject_id: first-user\naccess: {read_uids: [1002]}\nservices: {}\n").unwrap();
+    std::fs::write(&second, "schema_version: 2\nproject_id: second-user\nservices: {}\n").unwrap();
     let started = run(1001, &roots[0], &["start", "-f", first.to_str().unwrap()]);
     assert_eq!(started.0, 0, "{started:?}");
     let read = run(1002, &roots[1], &["status", "--format", "json"]);

@@ -82,6 +82,8 @@ dw logs --service db --source main --tail 5
 
 分别可看到 `api tick` 和 `db tick`。刚启动时文件日志可能还没有新行，可在对应命令末尾加 `--follow` 等下一条，按 Ctrl-C 退出跟随。要浏览服务列表和日志，可运行 `dw tui --read-only`，用方向键选服务、`?` 查看帮助、`q` 退出主界面。
 
+`main` 是配置给日志来源起的名字。服务有多个轮转文件时，也可以把它们归入同一个来源，见[持续读取轮转日志](#持续读取轮转日志)。
+
 **4. 结束演示。** 如果还要试后面的日常操作或配置更新，把这一步留到最后。
 
 ```sh
@@ -93,19 +95,33 @@ dw instances list
 
 ## 为自己的项目写配置
 
+配置使用 `schema_version: 2`。所有可执行命令统一声明为 `command` 数组，包括前后台服务、执行型检查、维护步骤、前后置步骤和交互工具。`daemon` 保留固定生命周期动作，`actions.<名称>` 声明自定义维护操作。
+
+### 从 0.5 及更早版本升级配置
+
+0.6.0 删除 YAML 命令对象的 `argv` 字段，不提供别名兼容。升级时，逐一检查所有 `-f` 输入文件：
+
+1. 将命令对象的 `argv` 键改为 `command`，保留原数组元素和顺序。不要替换脚本正文、环境变量或业务参数中的同名文本。
+2. 将已声明的顶层 `schema_version: 1` 改为 `schema_version: 2`；只补充部分字段的覆盖文件仍可省略此字段。
+3. 使用新版本执行 `dw config validate -f dw.yaml` 和 `dw config show-effective -f dw.yaml`，多文件部署传入完整且顺序一致的 `-f` 列表。
+4. 明确退出旧版管理器后，用新版本和迁移后的配置重新启动。旧管理器不能通过配置热加载获得新字段支持。
+
+每个配置层都校验旧字段；即使后续文件提供了 `command`，残留的 `argv` 仍会报错并指出字段路径。`show-effective` 和配置 API 的命令字段统一输出 `command`。版本升级保留历史冻结配置和待重试清理任务的读取能力；无需手工替换状态文件中的字段。
+
 ### 可以在前台运行的程序
 
-在自己的项目目录新建 `dw.yaml`。下面是完整配置，可直接运行。接入实际服务时，把 `foreground.run.argv` 换成业务程序的前台启动命令，保留 stdout/stderr 用于日志。dw 跟踪这个长期运行的进程，程序本身无需实现脚本协议。若使用启动脚本，可用 `exec` 执行最后的业务命令，保持进程身份。
+在自己的项目目录新建 `dw.yaml`。下面是完整配置，可直接运行。接入实际服务时，把 `foreground.run.command` 换成业务程序的前台启动命令，保留 stdout/stderr 用于日志。dw 跟踪这个长期运行的进程，程序本身无需实现脚本协议。若使用启动脚本，可用 `exec` 执行最后的业务命令，保持进程身份。
 
 ```yaml
-schema_version: 1
+schema_version: 2
 project_id: heartbeat-demo
 services:
   heartbeat:
     mode: foreground
     foreground:
       run:
-        argv: [/bin/sh, -c, 'while true; do echo heartbeat; sleep 2; done']
+        command: [/bin/sh, -c, 'while true; do echo heartbeat; sleep 2; done']
+        literal_args: [2]
       stop_timeout: 5s
 ```
 
@@ -125,9 +141,31 @@ dw --root "$HOME/.dw-heartbeat" run -f dw.yaml
 | --- | --- |
 | 项目与服务的身份 | `project_id` 标识项目，`services` 下的键是 `-s` 使用的服务 ID。为同一个项目保留稳定的 ID。 |
 | 业务文件的位置 | YAML 的 `root_dir` 默认是第一个 `-f` 文件所在目录。服务的 `cwd` 相对此目录解析。命令默认在服务的 `cwd` 下执行，日志文件和 PID 文件的相对路径也以这个目录为基准。 |
-| 命令与环境 | `argv` 每项是一个参数。需要管道、循环或重定向时显式使用 shell。配置支持 `${VAR}` 插值。如需将 shell 正文原样传入，可在命令的 `argv` 同级设 `literal_args: [2]`，表示跳过第 3 项的插值。项目和服务可通过 `env` 或 `env_files` 提供变量。 |
+| 命令与环境 | `command` 是必填的非空数组，第一项是可执行程序，后续项是独立参数；不接受单个命令字符串。整数参数沿用转为文本的规则。需要管道、循环或重定向时显式使用 shell。配置支持 `${VAR}` 插值；Shell 正文用 `literal_args: [2]` 原样传入，表示跳过第 3 项的插值并保留 `$$`。项目和服务可通过 `env` 或 `env_files` 提供变量。 |
 | 环境差异 | 例如 `dw config validate -f dw.yaml -f production.yaml`。文件按顺序合并，同名映射逐键覆盖，列表整体替换。启动和应用时传同一组 `-f` 参数。`dw config show-effective -f dw.yaml -f production.yaml` 可以在启动前查看合并结果。 |
 | 服务依赖与分组 | 示例中的 `api.depends_on` 指向 `db`，`worker` 与 `api` 使用强依赖。同次操作中按依赖顺序启动、反序停止。强依赖组中某一步失败会阻止组内后续步骤。启动时，所选范围外的依赖需要已经存活。`groups.backend: [api, worker]` 让两者可用 `-s @backend` 一起选中。三种耦合与分组阶段的差别见[依赖耦合与分组阶段](#依赖耦合与分组阶段)。 |
+
+### 多行 Shell 命令
+
+下面是 `daemon.reload` 片段，路径和服务名需替换为实际值，完整服务仍需原有的定位、启动和停止配置：
+
+```yaml
+daemon:
+  reload:
+    command:
+      - /bin/sh
+      - -c
+      - |
+        /path/oper.sh proc-oper sync_bin_only server01 >> /path/oper.log &&
+        /path/oper.sh proc-oper reload server01 >> /path/oper.log
+    literal_args: [2]
+    response: exit_code
+    timeout: 60s
+```
+
+`|` 把多行正文作为一个数组元素，Shell 语义来自显式的 `/bin/sh -c`。这里的 `&&` 表示同步成功后才执行 reload；使用 `;` 则会在同步失败后继续执行。需要 Bash 扩展语法时显式使用 `/bin/bash`。
+
+`response` 与命令写法独立：传统脚本可用 `exit_code` 并输出普通日志；`dw-script-v2` 必须在 stdout 输出一个合法 JSON 响应，诊断写 stderr，不能把协议 stdout 全部重定向走。`inspect` 仍须返回结构化响应，或者使用 `pid_file` 定位进程。只需表达“先同步再 reload”时，也可以将同步命令放到 reload 的 `before`，分别配置超时并记录结果，见[命令级前后置步骤](#命令级前后置步骤)。
 
 ### 依赖耦合与分组阶段
 
@@ -182,9 +220,9 @@ PID 文件可只写 `<pid>`，也可写成 `<pid> <starttime>` 附带身份证�
 ```yaml
 mode: daemon
 daemon:
-  inspect: {argv: [/usr/bin/python3, ./admin/daemon.py, inspect], response: dw-script-v2}
-  start:   {argv: [/usr/bin/python3, ./admin/daemon.py, start],   response: dw-script-v2}
-  stop:    {argv: [/usr/bin/python3, ./admin/daemon.py, stop],    response: dw-script-v2}
+  inspect: {command: [/usr/bin/python3, ./admin/daemon.py, inspect], response: dw-script-v2}
+  start:   {command: [/usr/bin/python3, ./admin/daemon.py, start],   response: dw-script-v2}
+  stop:    {command: [/usr/bin/python3, ./admin/daemon.py, stop],    response: dw-script-v2}
 logs:
   - {id: main, path: run/db.log}
 ```
@@ -206,6 +244,45 @@ recovery:
 `backoff` 的三个字段必须同时给出；`slow_interval` 不得短于 `fast_interval`。人工启动与重启不会改写已经排好的下次尝试时间，次数上限仍然优先。未声明这两项时保持原来的单一固定间隔，且只有显式 `dw recovery reset` 会重置次数。
 
 `dw status --format json` 的 `recovery` 会一并给出 `stable_reset`、`backoff`、`last_reset_source`（`explicit` 或 `stable_window`）与 `last_reset_ms`，可直接判断当前次数是被谁清零的。
+
+### 持续读取轮转日志
+
+业务始终写同一个路径时，继续使用 `path`。dw 会跟随该路径的文件替换，并检测文件缩短：
+
+```yaml
+logs:
+  - {id: main, path: run/db.log}
+```
+
+业务按日期或编号创建新文件时，使用 `paths` 声明匹配规则，把这些文件归入同一个日志源。下面配置同时匹配 `db.log`、`db.log.1` 和 `db-2026-12-09.log` 等文件：
+
+```yaml
+logs:
+  - id: main
+    paths:
+      - "run/db.log"
+      - "run/db.log.*"
+      - "run/db-*.log"
+    exclude:
+      - "**/*.gz"
+      - "**/*.zip"
+```
+
+`path` 与 `paths` 二选一；`paths` 必须是非空列表，`exclude` 仅搭配 `paths` 使用。相对路径和匹配规则以服务的 `cwd` 为基准，支持环境变量插值。`*` 匹配单级目录内的名称，`?` 匹配一个字符，`[0-9]` 匹配字符范围，独立的 `**` 路径段匹配多级目录；建议给模式加引号。允许模式开头的 `../`，但通配目录之后不能再出现 `..`。压缩归档不作解压读取，请通过 `exclude` 排除。
+
+查看方式保持不变：
+
+```sh
+dw logs --service db --source main --tail 5 --follow
+```
+
+- dw 每 500 毫秒扫描匹配文件。第一次扫描时已经存在的文件从末尾开始采集；之后发现的新文件从头读取。`--tail` 查看的是 dw 已采集的记录，不直接回读原文件的旧内容。
+- 同一日志源中，重叠规则、硬链接或改名后的同一个文件按文件身份去重，各文件分别保留读取位置和未完成的半行。新旧文件可以同时追加，合并结果按采集顺序显示，不保证跨文件的业务时间顺序。
+- 文件集合中，文件读到末尾并静默 5 秒后释放句柄；仍在匹配范围内的文件保留内存进度，后续追加时重新打开并续读。固定 `path` 保留当前文件的句柄，轮转后的旧文件在静默宽限期后关闭。轮转后不再匹配规则的旧文件只在宽限期内继续跟踪；需要接收更晚的写入时，应让 `paths` 覆盖轮转后的名称。
+- 配置热加载时，日志源和采集配置不变会保留读取进度。此版本不持久化原始文件的读取位置；管理器重启后，已有文件仍从末尾开始。`--persisted` 读取已采集的留存记录，不用于补读管理器停机期间的原始文件。
+- 每个日志源最多保留 1024 个文件的内存进度、同时打开 128 个文件；每轮扫描最多检查 16384 个条目、收集 4096 个候选文件。触限会在日志和 `dw logs --list` 的 `resource_limit` 状态中提示，应缩小匹配范围或清理归档；句柄用满时等待空闲文件关闭。扫描支持文件符号链接及固定目录前缀中的符号链接，但不会递归进入通配扫描途中发现的符号链接目录。
+
+业务轮转优先采用“旧文件改名，再打开新文件写入”。复制后清空原文件的 `copytruncate` 存在复制与清空之间的丢失窗口；清空后快速写入也可能使截断无法被扫描发现。文件在被发现或读完前就被删除，同样无法保证补读。文件集合的采集不提供严格无丢失或恰好一次交付保证。
 
 ### 管理器自身诊断日志的容量
 
@@ -248,18 +325,18 @@ dw 根据 PID 读取 UID、进程名和 OS 出生身份，生成内部实例 ID�
 
 ```yaml
 daemon:
+  alive_overrides_command: strict       # strict（默认）/ lax / error
   start:
-    argv: [/opt/app/admin.sh, start]
+    command: [/opt/app/admin.sh, start]
     response: exit_code
-    alive_overrides_command: strict     # strict（默认）/ lax / error
     before:
-      - {argv: [/opt/app/prepare.sh], timeout: 30s}
+      - {command: [/opt/app/prepare.sh], timeout: 30s}
     after_success:
-      - {argv: [/opt/app/notify.sh, ok]}
+      - {command: [/opt/app/notify.sh, ok]}
     after_failure:
-      - {argv: [/opt/app/notify.sh, fail]}
+      - {command: [/opt/app/notify.sh, fail]}
     cleanup:
-      - {argv: [/opt/app/release.sh], timeout: 5s}
+      - {command: [/opt/app/release.sh], timeout: 5s}
 ```
 
 | 字段 | 时机 | 失败影响 |
@@ -284,7 +361,7 @@ actions:
     pause_recovery: true
     continue_on_failure: false
     steps:
-      - argv: [/opt/app/admin.sh, cleartsm]
+      - command: [/opt/app/admin.sh, cleartsm]
 ```
 
 ```sh

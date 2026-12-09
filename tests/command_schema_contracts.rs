@@ -1,0 +1,316 @@
+//! Schema 2 command names are a configuration contract, independent of stored argv.
+mod common;
+
+use dw::config::{LoadOptions, load};
+use serde_json::Value;
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::process::{Command, Output};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const BIN: &str = env!("CARGO_BIN_EXE_dw");
+const ALL_COMMANDS: &str = r#"schema_version: 2
+project_id: command-schema
+services:
+  argv:
+    mode: foreground
+    enabled: false
+    env: {argv: secret}
+    foreground:
+      run:
+        command: [/bin/true, foreground-run]
+        before: [{command: [/bin/true, before]}]
+        after_success: [{command: [/bin/true, after-success]}]
+        after_failure: [{command: [/bin/true, after-failure]}]
+        cleanup: [{command: [/bin/true, command-cleanup]}]
+      stop: {command: [/bin/true, foreground-stop]}
+    checks:
+      hang:
+        exec: {command: [/bin/true, check], response: dw-script-v2}
+  daemon:
+    mode: daemon
+    enabled: false
+    daemon:
+      inspect: {command: [/bin/true, inspect], response: dw-script-v2}
+      start: {command: [/bin/true, start], response: exit_code}
+      stop: {command: [/bin/true, stop], response: exit_code}
+      force_stop: {command: [/bin/true, force-stop], response: exit_code}
+      restart: {command: [/bin/true, restart], response: exit_code}
+      reload: {command: [/bin/true, reload], response: exit_code}
+actions:
+  argv:
+    targets: [argv]
+    params: {argv: {type: string}}
+    steps: [{command: [/bin/true, action-step]}]
+    cleanup: [{command: [/bin/true, action-cleanup]}]
+tools:
+  argv: {command: [/bin/true, tool]}
+"#;
+
+struct Files {
+    work: tempfile::TempDir,
+    root: tempfile::TempDir,
+}
+
+impl Files {
+    fn new() -> Self {
+        Self {
+            work: tempfile::tempdir().unwrap(),
+            root: tempfile::tempdir().unwrap(),
+        }
+    }
+
+    fn write(&self, name: &str, text: &str) -> PathBuf {
+        let path = self.work.path().join(name);
+        std::fs::write(&path, text).unwrap();
+        path
+    }
+
+    fn cli(&self, args: &[&str]) -> Output {
+        Command::new(BIN)
+            .args(args)
+            .env("DW_ROOT", self.root.path())
+            .current_dir(self.work.path())
+            .output()
+            .unwrap()
+    }
+
+    fn json(&self, args: &[&str], code: i32) -> Value {
+        let mut args = args.to_vec();
+        args.extend(["--format", "json"]);
+        let out = self.cli(&args);
+        assert_eq!(
+            out.status.code(),
+            Some(code),
+            "stdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(out.stderr.is_empty(), "{}", String::from_utf8_lossy(&out.stderr));
+        serde_json::from_slice(&out.stdout).unwrap()
+    }
+}
+
+#[test]
+fn every_command_position_accepts_command_and_reports_removed_argv() {
+    let f = Files::new();
+    let config = f.write("config.yaml", ALL_COMMANDS);
+    assert_eq!(f.json(&["config", "validate", "-f", config.to_str().unwrap()], 0)["outcome"], "valid");
+
+    for (marker, field) in [
+        ("foreground-run", "services.argv.foreground.run"),
+        ("foreground-stop", "services.argv.foreground.stop"),
+        ("before", "services.argv.foreground.run.before[0]"),
+        ("after-success", "services.argv.foreground.run.after_success[0]"),
+        ("after-failure", "services.argv.foreground.run.after_failure[0]"),
+        ("command-cleanup", "services.argv.foreground.run.cleanup[0]"),
+        ("check", "services.argv.checks.hang.exec"),
+        ("inspect", "services.daemon.daemon.inspect"),
+        ("start", "services.daemon.daemon.start"),
+        ("stop", "services.daemon.daemon.stop"),
+        ("force-stop", "services.daemon.daemon.force_stop"),
+        ("restart", "services.daemon.daemon.restart"),
+        ("reload", "services.daemon.daemon.reload"),
+        ("action-step", "actions.argv.steps[0]"),
+        ("action-cleanup", "actions.argv.cleanup[0]"),
+        ("tool", "tools.argv"),
+    ] {
+        let old = ALL_COMMANDS.replace(&format!("command: [/bin/true, {marker}]"), &format!("argv: [/bin/true, {marker}]"));
+        f.write("config.yaml", &old);
+        let report = f.json(&["config", "validate", "-f", config.to_str().unwrap()], 2);
+        let errors = report["errors"].as_array().unwrap();
+        assert!(
+            errors
+                .iter()
+                .any(|error| error["field"] == format!("{field}.argv") && error["message"].as_str().unwrap().contains("command")),
+            "{report}"
+        );
+        assert!(
+            !errors
+                .iter()
+                .any(|error| error["field"] == format!("{field}.command") && error["code"] == "missing_field"),
+            "migration must not produce redundant missing-command errors: {report}"
+        );
+    }
+}
+
+#[test]
+fn old_schema_and_argv_cannot_be_hidden_by_a_valid_override() {
+    let f = Files::new();
+    let base = f.write("base.yaml", &ALL_COMMANDS.replace("schema_version: 2", "schema_version: 1"));
+    let over = f.write("over.yaml", "schema_version: 2\n");
+    let report = f.json(&["config", "validate", "-f", base.to_str().unwrap(), "-f", over.to_str().unwrap()], 2);
+    assert!(
+        report["errors"].as_array().unwrap().iter().any(|error| error["field"] == "schema_version"),
+        "{report}"
+    );
+
+    f.write(
+        "base.yaml",
+        &ALL_COMMANDS.replace("command: [/bin/true, action-step]", "argv: [/bin/true, action-step]"),
+    );
+    f.write("over.yaml", "actions:\n  argv:\n    steps: [{command: [/bin/true, replacement]}]\n");
+    let report = f.json(&["config", "validate", "-f", base.to_str().unwrap(), "-f", over.to_str().unwrap()], 2);
+    assert!(
+        report["errors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|error| error["field"] == "actions.argv.steps[0].argv" && error["location"].as_str().unwrap().contains("base.yaml")),
+        "{report}"
+    );
+
+    f.write("base.yaml", ALL_COMMANDS);
+    f.write("over.yaml", "tools:\n  argv:\n    command: [/bin/true]\n    argv: [/bin/false]\n");
+    let out = f.cli(&["config", "validate", "-f", base.to_str().unwrap(), "-f", over.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(out.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("tools.argv.argv") && stderr.contains("command") && stderr.contains("over.yaml"),
+        "{stderr}"
+    );
+}
+
+fn assert_public_command(value: &Value, marker: &str) {
+    assert_eq!(value["command"][1], marker, "{value}");
+    assert!(value.get("argv").is_none(), "command object exposes old key: {value}");
+}
+
+#[test]
+fn effective_config_renames_only_command_fields_and_preserves_named_argv_objects() {
+    let f = Files::new();
+    let config = f.write("config.yaml", ALL_COMMANDS);
+    let report = f.json(&["config", "show-effective", "-f", config.to_str().unwrap()], 0);
+    let cfg = &report["config"];
+    assert_eq!(cfg["schema_version"], 2);
+    let run = &cfg["services"]["argv"]["foreground"]["run"];
+    assert_public_command(run, "foreground-run");
+    for (key, marker) in [
+        ("before", "before"),
+        ("after_success", "after-success"),
+        ("after_failure", "after-failure"),
+        ("cleanup", "command-cleanup"),
+    ] {
+        assert_public_command(&run[key][0], marker);
+    }
+    assert_public_command(&cfg["services"]["argv"]["foreground"]["stop"], "foreground-stop");
+    assert_public_command(&cfg["services"]["argv"]["hang_check"]["kind"]["command"], "check");
+    let daemon = &cfg["services"]["daemon"]["daemon"];
+    assert_public_command(&daemon["inspect"]["command"], "inspect");
+    for (key, marker) in [
+        ("start", "start"),
+        ("stop", "stop"),
+        ("force_stop", "force-stop"),
+        ("restart", "restart"),
+        ("reload", "reload"),
+    ] {
+        assert_public_command(&daemon[key], marker);
+    }
+    assert_public_command(&cfg["actions"]["argv"]["steps"][0], "action-step");
+    assert_public_command(&cfg["actions"]["argv"]["cleanup"][0], "action-cleanup");
+    assert_public_command(&cfg["tools"]["argv"], "tool");
+    assert_eq!(run["env"]["argv"], "***");
+    assert!(cfg["actions"]["argv"]["params"].get("argv").is_some());
+}
+
+#[tokio::test]
+async fn multiline_shell_preserves_argument_boundaries_exit_code_and_output_streams() {
+    let f = Files::new();
+    let config = f.write(
+        "shell.yaml",
+        r#"schema_version: 2
+project_id: shell-command
+env: {MESSAGE: 'loaded value'}
+services:
+  shell:
+    mode: foreground
+    foreground:
+      run:
+        command:
+          - /bin/sh
+          - -c
+          - |
+            printf '%s\n' "$1" "$2" "${MESSAGE}"
+            printf 'shell-stderr\n' >&2
+            exit 7
+          - command-test
+          - 'one argument with spaces'
+          - 'literal; $(not-executed) *'
+        literal_args: [2]
+        success_exit_codes: [7]
+"#,
+    );
+    let candidate = load(&LoadOptions {
+        files: vec![config],
+        base_env: BTreeMap::new(),
+    })
+    .unwrap();
+    let command = &candidate.config.services["shell"].foreground.as_ref().unwrap().run;
+    assert!(command.argv[2].contains("${MESSAGE}"));
+    let _ = dw::exec::GATE_EXE.set(PathBuf::from(BIN));
+    let lines = Arc::new(Mutex::new(vec![]));
+    let captured = lines.clone();
+    let result = dw::exec::run_readonly(
+        command,
+        &BTreeMap::new(),
+        Duration::from_secs(5),
+        Box::new(move |line, stderr| captured.lock().unwrap().push((line.to_owned(), stderr))),
+    )
+    .await;
+    assert_eq!(result.exit_code, Some(7), "{result:?}");
+    assert!(result.success(&command.success_exit_codes), "{result:?}");
+    assert!(result.cleaned, "{result:?}");
+    assert_eq!(
+        String::from_utf8(result.stdout).unwrap(),
+        "one argument with spaces\nliteral; $(not-executed) *\nloaded value\n"
+    );
+    assert_eq!(*lines.lock().unwrap(), vec![("shell-stderr".into(), true)]);
+}
+
+#[test]
+fn live_config_api_uses_the_same_command_projection() {
+    let _serial = common::serial();
+    let f = Files::new();
+    let config = f.write(
+        "live.yaml",
+        r#"schema_version: 2
+project_id: live-command-schema
+services:
+  argv:
+    mode: foreground
+    enabled: false
+    foreground: {run: {command: [/bin/true, live]}}
+actions:
+  argv:
+    targets: [argv]
+    params: {argv: {type: string}}
+    steps: [{command: [/bin/true, action]}]
+tools:
+  argv: {command: [/bin/true, tool]}
+"#,
+    );
+    assert!(f.cli(&["deployment", "init"]).status.success());
+    let started = f.cli(&["start", "-f", config.to_str().unwrap()]);
+    assert!(started.status.success(), "{}", String::from_utf8_lossy(&started.stderr));
+    struct ManagerGuard<'a>(&'a Files);
+    impl Drop for ManagerGuard<'_> {
+        fn drop(&mut self) {
+            let _ = self.0.cli(&["manager", "shutdown", "--wait", "--wait-timeout", "10s"]);
+            let until = Instant::now() + Duration::from_secs(10);
+            let lock = self.0.root.path().join("manager.lock");
+            while dw::platform::lock_held(&lock).unwrap_or(false) && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+    let _manager = ManagerGuard(&f);
+    // Omitting -f makes this CLI fetch /v1/config from the running manager.
+    let report = f.json(&["config", "show-effective"], 0);
+    let cfg = &report["config"];
+    assert_public_command(&cfg["services"]["argv"]["foreground"]["run"], "live");
+    assert_public_command(&cfg["actions"]["argv"]["steps"][0], "action");
+    assert_public_command(&cfg["tools"]["argv"], "tool");
+    assert!(cfg["actions"]["argv"]["params"].get("argv").is_some());
+}

@@ -109,7 +109,7 @@ fn lock_held(path: &Path) -> bool {
 fn fg_config(extra: &str) -> String {
     format!(
         r#"
-schema_version: 1
+schema_version: 2
 project_id: t
 defaults:
   recovery: {{enabled: true, max_attempts: 2, interval: 200ms}}
@@ -117,12 +117,12 @@ services:
   a:
     mode: foreground
     foreground:
-      run: {{argv: [/bin/sleep, "3600"]}}
+      run: {{command: [/bin/sleep, "3600"]}}
       stop_timeout: 2s
   b:
     mode: foreground
     foreground:
-      run: {{argv: [/bin/sleep, "3600"]}}
+      run: {{command: [/bin/sleep, "3600"]}}
       stop_timeout: 2s
     depends_on:
       a: {{coupling: strong}}
@@ -278,12 +278,12 @@ fn strong_group_start_failure_and_cancel() {
     let extra = r#"  c:
     mode: foreground
     foreground:
-      run: {argv: [/nonexistent/binary]}
+      run: {command: [/nonexistent/binary]}
     recovery: {enabled: false}
   d:
     mode: foreground
     foreground:
-      run: {argv: [/bin/sleep, "3600"]}
+      run: {command: [/bin/sleep, "3600"]}
     depends_on:
       c: {coupling: strong}
 "#;
@@ -326,15 +326,15 @@ esac
     let sp = e.write("adm.sh", &script);
     let cfg = format!(
         r#"
-schema_version: 1
+schema_version: 2
 project_id: dmn
 services:
   d:
     mode: daemon
     daemon:
       pid_file: {{path: {st}/d.pid, missing_means_absent: true}}
-      start: {{argv: [/bin/sh, {sp}, start], response: exit_code, timeout: 5s}}
-      stop: {{argv: [/bin/sh, {sp}, stop], response: exit_code, timeout: 5s}}
+      start: {{command: [/bin/sh, {sp}, start], response: exit_code, timeout: 5s}}
+      stop: {{command: [/bin/sh, {sp}, stop], response: exit_code, timeout: 5s}}
       confirmation: {{interval: 100ms, timeout: 3s}}
       watch_interval: 300ms
     recovery: {{max_attempts: 1, interval: 100ms}}
@@ -374,7 +374,7 @@ fn config_validation_errors() {
     let e = Env::new();
     let bad = e.write(
         "bad.yaml",
-        "schema_version: 1\nproject_id: x\nservices:\n  a:\n    mode: foreground\n    foreground: {run: {argv: [/bin/true]}}\n    bogus: 1\n",
+        "schema_version: 2\nproject_id: x\nservices:\n  a:\n    mode: foreground\n    foreground: {run: {command: [/bin/true]}}\n    bogus: 1\n",
     );
     let (code, _, err) = e.dw(&["config", "validate", "-f", bad.to_str().unwrap()]);
     assert_eq!(code, 2);
@@ -658,8 +658,8 @@ fn persisted_output_and_diagnostics() {
     let cfg = e.write(
         "c.yaml",
         &fg_config("").replace("project_id: t", "project_id: t\nenv: {API_TOKEN: s3cr3t-value}").replace(
-            r#"run: {argv: [/bin/sleep, "3600"]}"#,
-            r#"run: {argv: [/bin/sh, -c, "echo hello-from-$$((40+2)); exec sleep 3600"]}"#,
+            r#"run: {command: [/bin/sleep, "3600"]}"#,
+            r#"run: {command: [/bin/sh, -c, "echo hello-from-$$((40+2)); exec sleep 3600"]}"#,
         ),
     );
     let c = cfg.to_str().unwrap();
@@ -725,6 +725,165 @@ fn persisted_output_and_diagnostics() {
     let notes = std::fs::read_to_string(d2.join("notes.json")).unwrap();
     assert!(notes.contains("included_output") && notes.contains("svc:a"), "the consent is recorded: {notes}");
     assert!(!all.contains("s3cr3t-value"), "environment values are not included");
+}
+
+fn file_log_records(e: &Env, source: &str) -> Vec<Value> {
+    let (code, out, err) = e.dw(&["logs", "--service", "a", "--source", source, "--tail", "100", "--format", "json"]);
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(err.is_empty(), "{err}");
+    out.lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|frame| frame["type"] == "record")
+        .map(|frame| frame["record"].clone())
+        .collect()
+}
+
+fn file_log_source_status(e: &Env, source: &str) -> String {
+    e.json(&["logs", "--list"])["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["source_id"] == source)
+        .and_then(|item| item["status"].as_str())
+        .unwrap_or("")
+        .to_owned()
+}
+
+#[test]
+fn file_log_sets_cli_validate_rotate_and_keep_legacy_sources() {
+    use std::io::Write;
+
+    let e = Env::new();
+    let original = fg_config("").replace(
+        "  a:\n",
+        "  a:\n    logs:\n      - {id: main, paths: ['run/db.log', 'run/db*.log', 'run/db.log.*'], exclude: ['**/*.gz']}\n      - {id: legacy, path: run/legacy.log}\n",
+    );
+    let cfg = e.write("c.yaml", &original);
+    let (code, out, err) = e.dw(&["config", "validate", "-f", cfg.to_str().unwrap()]);
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(out.starts_with("valid: project t (2 services)"), "{out}");
+    assert!(err.is_empty(), "{err}");
+
+    let invalid = e.write("invalid.yaml", &original.replace("id: main, paths:", "id: main, path: run/db.log, paths:"));
+    let (code, out, err) = e.dw(&["config", "validate", "-f", invalid.to_str().unwrap()]);
+    assert_eq!(code, 2, "{out}{err}");
+    assert!(out.is_empty(), "{out}");
+    assert!(err.contains("services.a.logs[0]") && err.contains("path"), "{err}");
+
+    let (code, out, err) = e.dw(&["start", "-f", cfg.to_str().unwrap()]);
+    assert_eq!(code, 0, "{out}{err}");
+    e.wait_for("file sources initial scan", |e| {
+        file_log_source_status(e, "svc:a:main") == "waiting_for_file" && file_log_source_status(e, "svc:a:legacy") == "waiting_for_file"
+    });
+    std::fs::create_dir(e.work.path().join("run")).unwrap();
+    let active = e.work.path().join("run/db.log");
+    let mut old = std::fs::OpenOptions::new().create(true).append(true).open(&active).unwrap();
+    old.write_all(b"old-before-rotation\n").unwrap();
+    e.write("run/legacy.log", "legacy-file-line\n");
+    e.wait_for("initial file output", |e| {
+        file_log_records(e, "main").iter().any(|record| record["text"] == "old-before-rotation")
+            && file_log_records(e, "legacy").iter().any(|record| record["text"] == "legacy-file-line")
+    });
+
+    std::fs::rename(&active, e.work.path().join("run/db.log.1")).unwrap();
+    e.write("run/db.log", "new-after-rotation\n");
+    e.wait_for("replacement file discovered", |e| {
+        file_log_records(e, "main").iter().any(|record| record["text"] == "new-after-rotation")
+    });
+    // This write happens after the replacement was consumed: draining the old
+    // handle just once at rename time would lose it.
+    old.write_all(b"old-late-write\n").unwrap();
+    e.write("run/db-2026-12-10.log", "next-day-line\n");
+    e.write("run/db.log.2", "archived-between-scans\n");
+    e.write("run/db.log.2.gz", "excluded-archive-line\n");
+    e.wait_for("late and date-named output", |e| {
+        let records = file_log_records(e, "main");
+        records.iter().any(|record| record["text"] == "old-late-write")
+            && records.iter().any(|record| record["text"] == "next-day-line")
+            && records.iter().any(|record| record["text"] == "archived-between-scans")
+    });
+    let records = file_log_records(&e, "main");
+    for text in [
+        "old-before-rotation",
+        "new-after-rotation",
+        "old-late-write",
+        "next-day-line",
+        "archived-between-scans",
+    ] {
+        assert_eq!(records.iter().filter(|record| record["text"] == text).count(), 1, "{records:?}");
+    }
+    assert!(!records.iter().any(|record| record["text"] == "excluded-archive-line"), "{records:?}");
+    assert!(records.iter().all(|record| record["source_id"] == "svc:a:main"));
+    let before = records.iter().find(|record| record["text"] == "old-before-rotation").unwrap();
+    let late = records.iter().find(|record| record["text"] == "old-late-write").unwrap();
+    let new = records.iter().find(|record| record["text"] == "new-after-rotation").unwrap();
+    assert_eq!(before["generation"], late["generation"], "rename keeps the file identity");
+    assert_ne!(before["generation"], new["generation"], "the replacement has its own identity");
+
+    let (code, out, err) = e.dw(&["logs", "--service", "a", "--source", "main", "--tail", "100"]);
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(err.is_empty(), "{err}");
+    assert!(out.contains("file   old-late-write") && out.contains("file   next-day-line"), "{out}");
+    let (code, out, err) = e.dw(&["logs", "--list"]);
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(err.is_empty(), "{err}");
+    assert_eq!(out.lines().filter(|line| line.starts_with("svc:a:main ")).count(), 1, "{out}");
+    assert_eq!(out.lines().filter(|line| line.starts_with("svc:a:legacy ")).count(), 1, "{out}");
+}
+
+#[test]
+fn file_log_sets_config_reload_keeps_partial_lines_and_applies_new_patterns() {
+    use std::io::Write;
+
+    let e = Env::new();
+    let original = fg_config("").replace("  a:\n", "  a:\n    logs: [{id: main, paths: ['run/db-*.log']}]\n");
+    let cfg = e.write("c.yaml", &original);
+    let (code, out, err) = e.dw(&["start", "-f", cfg.to_str().unwrap()]);
+    assert_eq!(code, 0, "{out}{err}");
+    e.wait_for("startup and first scan", |e| {
+        e.svc("b")["observed_liveness"] == "alive"
+            && e.svc("a")["operation"].is_null()
+            && e.svc("b")["operation"].is_null()
+            && file_log_source_status(e, "svc:a:main") == "waiting_for_file"
+    });
+    let instance = e.svc("a")["instance"].clone();
+    std::fs::create_dir(e.work.path().join("run")).unwrap();
+    let mut old = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(e.work.path().join("run/db-today.log"))
+        .unwrap();
+    old.write_all(b"before-reload\npartial-").unwrap();
+    e.wait_for("partial line read", |e| {
+        file_log_records(e, "main").iter().any(|record| record["text"] == "before-reload")
+    });
+    let changed = original.replace("max_attempts: 2", "max_attempts: 5");
+    e.write("c.yaml", &changed);
+    let (code, out, err) = e.dw(&["config", "reload", "-f", cfg.to_str().unwrap(), "--yes", "--wait"]);
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(out.contains("config reloaded"), "{out}");
+    old.write_all(b"continued\n").unwrap();
+    e.wait_for("preserved partial line", |e| {
+        file_log_records(e, "main").iter().any(|record| record["text"] == "partial-continued")
+    });
+    let records = file_log_records(&e, "main");
+    assert_eq!(records.iter().filter(|record| record["text"] == "before-reload").count(), 1, "{records:?}");
+    assert!(!records.iter().any(|record| record["text"] == "partial-"), "{records:?}");
+
+    e.write("c.yaml", &changed.replace("run/db-*.log", "run/new-*.log"));
+    let (code, out, err) = e.dw(&["config", "reload", "-f", cfg.to_str().unwrap(), "--yes", "--wait"]);
+    assert_eq!(code, 0, "{out}{err}");
+    e.wait_for("replacement pattern initial scan", |e| {
+        file_log_source_status(e, "svc:a:main") == "waiting_for_file"
+    });
+    old.write_all(b"removed-pattern-line\n").unwrap();
+    e.write("run/new-today.log", "replacement-pattern-line\n");
+    e.wait_for("replacement pattern output", |e| {
+        file_log_records(e, "main").iter().any(|record| record["text"] == "replacement-pattern-line")
+    });
+    let records = file_log_records(&e, "main");
+    assert!(!records.iter().any(|record| record["text"] == "removed-pattern-line"), "{records:?}");
+    assert_eq!(e.svc("a")["instance"], instance, "log changes do not restart the service");
 }
 
 #[test]
@@ -905,15 +1064,15 @@ fn failed_exit_then_recover_management() {
     let sp = e.write("adm.sh", &script);
     let cfg = format!(
         r#"
-schema_version: 1
+schema_version: 2
 project_id: fx
 services:
   d:
     mode: daemon
     daemon:
       pid_file: {{path: {st}/d.pid, missing_means_absent: true}}
-      start: {{argv: [/bin/sh, {sp}, start], response: exit_code, timeout: 5s}}
-      stop: {{argv: [/bin/sh, {sp}, stop], response: exit_code, timeout: 3s}}
+      start: {{command: [/bin/sh, {sp}, start], response: exit_code, timeout: 5s}}
+      stop: {{command: [/bin/sh, {sp}, stop], response: exit_code, timeout: 3s}}
       confirmation: {{interval: 100ms, timeout: 1s}}
       watch_interval: 500ms
     recovery: {{max_attempts: 1, interval: 100ms}}
@@ -1145,7 +1304,7 @@ fn config_reload_cli_keeps_manager_and_service_processes() {
     let applied = e.json(&["config", "show-effective"]);
     assert_eq!(applied["config"]["services"]["a"]["recovery"]["max_attempts"], 5);
 
-    e.write("c.yaml", "schema_version: 1\nservices: [broken\n");
+    e.write("c.yaml", "schema_version: 2\nservices: [broken\n");
     let (code, out, err) = e.dw(&["config", "reload", "-f", cfg.to_str().unwrap(), "--yes"]);
     assert_eq!(code, 2, "{out}{err}");
     assert!(!err.is_empty());
@@ -1163,7 +1322,7 @@ fn config_reload_cli_timeout_reports_pending_result_and_keeps_running() {
         "import json, os, pathlib, sys, time\nr=json.load(open(os.environ['DW_REQUEST_FILE']))\npathlib.Path(sys.argv[1]).touch()\nwhile not pathlib.Path(sys.argv[2]).exists(): time.sleep(0.01)\nprint(json.dumps({'ret_code':0,'message':'released','pid':r['expected_instance']['pid']}))\n",
     );
     let original = format!(
-        "schema_version: 1\nproject_id: reload-timeout\nservices:\n  a:\n    mode: foreground\n    foreground: {{run: {{argv: [/bin/sleep, '3600']}}, stop_timeout: 1s}}\n    recovery: {{on_hang: observe, max_attempts: 2}}\n    checks:\n      hang:\n        exec: {{argv: [/usr/bin/python3, '{}', '{}', '{}'], response: dw-script-v2}}\n        interval: 100ms\n        timeout: 10s\n",
+        "schema_version: 2\nproject_id: reload-timeout\nservices:\n  a:\n    mode: foreground\n    foreground: {{run: {{command: [/bin/sleep, '3600']}}, stop_timeout: 1s}}\n    recovery: {{on_hang: observe, max_attempts: 2}}\n    checks:\n      hang:\n        exec: {{command: [/usr/bin/python3, '{}', '{}', '{}'], response: dw-script-v2}}\n        interval: 100ms\n        timeout: 10s\n",
         check.display(),
         checking.display(),
         release.display(),
@@ -1192,7 +1351,7 @@ fn config_reload_adds_replaces_and_removes_running_hang_checks() {
         "check.py",
         "import json, os, sys\nr=json.load(open(os.environ['DW_REQUEST_FILE']))\nprint(json.dumps({'ret_code':int(sys.argv[1]),'message':sys.argv[2],'pid':r['expected_instance']['pid']}))\n",
     );
-    let original = "schema_version: 1\nproject_id: hotchecks\nservices:\n  a:\n    mode: foreground\n    foreground: {run: {argv: [/bin/sleep, '3600']}, stop_timeout: 1s}\n    recovery: {on_hang: observe}\n";
+    let original = "schema_version: 2\nproject_id: hotchecks\nservices:\n  a:\n    mode: foreground\n    foreground: {run: {command: [/bin/sleep, '3600']}, stop_timeout: 1s}\n    recovery: {on_hang: observe}\n";
     let cfg = e.write("c.yaml", original);
     let (code, out, err) = e.dw(&["start", "-f", cfg.to_str().unwrap()]);
     assert_eq!(code, 0, "{out}{err}");
@@ -1202,7 +1361,7 @@ fn config_reload_adds_replaces_and_removes_running_hang_checks() {
     let instance = e.svc("a")["instance"].clone();
     for (ret_code, reason, status) in [(0, "hot-pass", "pass"), (1, "hot-fail", "fail")] {
         let changed = format!(
-            "{original}    checks:\n      hang:\n        exec: {{argv: [/usr/bin/python3, '{}', '{ret_code}', {reason}], response: dw-script-v2}}\n        interval: 100ms\n        timeout: 1s\n        failure_threshold: 1\n        success_threshold: 1\n",
+            "{original}    checks:\n      hang:\n        exec: {{command: [/usr/bin/python3, '{}', '{ret_code}', {reason}], response: dw-script-v2}}\n        interval: 100ms\n        timeout: 1s\n        failure_threshold: 1\n        success_threshold: 1\n",
             check.display(),
         );
         e.write("c.yaml", &changed);
@@ -1232,22 +1391,22 @@ fn hang_check_triggers_restart_when_enabled() {
     let ap = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/daemon_pidfile.py");
     let cfg = format!(
         r#"
-schema_version: 1
+schema_version: 2
 project_id: hg
 env: {{DEMO_STATE: {st}}}
 services:
   d:
     mode: daemon
     daemon:
-      inspect: {{argv: [/usr/bin/python3, {ap}, inspect], response: dw-script-v1, timeout: 5s}}
-      start: {{argv: [/usr/bin/python3, {ap}, start], response: dw-script-v1, timeout: 10s}}
-      stop: {{argv: [/usr/bin/python3, {ap}, stop], response: dw-script-v1, timeout: 10s}}
-      force_stop: {{argv: [/usr/bin/python3, {ap}, force_stop], response: dw-script-v1, timeout: 5s}}
+      inspect: {{command: [/usr/bin/python3, {ap}, inspect], response: dw-script-v1, timeout: 5s}}
+      start: {{command: [/usr/bin/python3, {ap}, start], response: dw-script-v1, timeout: 10s}}
+      stop: {{command: [/usr/bin/python3, {ap}, stop], response: dw-script-v1, timeout: 10s}}
+      force_stop: {{command: [/usr/bin/python3, {ap}, force_stop], response: dw-script-v1, timeout: 5s}}
       confirmation: {{interval: 100ms, timeout: 3s}}
       watch_interval: 500ms
     checks:
       hang:
-        exec: {{argv: [/usr/bin/python3, {ap}, check]}}
+        exec: {{command: [/usr/bin/python3, {ap}, check]}}
         interval: 300ms
         timeout: 3s
         failure_threshold: 2
@@ -1295,21 +1454,21 @@ fn simple_script_protocol_and_main_process_metrics() {
     let check = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/simple_check.py");
     let cfg = format!(
         r#"
-schema_version: 1
+schema_version: 2
 project_id: simple
 env: {{DEMO_STATE_DIR: {state}, CHECK_STATE: {mode}}}
 services:
   d:
     mode: daemon
     daemon:
-      inspect: {{argv: [/usr/bin/python3, {adapter}, inspect], response: dw-script-v2}}
-      start: {{argv: [/usr/bin/python3, {adapter}, start], response: dw-script-v2}}
-      stop: {{argv: [/usr/bin/python3, {adapter}, stop], response: dw-script-v2}}
+      inspect: {{command: [/usr/bin/python3, {adapter}, inspect], response: dw-script-v2}}
+      start: {{command: [/usr/bin/python3, {adapter}, start], response: dw-script-v2}}
+      stop: {{command: [/usr/bin/python3, {adapter}, stop], response: dw-script-v2}}
       confirmation: {{interval: 100ms, timeout: 3s}}
       watch_interval: 200ms
     checks:
       hang:
-        exec: {{argv: [/usr/bin/python3, {check}], response: dw-script-v2}}
+        exec: {{command: [/usr/bin/python3, {check}], response: dw-script-v2}}
         interval: 100ms
         timeout: 1s
         failure_threshold: 1
@@ -1386,16 +1545,16 @@ fn daemon_zombie_blocks_restart_until_reaped() {
         "zombie.yaml",
         &format!(
             r#"
-schema_version: 1
+schema_version: 2
 project_id: zombie
 services:
   d:
     mode: daemon
     env: {{DEMO_STATE_DIR: {state}}}
     daemon:
-      inspect: {{argv: [/usr/bin/python3, {adapter}, inspect], response: dw-script-v2}}
-      start: {{argv: [/usr/bin/python3, {adapter}, start], response: dw-script-v2}}
-      stop: {{argv: [/usr/bin/python3, {adapter}, stop], response: dw-script-v2}}
+      inspect: {{command: [/usr/bin/python3, {adapter}, inspect], response: dw-script-v2}}
+      start: {{command: [/usr/bin/python3, {adapter}, start], response: dw-script-v2}}
+      stop: {{command: [/usr/bin/python3, {adapter}, stop], response: dw-script-v2}}
       confirmation: {{interval: 100ms, timeout: 1s}}
       watch_interval: 200ms
     recovery: {{enabled: false}}
@@ -1508,13 +1667,13 @@ fn surviving_group_blocks_restart_until_reverified() {
     let cfg = e.write(
         "c.yaml",
         r#"
-schema_version: 1
+schema_version: 2
 project_id: sg
 services:
   a:
     mode: foreground
     foreground:
-      run: {argv: [/bin/sh, -c, "trap '' TERM; sleep 3600 & trap '' TERM; wait"]}
+      run: {command: [/bin/sh, -c, "trap '' TERM; sleep 3600 & trap '' TERM; wait"]}
       stop_timeout: 1s
     recovery: {max_attempts: 3, interval: 100ms}
 "#,
@@ -1555,13 +1714,13 @@ fn group_config_parses_and_owner_retains_access() {
     let my_gid = unsafe { libc::getegid() };
     let cfg = format!(
         r#"
-schema_version: 1
+schema_version: 2
 project_id: gz
 access: {{read_gids: [{my_gid}], control_gids: []}}
 services:
   a:
     mode: foreground
-    foreground: {{run: {{argv: [/bin/sleep, "3600"]}}, stop_timeout: 2s}}
+    foreground: {{run: {{command: [/bin/sleep, "3600"]}}, stop_timeout: 2s}}
 "#
     );
     let p = e.write("g.yaml", &cfg);
@@ -1594,8 +1753,8 @@ fn persisted_log_pagination_and_retention() {
     let cfg = e.write(
         "p.yaml",
         &fg_config("").replace(
-            r#"run: {argv: [/bin/sleep, "3600"]}"#,
-            r#"run: {argv: [/bin/sh, -c, "for i in $(seq 1 30); do echo line-$i; done; exec sleep 3600"]}"#,
+            r#"run: {command: [/bin/sleep, "3600"]}"#,
+            r#"run: {command: [/bin/sh, -c, "for i in $(seq 1 30); do echo line-$i; done; exec sleep 3600"]}"#,
         ),
     );
     let c = cfg.to_str().unwrap();
@@ -1653,16 +1812,16 @@ fn inspect_verifies_members_individually() {
     let ap = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/daemon_members.py");
     let cfg = format!(
         r#"
-schema_version: 1
+schema_version: 2
 project_id: mb
 env: {{DEMO_STATE: {st}}}
 services:
   d:
     mode: daemon
     daemon:
-      inspect: {{argv: [/usr/bin/python3, {ap}, inspect], response: dw-script-v1, timeout: 5s}}
-      start: {{argv: [/usr/bin/python3, {ap}, start], response: dw-script-v1, timeout: 10s}}
-      stop: {{argv: [/usr/bin/python3, {ap}, stop], response: dw-script-v1, timeout: 10s}}
+      inspect: {{command: [/usr/bin/python3, {ap}, inspect], response: dw-script-v1, timeout: 5s}}
+      start: {{command: [/usr/bin/python3, {ap}, start], response: dw-script-v1, timeout: 10s}}
+      stop: {{command: [/usr/bin/python3, {ap}, stop], response: dw-script-v1, timeout: 10s}}
       confirmation: {{interval: 100ms, timeout: 3s}}
       watch_interval: 5s
     recovery: {{max_attempts: 1, interval: 200ms}}
@@ -1770,14 +1929,14 @@ fn escaped_descendant_is_reported_not_assumed_clean() {
     // Publish the child PID only after the new session is ready, not before setsid runs.
     let cfg = format!(
         r#"
-schema_version: 1
+schema_version: 2
 project_id: esc
 services:
   a:
     mode: foreground
     foreground:
       run:
-        argv:
+        command:
           - /usr/bin/python3
           - -c
           - |
@@ -1830,13 +1989,13 @@ fn stable_window_resets_budget_and_records_its_source() {
     let cfg = e.write(
         "c.yaml",
         r#"
-schema_version: 1
+schema_version: 2
 project_id: t
 services:
   a:
     mode: foreground
     foreground:
-      run: {argv: [/bin/sleep, "3600"]}
+      run: {command: [/bin/sleep, "3600"]}
       stop_timeout: 2s
     recovery: {max_attempts: 2, interval: 200ms, stable_reset: 1500ms}
 "#,
@@ -1869,13 +2028,13 @@ fn stable_window_disabled_keeps_explicit_reset_only() {
     let cfg = e.write(
         "c.yaml",
         r#"
-schema_version: 1
+schema_version: 2
 project_id: t
 services:
   a:
     mode: foreground
     foreground:
-      run: {argv: [/bin/sleep, "3600"]}
+      run: {command: [/bin/sleep, "3600"]}
       stop_timeout: 2s
     recovery: {max_attempts: 3, interval: 200ms}
 "#,
@@ -1905,13 +2064,13 @@ fn backoff_schedules_fast_then_slow_intervals() {
     let cfg = e.write(
         "c.yaml",
         r#"
-schema_version: 1
+schema_version: 2
 project_id: t
 services:
   a:
     mode: foreground
     foreground:
-      run: {argv: [/bin/sleep, "3600"]}
+      run: {command: [/bin/sleep, "3600"]}
       stop_timeout: 2s
     recovery: {max_attempts: 4, interval: 30s, backoff: {fast_attempts: 1, fast_interval: 900ms, slow_interval: 12s}}
 "#,
@@ -1958,15 +2117,15 @@ fn pidfile_identity_evidence_confirms_absence_only_on_conflict() {
         "c.yaml",
         &format!(
             r#"
-schema_version: 1
+schema_version: 2
 project_id: t
 services:
   d:
     mode: daemon
     daemon:
       pid_file: {{path: {}, missing_means_absent: true}}
-      start: {{argv: [/bin/sh, {}, {}], timeout: 5s, response: exit_code}}
-      stop: {{argv: [/bin/sh, -c, "kill $(cat {}) 2>/dev/null || true; rm -f {}"], timeout: 5s, response: exit_code}}
+      start: {{command: [/bin/sh, {}, {}], timeout: 5s, response: exit_code}}
+      stop: {{command: [/bin/sh, -c, "kill $(cat {}) 2>/dev/null || true; rm -f {}"], timeout: 5s, response: exit_code}}
 "#,
             pidf.display(),
             script.display(),
@@ -2013,8 +2172,8 @@ fn shutdown_scope_expands_groups_and_rejects_bad_ones() {
     mode: daemon
     daemon:
       pid_file: {{path: {pidf}, missing_means_absent: true}}
-      start: {{argv: [/bin/sh, {script}, {pidf}], timeout: 5s, response: exit_code}}
-      stop: {{argv: [/bin/sh, -c, "kill $(cat {pidf}) 2>/dev/null || true; rm -f {pidf}"], timeout: 5s, response: exit_code}}
+      start: {{command: [/bin/sh, {script}, {pidf}], timeout: 5s, response: exit_code}}
+      stop: {{command: [/bin/sh, -c, "kill $(cat {pidf}) 2>/dev/null || true; rm -f {pidf}"], timeout: 5s, response: exit_code}}
     recovery: {{max_attempts: 1, interval: 100ms}}
 "#,
             pidf = e.work.path().join(format!("{id}.pid")).display(),
@@ -2025,14 +2184,14 @@ fn shutdown_scope_expands_groups_and_rejects_bad_ones() {
   w:
     mode: foreground
     foreground:
-      run: {argv: [/bin/sleep, "3600"]}
+      run: {command: [/bin/sleep, "3600"]}
       stop_timeout: 2s
     recovery: {max_attempts: 1, interval: 100ms}
 "#;
     let cfg = e.write(
         "c.yaml",
         &format!(
-            "schema_version: 1\nproject_id: t\ngroups:\n  backend: [a]\n  empty: []\nservices:\n{}{}{}",
+            "schema_version: 2\nproject_id: t\ngroups:\n  backend: [a]\n  empty: []\nservices:\n{}{}{}",
             daemon("a"),
             daemon("b"),
             fg
@@ -2075,8 +2234,8 @@ fn shutdown_all_daemons_stops_every_background_service() {
     mode: daemon
     daemon:
       pid_file: {{path: {pidf}, missing_means_absent: true}}
-      start: {{argv: [/bin/sh, {script}, {pidf}], timeout: 5s, response: exit_code}}
-      stop: {{argv: [/bin/sh, -c, "kill $(cat {pidf}) 2>/dev/null || true; rm -f {pidf}"], timeout: 5s, response: exit_code}}
+      start: {{command: [/bin/sh, {script}, {pidf}], timeout: 5s, response: exit_code}}
+      stop: {{command: [/bin/sh, -c, "kill $(cat {pidf}) 2>/dev/null || true; rm -f {pidf}"], timeout: 5s, response: exit_code}}
     recovery: {{max_attempts: 1, interval: 100ms}}
 "#,
             pidf = e.work.path().join(format!("{id}.pid")).display(),
@@ -2085,7 +2244,7 @@ fn shutdown_all_daemons_stops_every_background_service() {
     };
     let cfg = e.write(
         "c.yaml",
-        &format!("schema_version: 1\nproject_id: t\nservices:\n{}{}", daemon("a"), daemon("b")),
+        &format!("schema_version: 2\nproject_id: t\nservices:\n{}{}", daemon("a"), daemon("b")),
     );
     let (code, out, err) = e.dw(&["start", "-f", cfg.to_str().unwrap(), "--services", "a,b"]);
     assert_eq!(code, 0, "{out}{err}");
@@ -2105,14 +2264,14 @@ fn manager_diagnostic_log_rotates_with_a_marker_and_stays_bounded() {
     let cfg = e.write(
         "c.yaml",
         r#"
-schema_version: 1
+schema_version: 2
 project_id: t
 limits: {manager_log_bytes: 2048, manager_log_keep: 1}
 services:
   a:
     mode: foreground
     foreground:
-      run: {argv: [/bin/sleep, "3600"]}
+      run: {command: [/bin/sleep, "3600"]}
       stop_timeout: 2s
 "#,
     );
@@ -2159,16 +2318,16 @@ fn declared_actions_receive_operation_source_and_used_attempts() {
         "c.yaml",
         &format!(
             r#"
-schema_version: 1
+schema_version: 2
 project_id: t
 services:
   a:
     mode: foreground
     foreground:
       run:
-        argv: [/bin/sleep, "3600"]
+        command: [/bin/sleep, "3600"]
         before:
-          - {{argv: [/bin/sh, -c, "echo \"$DW_OPERATION_SOURCE $DW_ATTEMPT_USED/$DW_ATTEMPT_LIMIT\" >> {}"], timeout: 5s, response: exit_code}}
+          - {{command: [/bin/sh, -c, "echo \"$DW_OPERATION_SOURCE $DW_ATTEMPT_USED/$DW_ATTEMPT_LIMIT\" >> {}"], timeout: 5s, response: exit_code}}
       stop_timeout: 2s
     recovery: {{max_attempts: 3, interval: 300ms}}
 "#,
@@ -2211,17 +2370,17 @@ fn runtime_targets_run_once_per_target_and_report_independently() {
         "c.yaml",
         &format!(
             r#"
-schema_version: 1
+schema_version: 2
 project_id: t
 services:
-  ok1: {{mode: foreground, foreground: {{run: {{argv: [/bin/sleep, "3600"]}}}}}}
-  bad: {{mode: foreground, foreground: {{run: {{argv: [/bin/sleep, "3600"]}}}}}}
-  ok2: {{mode: foreground, foreground: {{run: {{argv: [/bin/sleep, "3600"]}}}}}}
+  ok1: {{mode: foreground, foreground: {{run: {{command: [/bin/sleep, "3600"]}}}}}}
+  bad: {{mode: foreground, foreground: {{run: {{command: [/bin/sleep, "3600"]}}}}}}
+  ok2: {{mode: foreground, foreground: {{run: {{command: [/bin/sleep, "3600"]}}}}}}
 actions:
   touch:
     targets_from: runtime
     steps:
-      - argv: [/bin/sh, -c, "echo \"$DW_SERVICE_ID\" >> {}"]
+      - command: [/bin/sh, -c, "echo \"$DW_SERVICE_ID\" >> {}"]
         response: exit_code
 "#,
             log.display()
@@ -2252,9 +2411,9 @@ fn static_targets_and_runtime_targets_are_mutually_exclusive() {
     // Declaring both leaves the winner ambiguous, so the configuration is rejected outright.
     let cfg = e.write(
         "c.yaml",
-        "schema_version: 1\nproject_id: t\n\
-         services:\n  a: {mode: foreground, foreground: {run: {argv: [/bin/sleep, \"3600\"]}}}\n\
-         actions:\n  t:\n    targets_from: runtime\n    targets: [a]\n    steps:\n      - {argv: [/bin/true]}\n",
+        "schema_version: 2\nproject_id: t\n\
+         services:\n  a: {mode: foreground, foreground: {run: {command: [/bin/sleep, \"3600\"]}}}\n\
+         actions:\n  t:\n    targets_from: runtime\n    targets: [a]\n    steps:\n      - {command: [/bin/true]}\n",
     );
     let (code, out, err) = e.dw(&["config", "validate", "-f", cfg.to_str().unwrap()]);
     assert_ne!(code, 0, "both target sources must be refused: {out}{err}");
@@ -2295,7 +2454,7 @@ fn start_command_failure_with_a_live_instance_follows_the_declared_policy() {
         "lax.yaml",
         &format!(
             r#"
-schema_version: 1
+schema_version: 2
 project_id: t
 services:
   s:
@@ -2303,8 +2462,8 @@ services:
     daemon:
       pid_file: {{path: {pid}, missing_means_absent: true}}
       alive_overrides_command: lax
-      start: {{argv: [{script}], response: exit_code}}
-      stop: {{argv: [/bin/sh, -c, "kill $(cat {pid}) 2>/dev/null; rm -f {pid}"], response: exit_code}}
+      start: {{command: [{script}], response: exit_code}}
+      stop: {{command: [/bin/sh, -c, "kill $(cat {pid}) 2>/dev/null; rm -f {pid}"], response: exit_code}}
       watch_interval: 1s
     recovery: {{enabled: false}}
 "#,
@@ -2332,7 +2491,7 @@ fn strict_start_failure_blocks_the_dependent_while_error_does_not() {
             "c.yaml",
             &format!(
                 r#"
-schema_version: 1
+schema_version: 2
 project_id: t
 services:
   dep:
@@ -2340,14 +2499,14 @@ services:
     daemon:
       pid_file: {{path: {pid}, missing_means_absent: true}}
       alive_overrides_command: {policy}
-      start: {{argv: [{script}], response: exit_code}}
-      stop: {{argv: [/bin/sh, -c, "kill $(cat {pid}) 2>/dev/null; rm -f {pid}"], response: exit_code}}
+      start: {{command: [{script}], response: exit_code}}
+      stop: {{command: [/bin/sh, -c, "kill $(cat {pid}) 2>/dev/null; rm -f {pid}"], response: exit_code}}
       watch_interval: 1s
     recovery: {{enabled: false}}
   down:
     mode: foreground
     foreground:
-      run: {{argv: [/bin/sh, -c, "echo up > {started}; /bin/sleep 3600"]}}
+      run: {{command: [/bin/sh, -c, "echo up > {started}; /bin/sleep 3600"]}}
     depends_on:
       dep: {{coupling: order}}
     recovery: {{enabled: false}}
@@ -2383,7 +2542,7 @@ fn command_level_steps_follow_their_own_command() {
         "c.yaml",
         &format!(
             r#"
-schema_version: 1
+schema_version: 2
 project_id: t
 services:
   s:
@@ -2391,22 +2550,22 @@ services:
     daemon:
       pid_file: {{path: {pid}, missing_means_absent: true}}
       start:
-        argv: [/bin/sh, -c, "/usr/bin/python3 -c 'import os; os.setsid(); os.execlp(\"sleep\", \"sleep\", \"3600\")'  >/dev/null 2>&1 & echo $! > {pid}"]
+        command: [/bin/sh, -c, "/usr/bin/python3 -c 'import os; os.setsid(); os.execlp(\"sleep\", \"sleep\", \"3600\")'  >/dev/null 2>&1 & echo $! > {pid}"]
         response: exit_code
         before:
-          - {{argv: [/bin/sh, -c, "echo start:before >> {log}"], response: exit_code}}
+          - {{command: [/bin/sh, -c, "echo start:before >> {log}"], response: exit_code}}
         after_success:
-          - {{argv: [/bin/sh, -c, "echo start:after >> {log}"], response: exit_code}}
+          - {{command: [/bin/sh, -c, "echo start:after >> {log}"], response: exit_code}}
         cleanup:
-          - {{argv: [/bin/sh, -c, "echo start:cleanup >> {log}"], response: exit_code}}
+          - {{command: [/bin/sh, -c, "echo start:cleanup >> {log}"], response: exit_code}}
       stop:
-        argv: [/bin/sh, -c, "kill $(cat {pid}) 2>/dev/null; rm -f {pid}"]
+        command: [/bin/sh, -c, "kill $(cat {pid}) 2>/dev/null; rm -f {pid}"]
         response: exit_code
       restart:
-        argv: [/bin/sh, -c, "kill $(cat {pid}) 2>/dev/null; sleep 0.2; /usr/bin/python3 -c 'import os; os.setsid(); os.execlp(\"sleep\", \"sleep\", \"3600\")'  >/dev/null 2>&1 & echo $! > {pid}"]
+        command: [/bin/sh, -c, "kill $(cat {pid}) 2>/dev/null; sleep 0.2; /usr/bin/python3 -c 'import os; os.setsid(); os.execlp(\"sleep\", \"sleep\", \"3600\")'  >/dev/null 2>&1 & echo $! > {pid}"]
         response: exit_code
         before:
-          - {{argv: [/bin/sh, -c, "echo restart:before >> {log}"], response: exit_code}}
+          - {{command: [/bin/sh, -c, "echo restart:before >> {log}"], response: exit_code}}
       watch_interval: 1s
     recovery: {{enabled: false}}
 "#,
@@ -2448,13 +2607,13 @@ fn steps_on_a_read_only_command_are_refused() {
     // gain side effects on an interval.
     for body in [
         "project_id: t\nservices:\n  s:\n    mode: daemon\n    daemon:\n      pid_file: {path: /tmp/x.pid}\n      \
-         inspect:\n        argv: [/bin/true]\n        response: dw-script-v2\n        before: [{argv: [/bin/true]}]\n      \
-         start: {argv: [/bin/true], response: exit_code}\n      stop: {argv: [/bin/true], response: exit_code}\n",
-        "project_id: t\nservices:\n  s:\n    mode: foreground\n    foreground: {run: {argv: [/bin/true]}}\n    \
-         checks:\n      hang:\n        exec:\n          argv: [/bin/true]\n          response: dw-script-v2\n          \
-          cleanup: [{argv: [/bin/true]}]\n",
+         inspect:\n        command: [/bin/true]\n        response: dw-script-v2\n        before: [{command: [/bin/true]}]\n      \
+         start: {command: [/bin/true], response: exit_code}\n      stop: {command: [/bin/true], response: exit_code}\n",
+        "project_id: t\nservices:\n  s:\n    mode: foreground\n    foreground: {run: {command: [/bin/true]}}\n    \
+         checks:\n      hang:\n        exec:\n          command: [/bin/true]\n          response: dw-script-v2\n          \
+          cleanup: [{command: [/bin/true]}]\n",
     ] {
-        let cfg = e.write("c.yaml", &format!("schema_version: 1\n{body}"));
+        let cfg = e.write("c.yaml", &format!("schema_version: 2\n{body}"));
         let (code, out, err) = e.dw(&["config", "validate", "-f", cfg.to_str().unwrap()]);
         assert_ne!(code, 0, "steps on a read-only command must be refused: {out}{err}");
         assert!(
@@ -2469,8 +2628,10 @@ fn a_hang_check_does_not_judge_a_target_that_is_busy() {
     let e = Env::new();
     let log = e.work.path().join("check.log");
     // A72: while a manual stop owns the target, the check must not run and must not produce a
-    // business verdict. A slow stop makes the overlap deterministic.
+    // business verdict. Hold the stop at a test-controlled barrier while observing two ticks.
     let pidfile = e.work.path().join("s.pid");
+    let stop_entered = e.work.path().join("stop-entered");
+    let stop_release = e.work.path().join("stop-release");
     // A v2 checker: record that it ran and report the instance as healthy.
     let checker = e.work.path().join("check.sh");
     std::fs::write(
@@ -2491,45 +2652,82 @@ fn a_hang_check_does_not_judge_a_target_that_is_busy() {
         "c.yaml",
         &format!(
             r#"
-schema_version: 1
+schema_version: 2
 project_id: t
 services:
   s:
     mode: daemon
     daemon:
       pid_file: {{path: {pid}, missing_means_absent: true}}
-      start: {{argv: [/bin/sh, -c, "/usr/bin/python3 -c 'import os; os.setsid(); os.execlp(\"sleep\", \"sleep\", \"3600\")'  >/dev/null 2>&1 & echo $! > {pid}"], response: exit_code}}
-      stop: {{argv: [/bin/sh, -c, "sleep 4; kill $(cat {pid}) 2>/dev/null; rm -f {pid}"], response: exit_code, timeout: 30s}}
+      start: {{command: [/bin/sh, -c, "/usr/bin/python3 -c 'import os; os.setsid(); os.execlp(\"sleep\", \"sleep\", \"3600\")'  >/dev/null 2>&1 & echo $! > {pid}"], response: exit_code}}
+      stop: {{command: [/bin/sh, -c, "echo entered > {entered}; while [ ! -f {release} ]; do sleep 0.05; done; kill $(cat {pid}) 2>/dev/null; rm -f {pid}"], response: exit_code, timeout: 30s}}
       watch_interval: 1s
     checks:
       hang:
         exec:
-          argv: [{checker}]
+          command: [{checker}]
           response: dw-script-v2
         interval: 1s
         timeout: 5s
 "#,
             pid = pidfile.display(),
-            checker = checker.display()
+            checker = checker.display(),
+            entered = stop_entered.display(),
+            release = stop_release.display(),
         ),
     );
     let (code, out, err) = e.dw(&["start", "-f", cfg.to_str().unwrap()]);
     assert_eq!(code, 0, "{out}{err}");
-    e.wait_for("s alive", |e| e.svc("s")["observed_liveness"] == "alive");
-    std::thread::sleep(std::time::Duration::from_millis(2500));
+    e.wait_for("startup settled and checker ran", |e| {
+        let service = e.svc("s");
+        service["observed_liveness"] == "alive" && service["operation"].is_null() && !std::fs::read_to_string(&log).unwrap_or_default().is_empty()
+    });
+    let before_stop_check = e.svc("s")["hang"]["last_at_ms"].as_i64().unwrap();
 
-    // Start the slow stop, then count how many checks run while it owns the target.
-    let mut stop = std::process::Command::new(BIN)
+    // Release even if a synchronization assertion panics, so teardown can finish the stop.
+    struct ReleaseStop(PathBuf);
+    impl Drop for ReleaseStop {
+        fn drop(&mut self) {
+            let _ = std::fs::write(&self.0, "release");
+        }
+    }
+    let release = ReleaseStop(stop_release);
+    let stop = std::process::Command::new(BIN)
         .args(["service", "stop", "-s", "s", "--yes", "--wait"])
         .env("DW_ROOT", e.root.path())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
         .spawn()
         .unwrap();
-    std::fs::write(&log, "").unwrap();
-    std::thread::sleep(std::time::Duration::from_millis(2500));
-    let during = std::fs::read_to_string(&log).unwrap_or_default().lines().count();
-    let _ = stop.wait();
+    e.wait_for("stop entered and observer skipped busy target", |e| {
+        let service = e.svc("s");
+        stop_entered.exists()
+            && !service["operation"].is_null()
+            && service["hang"]["last_reason"] == "target is busy with an operation"
+            && service["hang"]["last_at_ms"].as_i64().unwrap() > before_stop_check
+    });
+    // A check dispatched before stop admission may still finish afterwards. A fresh busy
+    // observation proves that the sequential observer has drained that earlier invocation.
+    let before = std::fs::read_to_string(&log).unwrap_or_default().lines().count();
+    let mut skipped_at = e.svc("s")["hang"]["last_at_ms"].as_i64().unwrap();
+    for _ in 0..2 {
+        e.wait_for("next check tick skips busy target", |e| {
+            let service = e.svc("s");
+            !service["operation"].is_null()
+                && service["hang"]["last_reason"] == "target is busy with an operation"
+                && service["hang"]["last_at_ms"].as_i64().unwrap() > skipped_at
+        });
+        skipped_at = e.svc("s")["hang"]["last_at_ms"].as_i64().unwrap();
+    }
+    let during = std::fs::read_to_string(&log).unwrap_or_default().lines().count() - before;
+    drop(release);
+    let stopped = stop.wait_with_output().unwrap();
+    assert!(
+        stopped.status.success(),
+        "stop: {}{}",
+        String::from_utf8_lossy(&stopped.stdout),
+        String::from_utf8_lossy(&stopped.stderr)
+    );
     assert_eq!(during, 0, "no check may run while the target is owned by an operation");
 }
 
@@ -2544,9 +2742,9 @@ fn phase_service(adapter: &Path, id: &str, extra: &str) -> String {
   {id}:
     mode: daemon
     daemon:
-      inspect: {{argv: [/usr/bin/python3, {ap}, inspect, {id}], response: dw-script-v2, timeout: 10s}}
-      start: {{argv: [/usr/bin/python3, {ap}, start, {id}], response: dw-script-v2, timeout: 30s}}
-      stop: {{argv: [/usr/bin/python3, {ap}, stop, {id}], response: dw-script-v2, timeout: 10s}}
+      inspect: {{command: [/usr/bin/python3, {ap}, inspect, {id}], response: dw-script-v2, timeout: 10s}}
+      start: {{command: [/usr/bin/python3, {ap}, start, {id}], response: dw-script-v2, timeout: 30s}}
+      stop: {{command: [/usr/bin/python3, {ap}, stop, {id}], response: dw-script-v2, timeout: 10s}}
       confirmation: {{interval: 50ms, timeout: 5s}}
       watch_interval: 300ms
     recovery: {{enabled: false}}
@@ -2585,7 +2783,7 @@ fn order_only_coupling_neither_gates_nor_requires_an_alive_predecessor() {
         let log = e.work.path().join("phase.log");
         let cfg = format!(
             r#"
-schema_version: 1
+schema_version: 2
 project_id: ord
 env: {{PHASE_LOG: {log}, PHASE_STATE: {st}, FAIL_SVC: a}}
 services: {a}{b}"#,
@@ -2629,7 +2827,7 @@ fn group_phases_serialise_groups_and_keep_members_parallel() {
     let log = e.work.path().join("phase.log");
     let cfg = format!(
         r#"
-schema_version: 1
+schema_version: 2
 project_id: phases
 env: {{PHASE_LOG: {log}, PHASE_STATE: {st}, START_DELAY_MS: "300"}}
 groups:
@@ -2643,10 +2841,16 @@ services: {e1}{e2}{l1}"#,
         l1 = phase_service(&adapter, "l1", ""),
     );
     let c = e.write("g.yaml", &cfg);
-    e.dw(&["start", "-f", c.to_str().unwrap()]);
+    let (code, out, err) = e.dw(&["start", "-f", c.to_str().unwrap()]);
+    assert_eq!(code, 0, "{out}{err}");
     for s in ["e1", "e2", "l1"] {
         e.wait_for("alive", |e| e.svc(s)["observed_liveness"] == "alive");
     }
+    // Liveness is published before the startup operation finishes persisting
+    // its result and releases its targets for the subsequent restart.
+    e.wait_for("startup operation released", |e| {
+        ["e1", "e2", "l1"].iter().all(|service| e.svc(service)["operation"].is_null())
+    });
     let events = phase_events(&log);
     // Intra-group parallelism: both `early` members begin before either of them finishes.
     let ends: Vec<i64> = ["e1", "e2"].iter().filter_map(|s| first_event(&events, s, "end")).collect();
@@ -2707,7 +2911,7 @@ fn max_parallel_starts_bounds_concurrent_starts() {
     let log = e.work.path().join("phase.log");
     let cfg = format!(
         r#"
-schema_version: 1
+schema_version: 2
 project_id: bounded
 limits: {{max_parallel_starts: 2}}
 env: {{PHASE_LOG: {log}, PHASE_STATE: {st}, START_DELAY_MS: "400"}}
@@ -2747,18 +2951,18 @@ fn state_growth_preserves_stop_headroom_and_rejects_before_storage_failure() {
     let cfg = e.write(
         "budget.yaml",
         r#"
-schema_version: 1
+schema_version: 2
 project_id: budget
 limits: {max_state_bytes: 50000, operation_state_bytes: 8192}
 services:
   a:
     mode: foreground
     enabled: false
-    foreground: {run: {argv: [/bin/sleep, '300']}}
+    foreground: {run: {command: [/bin/sleep, '300']}}
 actions:
   ping:
     targets: [a]
-    steps: [{argv: [/bin/sh, -c, 'true'], response: exit_code}]
+    steps: [{command: [/bin/sh, -c, 'true'], response: exit_code}]
 "#,
     );
     let (code, out, err) = e.dw(&["start", "-f", cfg.to_str().unwrap()]);
@@ -2788,7 +2992,7 @@ actions:
 #[test]
 fn another_root_cannot_bypass_an_occupied_domain_with_missing_discovery() {
     let e = Env::new();
-    let cfg = e.write("empty.yaml", "schema_version: 1\nproject_id: domain\nservices: {}\n");
+    let cfg = e.write("empty.yaml", "schema_version: 2\nproject_id: domain\nservices: {}\n");
     let (code, out, err) = e.dw(&["start", "-f", cfg.to_str().unwrap()]);
     assert_eq!(code, 0, "{out}{err}");
     let path = e.root.path().join("run/discovery.json");

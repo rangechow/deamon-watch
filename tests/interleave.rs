@@ -25,17 +25,17 @@ struct Harness {
 fn fg_cfg(extra: &str) -> String {
     format!(
         r#"
-schema_version: 1
+schema_version: 2
 project_id: c
 defaults:
   recovery: {{enabled: true, max_attempts: 2, interval: 200ms}}
 services:
   a:
     mode: foreground
-    foreground: {{run: {{argv: [/bin/sleep, "3600"]}}, stop_timeout: 2s}}
+    foreground: {{run: {{command: [/bin/sleep, "3600"]}}, stop_timeout: 2s}}
   b:
     mode: foreground
-    foreground: {{run: {{argv: [/bin/sleep, "3600"]}}, stop_timeout: 2s}}
+    foreground: {{run: {{command: [/bin/sleep, "3600"]}}, stop_timeout: 2s}}
 {extra}
 "#
     )
@@ -178,6 +178,57 @@ fn accepted(a: ops::Admission) -> String {
         ops::Admission::Accepted { operation_id } => operation_id,
         other => panic!("expected acceptance, got {other:?}"),
     }
+}
+
+/// Cancelling during recovery confirmation must reap its read-only executor before the
+/// operation becomes terminal, including removal of the check's invocation request file.
+#[test]
+fn cancelling_hang_confirmation_reaps_check_and_removes_request() {
+    let work = tempfile::tempdir().unwrap();
+    let pidfile = work.path().join("check.pid");
+    let request = work.path().join("request.path");
+    let script = format!(
+        "echo $$ > '{}'; printf '%s' \"$DW_REQUEST_FILE\" > '{}'; exec /bin/sleep 30",
+        pidfile.display(),
+        request.display()
+    );
+    let cfg = fg_cfg("").replace("  b:", &format!("    checks:\n      hang:\n        exec: {{command: [/bin/sh, -c, {script:?}], literal_args: [2], response: dw-script-v2}}\n        interval: 3600s\n        timeout: 30s\n  b:"));
+    let h = Harness::new(&cfg);
+    h.wait_alive("a");
+    h.wait_idle();
+    let op = h.rt.block_on(ops::admit(
+        &h.m,
+        ops::Internal {
+            action: dw::store::model::Action::Restart,
+            source: dw::store::model::Source::Recovery,
+            targets: vec!["a".into()],
+            attempt: true,
+            params: Default::default(),
+            extra: serde_json::json!({"trigger": "hang"}),
+        },
+        None,
+        None,
+        Some(60_000),
+    ));
+    let op = accepted(op);
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    while !request.exists() || std::fs::read_to_string(&request).unwrap_or_default().is_empty() {
+        assert!(std::time::Instant::now() < deadline, "check did not start: {:?}", h.ops());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let pid: i32 = std::fs::read_to_string(pidfile).unwrap().trim().parse().unwrap();
+    let birth = match dw::platform::proc_lookup(pid) {
+        dw::platform::ProcLookup::Found(info) => info.identity,
+        other => panic!("check must be alive before cancellation: {other:?}"),
+    };
+    let request_file = PathBuf::from(std::fs::read_to_string(request).unwrap());
+    assert!(request_file.exists());
+    h.rt.block_on(ops::cancel(&h.m, &op)).unwrap();
+    h.wait_idle();
+    assert!(matches!(dw::platform::verify(pid, &birth), dw::platform::ProcLookup::Absent));
+    assert!(!dw::platform::group_alive(pid));
+    assert!(!request_file.exists(), "cancelled checks must remove their request file");
+    assert_eq!(h.m.lock().state.op(&op).unwrap().items[0].outcome, Some(dw::store::model::Outcome::Cancelled));
 }
 
 /// C01: a stop that arrives while a start's commit is in flight must prevent the release of
@@ -395,22 +446,22 @@ fn hooky_cfg() -> String {
     // A75: steps live on the command they belong to, not on the service. `start` and `stop`
     // each declare their own set, and `restart` declares none -- so a restart runs neither.
     r#"
-schema_version: 1
+schema_version: 2
 project_id: c
 services:
   a:
     mode: foreground
     foreground:
       run:
-        argv: [/bin/sleep, "3600"]
-        before: [{argv: [/bin/sh, -c, "echo start-before >> hooks.log"]}]
-        after_success: [{argv: [/bin/sh, -c, "echo start-after >> hooks.log"]}]
-        cleanup: [{argv: [/bin/sh, -c, "echo start-cleanup >> hooks.log"]}]
+        command: [/bin/sleep, "3600"]
+        before: [{command: [/bin/sh, -c, "echo start-before >> hooks.log"]}]
+        after_success: [{command: [/bin/sh, -c, "echo start-after >> hooks.log"]}]
+        cleanup: [{command: [/bin/sh, -c, "echo start-cleanup >> hooks.log"]}]
       stop:
-        argv: [/bin/sh, -c, "kill $(cat a.pid) 2>/dev/null"]
-        before: [{argv: [/bin/sh, -c, "echo stop-before >> hooks.log"]}]
-        after_success: [{argv: [/bin/sh, -c, "echo stop-after >> hooks.log"]}]
-        cleanup: [{argv: [/bin/sh, -c, "echo stop-cleanup >> hooks.log"]}]
+        command: [/bin/sh, -c, "kill $(cat a.pid) 2>/dev/null"]
+        before: [{command: [/bin/sh, -c, "echo stop-before >> hooks.log"]}]
+        after_success: [{command: [/bin/sh, -c, "echo stop-after >> hooks.log"]}]
+        cleanup: [{command: [/bin/sh, -c, "echo stop-cleanup >> hooks.log"]}]
       stop_timeout: 2s
 "#
     .to_string()
@@ -469,17 +520,17 @@ fn stop_runs_outer_hooks_once() {
 #[test]
 fn failing_prepare_keeps_cleanup_and_original_error() {
     let cfg = r#"
-schema_version: 1
+schema_version: 2
 project_id: c
 services:
   a:
     mode: foreground
     foreground:
       run:
-        argv: [/bin/sleep, "3600"]
-        before: [{argv: [/bin/sh, -c, "exit 7"]}]
-        after_failure: [{argv: [/bin/sh, -c, "echo failure >> hooks.log"]}]
-        cleanup: [{argv: [/bin/sh, -c, "echo cleanup >> hooks.log"]}]
+        command: [/bin/sleep, "3600"]
+        before: [{command: [/bin/sh, -c, "exit 7"]}]
+        after_failure: [{command: [/bin/sh, -c, "echo failure >> hooks.log"]}]
+        cleanup: [{command: [/bin/sh, -c, "echo cleanup >> hooks.log"]}]
       stop_timeout: 2s
 "#;
     let h = Harness::new(cfg);
@@ -864,7 +915,7 @@ fn config_reload_preserves_control_state_and_defers_new_services() {
     let before = h.m.lock().state.clone();
     let a_pid = h.pid("a");
     let changed = format!(
-        "{}  c:\n    mode: foreground\n    foreground: {{run: {{argv: [/bin/sleep, \"3600\"]}}}}\n",
+        "{}  c:\n    mode: foreground\n    foreground: {{run: {{command: [/bin/sleep, \"3600\"]}}}}\n",
         fg_cfg("").replace("max_attempts: 2", "max_attempts: 5").replace("\"3600\"", "\"3601\"")
     );
     let (path, candidate, revision) = reload_candidate(&h, &changed);
@@ -920,7 +971,7 @@ fn config_reload_rejects_stale_candidates_and_restart_only_changes() {
     assert_eq!(error.0, "unsupported", "{error:?}");
     assert!(error.1.contains("apply"), "{error:?}");
     assert_eq!(h.m.lock().candidate.candidate_digest, next.candidate_digest);
-    let deleted = "schema_version: 1\nproject_id: c\nservices:\n  a:\n    mode: foreground\n    foreground: {run: {argv: [/bin/sleep, '3600']}}\n";
+    let deleted = "schema_version: 2\nproject_id: c\nservices:\n  a:\n    mode: foreground\n    foreground: {run: {command: [/bin/sleep, '3600']}}\n";
     let path = reload_file(&h, deleted);
     assert!(
         lifecycle::preview_reload(&h.m, &[path]).is_err(),

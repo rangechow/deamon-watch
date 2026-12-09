@@ -11,7 +11,7 @@ fn write(dir: &Path, name: &str, s: &str) -> PathBuf {
 }
 
 const BASE: &str = r#"
-schema_version: 1
+schema_version: 2
 project_id: demo
 defaults:
   recovery: {enabled: true, max_attempts: 3, interval: 5s}
@@ -19,15 +19,15 @@ services:
   api:
     mode: foreground
     foreground:
-      run: {argv: [./bin/api, "--name=a b", "${HOME_X}"]}
+      run: {command: [./bin/api, "--name=a b", "${HOME_X}"]}
     logs:
       - {id: main, path: logs/api.log}
   db:
     mode: daemon
     daemon:
-      inspect: {argv: [./db, inspect], response: dw-script-v1}
-      start: {argv: [./db, start], response: dw-script-v1, timeout: 20s}
-      stop: {argv: [./db, stop], response: exit_code}
+      inspect: {command: [./db, inspect], response: dw-script-v1}
+      start: {command: [./db, start], response: dw-script-v1, timeout: 20s}
+      stop: {command: [./db, stop], response: exit_code}
     depends_on: {}
 "#;
 
@@ -44,7 +44,7 @@ fn maintenance_target_sources_reject_empty_static_and_explicit_runtime_static_mi
         let path = write(
             d.path(),
             "targets.yaml",
-            &format!("{BASE}\nactions:\n  t:\n    {declaration}\n    steps: [{{argv: [/bin/sh, -c, 'exit 0']}}]\n"),
+            &format!("{BASE}\nactions:\n  t:\n    {declaration}\n    steps: [{{command: [/bin/sh, -c, 'exit 0']}}]\n"),
         );
         assert!(
             load(&LoadOptions {
@@ -124,16 +124,16 @@ fn invalid_values() {
 fn cycles_and_daemon_requirements() {
     let d = tempfile::tempdir().unwrap();
     let y = r#"
-schema_version: 1
+schema_version: 2
 project_id: p
 services:
-  a: {mode: foreground, foreground: {run: {argv: [/bin/true]}}, depends_on: {b: {coupling: strong}}}
-  b: {mode: foreground, foreground: {run: {argv: [/bin/true]}}, depends_on: {a: null}}
+  a: {mode: foreground, foreground: {run: {command: [/bin/true]}}, depends_on: {b: {coupling: strong}}}
+  b: {mode: foreground, foreground: {run: {command: [/bin/true]}}, depends_on: {a: null}}
   c:
     mode: daemon
     daemon:
-      start: {argv: [/bin/true]}
-      stop: {argv: [/bin/true], response: exit_code}
+      start: {command: [/bin/true]}
+      stop: {command: [/bin/true], response: exit_code}
 "#;
     let p = write(d.path(), "c.yaml", y);
     let e = load(&LoadOptions {
@@ -190,14 +190,14 @@ fn digest_stable() {
 fn selection_preserves_group_and_call_site_order() {
     let d = tempfile::tempdir().unwrap();
     let body = r#"
-schema_version: 1
+schema_version: 2
 project_id: order
 groups:
   late: [zzz, aaa, mmm]
 services:
-  zzz: {mode: foreground, foreground: {run: {argv: [./bin/z]}}}
-  aaa: {mode: foreground, foreground: {run: {argv: [./bin/a]}}}
-  mmm: {mode: foreground, foreground: {run: {argv: [./bin/m]}}}
+  zzz: {mode: foreground, foreground: {run: {command: [./bin/z]}}}
+  aaa: {mode: foreground, foreground: {run: {command: [./bin/a]}}}
+  mmm: {mode: foreground, foreground: {run: {command: [./bin/m]}}}
 "#;
     let c = load_one(d.path(), "order.yaml", body).unwrap();
     // A76: a group expands in declared order, not sorted by name.
@@ -221,7 +221,7 @@ fn load_one(dir: &Path, name: &str, body: &str) -> Result<crate::config::FrozenC
 
 fn with_recovery(extra: &str) -> String {
     format!(
-        "schema_version: 1\nproject_id: demo\nservices:\n  api:\n    mode: foreground\n    foreground: {{run: {{argv: [/bin/true]}}}}\n    recovery: {extra}\n"
+        "schema_version: 2\nproject_id: demo\nservices:\n  api:\n    mode: foreground\n    foreground: {{run: {{command: [/bin/true]}}}}\n    recovery: {extra}\n"
     )
 }
 
@@ -267,7 +267,7 @@ fn recovery_defaults_keep_fixed_interval() {
     let ok = load_one(
         d.path(),
         "f.yaml",
-        "schema_version: 1\nproject_id: demo\nservices:\n  api:\n    mode: foreground\n    foreground: {run: {argv: [/bin/true]}}\n",
+        "schema_version: 2\nproject_id: demo\nservices:\n  api:\n    mode: foreground\n    foreground: {run: {command: [/bin/true]}}\n",
     )
     .unwrap();
     let r = &ok.config.services["api"].recovery;
@@ -282,18 +282,18 @@ fn recovery_defaults_keep_fixed_interval() {
 fn order_only_coupling_and_group_phases() {
     let d = tempfile::tempdir().unwrap();
     let body = r#"
-schema_version: 1
+schema_version: 2
 project_id: phases
 limits: {max_parallel_starts: 3}
 groups:
   early: [a, b]
   late: {members: [c], after: [early]}
 services:
-  a: {mode: foreground, foreground: {run: {argv: [/bin/true]}}}
-  b: {mode: foreground, foreground: {run: {argv: [/bin/true]}}}
+  a: {mode: foreground, foreground: {run: {command: [/bin/true]}}}
+  b: {mode: foreground, foreground: {run: {command: [/bin/true]}}}
   c:
     mode: foreground
-    foreground: {run: {argv: [/bin/true]}}
+    foreground: {run: {command: [/bin/true]}}
     depends_on:
       a: {coupling: after}
 "#;
@@ -319,25 +319,25 @@ fn parallel_starts_are_unlimited_by_default() {
 fn group_phase_references_and_cycles_are_rejected() {
     let d = tempfile::tempdir().unwrap();
     let unknown = r#"
-schema_version: 1
+schema_version: 2
 project_id: p
 groups:
   late: {members: [a], after: [nope]}
 services:
-  a: {mode: foreground, foreground: {run: {argv: [/bin/true]}}}
+  a: {mode: foreground, foreground: {run: {command: [/bin/true]}}}
 "#;
     let e = load_one(d.path(), "u.yaml", unknown).unwrap_err();
     assert!(e.0.iter().any(|x| x.code == "unknown_reference"), "{e}");
 
     let cycle = r#"
-schema_version: 1
+schema_version: 2
 project_id: p
 groups:
   one: {members: [a], after: [two]}
   two: {members: [b], after: [one]}
 services:
-  a: {mode: foreground, foreground: {run: {argv: [/bin/true]}}}
-  b: {mode: foreground, foreground: {run: {argv: [/bin/true]}}}
+  a: {mode: foreground, foreground: {run: {command: [/bin/true]}}}
+  b: {mode: foreground, foreground: {run: {command: [/bin/true]}}}
 "#;
     let e = load_one(d.path(), "gc.yaml", cycle).unwrap_err();
     assert!(e.0.iter().any(|x| x.code == "dependency_cycle"), "{e}");
@@ -345,28 +345,28 @@ services:
     // A group phase that contradicts `depends_on` is the same cycle: `second` must start
     // before `first`, while `b` depends on `a`.
     let mixed = r#"
-schema_version: 1
+schema_version: 2
 project_id: p
 groups:
   first: {members: [a], after: [second]}
   second: [b]
 services:
-  a: {mode: foreground, foreground: {run: {argv: [/bin/true]}}}
+  a: {mode: foreground, foreground: {run: {command: [/bin/true]}}}
   b:
     mode: foreground
-    foreground: {run: {argv: [/bin/true]}}
+    foreground: {run: {command: [/bin/true]}}
     depends_on: {a: {coupling: strong}}
 "#;
     let e = load_one(d.path(), "mx.yaml", mixed).unwrap_err();
     assert!(e.0.iter().any(|x| x.code == "dependency_cycle"), "{e}");
 
     let me = r#"
-schema_version: 1
+schema_version: 2
 project_id: p
 groups:
   one: {members: [a], after: [one]}
 services:
-  a: {mode: foreground, foreground: {run: {argv: [/bin/true]}}}
+  a: {mode: foreground, foreground: {run: {command: [/bin/true]}}}
 "#;
     let e = load_one(d.path(), "sf.yaml", me).unwrap_err();
     assert!(e.0.iter().any(|x| x.code == "dependency_cycle"), "{e}");
@@ -376,15 +376,15 @@ services:
 fn group_members_and_after_are_deduplicated() {
     let d = tempfile::tempdir().unwrap();
     let body = r#"
-schema_version: 1
+schema_version: 2
 project_id: p
 groups:
   early: {members: [a, a, b], after: [late, late]}
   late: [c]
 services:
-  a: {mode: foreground, foreground: {run: {argv: [/bin/true]}}}
-  b: {mode: foreground, foreground: {run: {argv: [/bin/true]}}}
-  c: {mode: foreground, foreground: {run: {argv: [/bin/true]}}}
+  a: {mode: foreground, foreground: {run: {command: [/bin/true]}}}
+  b: {mode: foreground, foreground: {run: {command: [/bin/true]}}}
+  c: {mode: foreground, foreground: {run: {command: [/bin/true]}}}
 "#;
     let c = load_one(d.path(), "dup.yaml", body).unwrap();
     // Repeated members and phases keep their first occurrence and are not an error.
@@ -398,7 +398,7 @@ fn observe_daemon_without_mutation_commands_is_valid_but_switching_to_managed_re
     let base = write(
         dir.path(),
         "observe.yaml",
-        "schema_version: 1\nproject_id: observation\nservices:\n  db:\n    mode: daemon\n    management: observe\n    daemon:\n      pid_file: {path: db.pid, missing_means_absent: true}\n",
+        "schema_version: 2\nproject_id: observation\nservices:\n  db:\n    mode: daemon\n    management: observe\n    daemon:\n      pid_file: {path: db.pid, missing_means_absent: true}\n",
     );
     let candidate = load(&LoadOptions {
         files: vec![base.clone()],

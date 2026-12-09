@@ -22,7 +22,7 @@ impl Env {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("root");
         let config = dir.path().join("config.yaml");
-        std::fs::write(&config, "schema_version: 1\nproject_id: trusted\nservices:\n  s:\n    enabled: false\n    mode: foreground\n    foreground: {run: {argv: [/bin/sleep, '120']}}\n    recovery: {enabled: false}\n").unwrap();
+        std::fs::write(&config, "schema_version: 2\nproject_id: trusted\nservices:\n  s:\n    enabled: false\n    mode: foreground\n    foreground: {run: {command: [/bin/sleep, '120']}}\n    recovery: {enabled: false}\n").unwrap();
         assert_eq!(run(&root, &["deployment", "init"]).0, 0);
         let started = run(&root, &["start", "-f", config.to_str().unwrap()]);
         assert_eq!(started.0, 0, "{started:?}");

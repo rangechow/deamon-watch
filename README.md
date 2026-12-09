@@ -113,6 +113,8 @@ The Linux production baseline is **Tencent Linux x86_64, kernel 3.10, glibc 2.17
 
 Follow the [usage guide](docs/USAGE.md) to run the included database/API/worker example, connect your own services, and inspect their status and logs. The [example configuration](examples/demo/dw.yaml) includes both service modes, dependencies, recovery, a maintenance task, and a terminal tool; its [Python daemon adapter](examples/demo/admin/daemon.py) demonstrates script integration.
 
+Version 0.6 uses `schema_version: 2` and the `command` array for every configured command. Older `argv` configuration fields are rejected; follow the [configuration upgrade steps](docs/USAGE.md#从-05-及更早版本升级配置) before switching an existing deployment.
+
 For implementation details, see the [technical design](docs/TECHNICAL-DESIGN.md), [module designs](docs/design/README.md), and [script protocol](docs/SCRIPT-PROTOCOL.md).
 
 Development checks use `cargo fmt --all -- --check`, `cargo clippy --locked --all-targets -- -D warnings`, and `cargo test`. Tests need an environment that allows OS process inspection, local Unix sockets, and PTYs.

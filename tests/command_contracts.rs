@@ -22,7 +22,7 @@ impl Env {
         };
         assert_eq!(e.dw(&["deployment", "init"]).0, 0);
         let config = format!(
-            "schema_version: 1\nproject_id: commands\nservices:\n  s:\n    mode: foreground\n    enabled: false\n    foreground: {{run: {{argv: [/bin/sleep, '3600']}}}}\n    recovery: {{enabled: false}}\n{actions}"
+            "schema_version: 2\nproject_id: commands\nservices:\n  s:\n    mode: foreground\n    enabled: false\n    foreground: {{run: {{command: [/bin/sleep, '3600']}}}}\n    recovery: {{enabled: false}}\n{actions}"
         );
         e.start(&config);
         e
@@ -91,11 +91,11 @@ fn maintenance_before_failure_skips_main_and_runs_its_failure_and_cleanup() {
     targets: [s]
     params: {tag: {required: true}}
     steps:
-      - argv: [/bin/sh, -c, "echo main >> trace"]
-        before: [{argv: [/bin/sh, -c, "echo before:$DW_PARAM_TAG:$DW_SERVICE_ID >> trace; exit 9"]}]
-        after_success: [{argv: [/bin/sh, -c, "echo unexpected-success >> trace"]}]
-        after_failure: [{argv: [/bin/sh, -c, "echo failure >> trace"]}]
-        cleanup: [{argv: [/bin/sh, -c, "echo cleanup >> trace"]}]
+      - command: [/bin/sh, -c, "echo main >> trace"]
+        before: [{command: [/bin/sh, -c, "echo before:$DW_PARAM_TAG:$DW_SERVICE_ID >> trace; exit 9"]}]
+        after_success: [{command: [/bin/sh, -c, "echo unexpected-success >> trace"]}]
+        after_failure: [{command: [/bin/sh, -c, "echo failure >> trace"]}]
+        cleanup: [{command: [/bin/sh, -c, "echo cleanup >> trace"]}]
 "#,
     );
     let (code, result) = e.json(&["task", "run", "work", "--param", "tag=hello", "--yes", "--wait"]);
@@ -110,12 +110,12 @@ fn failed_cleanup_blocks_changes_and_explicit_retry_does_not_replay_main() {
         r#"actions:
   work:
     targets: [s]
-    steps: [{argv: [/bin/sh, -c, "echo main >> trace"]}]
+    steps: [{command: [/bin/sh, -c, "echo main >> trace"]}]
     cleanup:
-      - argv: [/bin/sh, -c, "echo cleanup >> trace; test -f ready"]
-        before: [{argv: [/bin/sh, -c, "echo cleanup-before >> trace"]}]
-        after_success: [{argv: [/bin/sh, -c, "echo cleanup-success >> trace"]}]
-      - argv: [/bin/sh, -c, "echo independent-cleanup >> trace"]
+      - command: [/bin/sh, -c, "echo cleanup >> trace; test -f ready"]
+        before: [{command: [/bin/sh, -c, "echo cleanup-before >> trace"]}]
+        after_success: [{command: [/bin/sh, -c, "echo cleanup-success >> trace"]}]
+      - command: [/bin/sh, -c, "echo independent-cleanup >> trace"]
 "#,
     );
     let (code, result) = e.json(&["task", "run", "work", "--yes", "--wait"]);
@@ -150,8 +150,8 @@ fn nested_cleanup_retry_survives_manager_restart_without_replaying_successful_co
   work:
     targets: [s]
     steps:
-      - argv: [/bin/sh, -c, "echo main >> trace"]
-        cleanup: [{argv: [/bin/sh, -c, "echo nested >> trace; test -f ready"]}]
+      - command: [/bin/sh, -c, "echo main >> trace"]
+        cleanup: [{command: [/bin/sh, -c, "echo nested >> trace; test -f ready"]}]
 "#,
     );
     assert_ne!(e.dw(&["task", "run", "work", "--yes", "--wait"]).0, 0);
@@ -185,9 +185,9 @@ fn cleanup_commit_failure_keeps_block_and_does_not_repeat_completed_cleanup() {
   work:
     targets: [s]
     params: {fault: {required: true}}
-    steps: [{argv: [/bin/sh, -c, 'echo main >> trace']}]
+    steps: [{command: [/bin/sh, -c, 'echo main >> trace']}]
     cleanup:
-      - argv: [/bin/sh, -c, 'echo cleanup >> trace; test -f ready || exit 1; touch "$DW_PARAM_FAULT"']
+      - command: [/bin/sh, -c, 'echo cleanup >> trace; test -f ready || exit 1; touch "$DW_PARAM_FAULT"']
 "#,
     );
     let fault = e.root.path().join("projects/commands/.fail-commits");
@@ -223,18 +223,18 @@ fn manager_exit_runs_foreground_stop_steps_with_the_exit_context() {
     };
     assert_eq!(e.dw(&["deployment", "init"]).0, 0);
     e.start(
-        r#"schema_version: 1
+        r#"schema_version: 2
 project_id: commands
 services:
   s:
     mode: foreground
     foreground:
-      run: {argv: [/bin/sh, -c, 'echo $$ > own.pid; exec /bin/sleep 3600']}
+      run: {command: [/bin/sh, -c, 'echo $$ > own.pid; exec /bin/sleep 3600']}
       stop:
-        argv: [/bin/sh, -c, 'echo stop >> trace; kill $(cat own.pid)']
-        before: [{argv: [/bin/sh, -c, 'echo before:$DW_OPERATION_SOURCE:$DW_ATTEMPT_USED >> trace']}]
-        after_success: [{argv: [/bin/sh, -c, 'echo after >> trace']}]
-        cleanup: [{argv: [/bin/sh, -c, 'echo cleanup >> trace']}]
+        command: [/bin/sh, -c, 'echo stop >> trace; kill $(cat own.pid)']
+        before: [{command: [/bin/sh, -c, 'echo before:$DW_OPERATION_SOURCE:$DW_ATTEMPT_USED >> trace']}]
+        after_success: [{command: [/bin/sh, -c, 'echo after >> trace']}]
+        cleanup: [{command: [/bin/sh, -c, 'echo cleanup >> trace']}]
       stop_timeout: 1s
     recovery: {enabled: false}
 "#,
@@ -286,7 +286,7 @@ fn daemon_force_stop_executes_its_own_steps_after_normal_stop_failure_steps() {
     let pidfile: PathBuf = e.work.path().join("s.pid");
     std::fs::write(&pidfile, pid.to_string()).unwrap();
     e.start(&format!(
-        r#"schema_version: 1
+        r#"schema_version: 2
 project_id: commands
 services:
   s:
@@ -294,19 +294,19 @@ services:
     enabled: false
     daemon:
       pid_file: {{path: {}, missing_means_absent: true}}
-      start: {{argv: [/bin/sh, -c, 'exit 0'], response: exit_code}}
+      start: {{command: [/bin/sh, -c, 'exit 0'], response: exit_code}}
       stop:
-        argv: [/bin/sh, -c, 'echo stop >> trace; exit 1']
+        command: [/bin/sh, -c, 'echo stop >> trace; exit 1']
         response: exit_code
-        after_failure: [{{argv: [/bin/sh, -c, 'echo stop-failure >> trace']}}]
-        after_success: [{{argv: [/bin/sh, -c, 'echo wrong-stop-success >> trace']}}]
-        cleanup: [{{argv: [/bin/sh, -c, 'echo stop-cleanup >> trace']}}]
+        after_failure: [{{command: [/bin/sh, -c, 'echo stop-failure >> trace']}}]
+        after_success: [{{command: [/bin/sh, -c, 'echo wrong-stop-success >> trace']}}]
+        cleanup: [{{command: [/bin/sh, -c, 'echo stop-cleanup >> trace']}}]
       force_stop:
-        argv: [/bin/sh, -c, 'echo force >> trace; kill {pid}']
+        command: [/bin/sh, -c, 'echo force >> trace; kill {pid}']
         response: exit_code
-        before: [{{argv: [/bin/sh, -c, 'echo force-before >> trace']}}]
-        after_success: [{{argv: [/bin/sh, -c, 'echo force-success >> trace']}}]
-        cleanup: [{{argv: [/bin/sh, -c, 'echo force-cleanup >> trace']}}]
+        before: [{{command: [/bin/sh, -c, 'echo force-before >> trace']}}]
+        after_success: [{{command: [/bin/sh, -c, 'echo force-success >> trace']}}]
+        cleanup: [{{command: [/bin/sh, -c, 'echo force-cleanup >> trace']}}]
       confirmation: {{interval: 20ms, timeout: 500ms}}
     recovery: {{enabled: false}}
 "#,

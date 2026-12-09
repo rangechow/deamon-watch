@@ -11,6 +11,17 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 pub(super) async fn run_check(m: &M, sid: &str, kind: &CheckKind, inst: &InstanceRecord, timeout: Duration) -> (Verdict, String) {
+    run_check_cancellable(m, sid, kind, inst, timeout, tokio_util::sync::CancellationToken::new()).await
+}
+
+async fn run_check_cancellable(
+    m: &M,
+    sid: &str,
+    kind: &CheckKind,
+    inst: &InstanceRecord,
+    timeout: Duration,
+    cancel: tokio_util::sync::CancellationToken,
+) -> (Verdict, String) {
     match kind {
         CheckKind::Exec { command } => {
             // Bind the entire check window to the captured OS instance, including v2
@@ -48,7 +59,7 @@ pub(super) async fn run_check(m: &M, sid: &str, kind: &CheckKind, inst: &Instanc
             extra.insert("DW_PROTOCOL".to_string(), req.protocol.clone());
             extra.insert("DW_REQUEST_FILE".to_string(), p.display().to_string());
             let src = m.logs.source(&format!("svc:{sid}:actions"));
-            let res = crate::exec::run_readonly(
+            let res = crate::exec::run_readonly_cancellable(
                 command,
                 &extra,
                 timeout,
@@ -64,6 +75,7 @@ pub(super) async fn run_check(m: &M, sid: &str, kind: &CheckKind, inst: &Instanc
                         false,
                     );
                 }),
+                cancel,
             )
             .await;
             let _ = std::fs::remove_file(p);
@@ -88,7 +100,10 @@ pub(super) async fn run_check(m: &M, sid: &str, kind: &CheckKind, inst: &Instanc
             url,
             expect_status,
             body_contains,
-        } => http_check(url, expect_status, body_contains.as_deref(), timeout).await,
+        } => tokio::select! {
+            _ = cancel.cancelled() => (Verdict::Unknown, "check cancelled".into()),
+            v = http_check(url, expect_status, body_contains.as_deref(), timeout) => v,
+        },
     }
 }
 
@@ -134,10 +149,10 @@ pub async fn confirm_hang_recovery(m: &M, op_id: &str, targets: &[String]) {
                 break Some((Outcome::Failed, "replacement exited before business-hang confirmation".to_string()));
             };
             let timeout = check.timeout.dur().min(Duration::from_millis(left as u64));
-            let mut verdict = tokio::select! {
-                _ = token.cancelled() => break Some((Outcome::Cancelled, "cancelled during business-hang confirmation".to_string())),
-                v = run_check(m, sid, &check.kind, &inst, timeout) => v,
-            };
+            let mut verdict = run_check_cancellable(m, sid, &check.kind, &inst, timeout, token.clone()).await;
+            if token.is_cancelled() {
+                break Some((Outcome::Cancelled, "cancelled during business-hang confirmation".to_string()));
+            }
             if !matches!(crate::platform::verify(inst.pid, &inst.os_identity), crate::platform::ProcLookup::Found(p) if !p.zombie && p.uid == inst.uid) {
                 verdict = (Verdict::Unknown, "instance disappeared or changed during recovery confirmation".into());
             }

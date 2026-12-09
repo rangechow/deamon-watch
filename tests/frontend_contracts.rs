@@ -17,21 +17,21 @@ impl Env {
     fn new() -> Self {
         let e = Self::with_config(|_| {
             r#"
-schema_version: 1
+schema_version: 2
 project_id: frontend-contracts
 frontend_sessions: {idle_timeout: 3s, max_lifetime: 2m}
 services:
   a:
     mode: foreground
     recovery: {enabled: false}
-    foreground: {run: {argv: [/bin/sleep, '300']}, stop_timeout: 1s}
+    foreground: {run: {command: [/bin/sleep, '300']}, stop_timeout: 1s}
   b:
     mode: foreground
     recovery: {enabled: false}
-    foreground: {run: {argv: [/bin/sleep, '300']}, stop_timeout: 1s}
+    foreground: {run: {command: [/bin/sleep, '300']}, stop_timeout: 1s}
 tools:
-  alpha: {argv: [/bin/cat]}
-  beta: {argv: [/bin/cat]}
+  alpha: {command: [/bin/cat]}
+  beta: {command: [/bin/cat]}
 "#
             .into()
         });
@@ -439,7 +439,7 @@ fn tool_websocket_enforces_session_capability_input_sequence_and_expiry() {
 
 #[test]
 fn empty_project_and_empty_filter_remain_safe_in_a_real_tui() {
-    let empty = Env::with_config(|_| "schema_version: 1\nproject_id: frontend-contracts\nservices: {}\n".into());
+    let empty = Env::with_config(|_| "schema_version: 2\nproject_id: frontend-contracts\nservices: {}\n".into());
     let status = empty.json(&["status"]);
     assert_eq!(status["items"], serde_json::json!([]));
     let mut tui = Frontend::open(&empty, None);
@@ -485,14 +485,14 @@ fn disabled_manual_controls_keep_recovery_disabled_and_observe_rejects_mutations
     let e = Env::with_config(|work| {
         format!(
             r#"
-schema_version: 1
+schema_version: 2
 project_id: frontend-contracts
 services:
   disabled:
     enabled: false
     mode: foreground
     recovery: {{enabled: true, max_attempts: 2, interval: 100ms}}
-    foreground: {{run: {{argv: [/bin/sleep, '300']}}, stop_timeout: 1s}}
+    foreground: {{run: {{command: [/bin/sleep, '300']}}, stop_timeout: 1s}}
   observed:
     management: observe
     mode: daemon
@@ -502,10 +502,10 @@ services:
 actions:
   mutate:
     targets: [observed]
-    steps: [{{argv: [/usr/bin/touch, '{}'], response: exit_code}}]
+    steps: [{{command: [/usr/bin/touch, '{}'], response: exit_code}}]
 tools:
   mutate:
-    argv: [/usr/bin/touch, '{}']
+    command: [/usr/bin/touch, '{}']
     targets: [observed]
     concurrency: exclusive
 "#,
@@ -575,7 +575,7 @@ fn unknown_dependency_then_alive_starts_once_and_cancel_prevents_late_start() {
         let command = format!("printf x >> '{}'; exec /bin/sleep 300", work.join("starts").display());
         format!(
             r#"
-schema_version: 1
+schema_version: 2
 project_id: frontend-contracts
 services:
   dependency:
@@ -588,7 +588,7 @@ services:
     enabled: false
     mode: foreground
     foreground:
-      run: {{argv: [/bin/sh, -c, {}]}}
+      run: {{command: [/bin/sh, -c, {}]}}
       stop_timeout: 1s
     depends_on: {{dependency: {{coupling: order}}}}
 "#,
@@ -647,20 +647,20 @@ services:
 fn instant_task_results_are_queryable_after_completion_with_real_exit_codes() {
     let e = Env::with_config(|_| {
         r#"
-schema_version: 1
+schema_version: 2
 project_id: frontend-contracts
 services:
   target:
     enabled: false
     mode: foreground
-    foreground: {run: {argv: [/bin/sleep, '300']}}
+    foreground: {run: {command: [/bin/sleep, '300']}}
 actions:
   success:
     targets: [target]
-    steps: [{argv: [/usr/bin/true], response: exit_code}]
+    steps: [{command: [/usr/bin/true], response: exit_code}]
   failure:
     targets: [target]
-    steps: [{argv: [/usr/bin/false], response: exit_code}]
+    steps: [{command: [/usr/bin/false], response: exit_code}]
 "#
         .into()
     });

@@ -15,12 +15,12 @@ impl<'a> Obj<'a> {
             NodeKind::Map(m) => {
                 for (k, kl, _) in m {
                     if !allowed.contains(&k.as_str()) {
-                        cx.err(
-                            "unknown_field",
-                            Some(kl),
-                            format!("{path}.{k}").trim_start_matches('.'),
-                            format!("unknown field '{k}'"),
-                        );
+                        let message = if k == "argv" && allowed.contains(&"command") {
+                            "'argv' is no longer supported; rename it to 'command' (an argument list)".to_string()
+                        } else {
+                            format!("unknown field '{k}'")
+                        };
+                        cx.err("unknown_field", Some(kl), format!("{path}.{k}").trim_start_matches('.'), message);
                     }
                 }
                 Some(Obj { node, path: path.to_string() })
@@ -131,6 +131,14 @@ impl<'a> Obj<'a> {
             }
         }
     }
+    /// Read the schema-2 command field without adding a second error for its removed name.
+    /// `new` already reports `argv` as an unsupported field, including when both are present.
+    pub(super) fn command_list(&self, cx: &mut Ctx) -> Option<Vec<String>> {
+        if self.get("command").is_none() && self.get("argv").is_some() {
+            return None;
+        }
+        self.req(cx, "command").and_then(|_| self.str_list(cx, "command"))
+    }
     pub(super) fn map_entries(&self, cx: &mut Ctx, k: &str) -> Vec<(String, &'a Loc, &'a Node)> {
         match self.get(k) {
             None => vec![],
@@ -148,7 +156,7 @@ impl<'a> Obj<'a> {
 pub(super) fn as_str(cx: &mut Ctx, n: &Node, path: &str) -> Option<String> {
     match &n.kind {
         NodeKind::Scalar(Scalar::Str(s)) => Some(s.clone()),
-        // Numbers in argv-like positions are accepted as their textual form.
+        // Integer command arguments are accepted as their textual form.
         NodeKind::Scalar(Scalar::Int(i)) => Some(i.to_string()),
         _ => {
             cx.err("invalid_type", Some(&n.loc), path, format!("expected string, found {}", n.type_name()));

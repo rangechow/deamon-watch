@@ -24,10 +24,6 @@ impl Shared {
             }
         }
         let mut st = self.parser.lock().unwrap();
-        let before: Vec<String> = {
-            let (_, cols) = st.parser.screen().size();
-            st.parser.screen().rows(0, cols.get()).collect()
-        };
         let mut start = 0;
         for (i, &b) in bytes.iter().enumerate() {
             match scan_query(&mut st.esc, b) {
@@ -59,11 +55,7 @@ impl Shared {
         st.parser.process(&bytes[start..]);
         st.revision += 1;
         let rev = st.revision;
-        let after: Vec<String> = {
-            let (_, cols) = st.parser.screen().size();
-            st.parser.screen().rows(0, cols.get()).collect()
-        };
-        st.provenance.observe(&before, &after, rev);
+        st.provenance.process(bytes, rev);
         let invalid = st.invalid;
         drop(st);
         self.rev_tx.send_replace(rev);

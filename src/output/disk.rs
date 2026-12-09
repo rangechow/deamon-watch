@@ -17,6 +17,13 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+mod read;
+pub use read::{read_persisted, read_persisted_at, read_persisted_page};
+
+const MAX_OPEN_FILES: usize = 64;
+const IDLE_CLOSE: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct DiskLine {
@@ -71,6 +78,7 @@ struct Stats {
     errors: AtomicU64,
     /// Blocks skipped because free space fell below the low-water mark.
     low_space_skips: AtomicU64,
+    open_files: AtomicU64,
 }
 
 /// Free bytes on the filesystem holding `path` (best effort; None when unknown).
@@ -115,8 +123,15 @@ impl DiskSink {
         let last_error = Arc::new(Mutex::new(None));
         let (st, le, d) = (stats.clone(), last_error.clone(), dir.to_path_buf());
         std::thread::Builder::new().name("dw-output-disk".into()).spawn(move || {
-            let mut files: HashMap<String, (std::fs::File, u64)> = HashMap::new();
-            while let Ok(m) = rx.recv() {
+            let mut files: HashMap<String, (std::fs::File, u64, Instant)> = HashMap::new();
+            loop {
+                files.retain(|_, (_, _, used)| used.elapsed() < IDLE_CLOSE);
+                st.open_files.store(files.len() as u64, Ordering::Relaxed);
+                let m = match rx.recv_timeout(Duration::from_secs(1)) {
+                    Ok(m) => m,
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                };
                 // Low-water protection: once the disk is nearly full, stop persisting output
                 // (control state is written elsewhere and keeps working). The skip is counted
                 // and reported, never silent.
@@ -142,24 +157,30 @@ impl DiskSink {
                 let r = (|| -> std::io::Result<()> {
                     let path = d.join(format!("{name}.ndjson"));
                     if !files.contains_key(&name) {
+                        if files.len() >= MAX_OPEN_FILES
+                            && let Some(oldest) = files.iter().min_by_key(|(_, (_, _, used))| *used).map(|(name, _)| name.clone())
+                        {
+                            files.remove(&oldest);
+                        }
                         let f = std::fs::OpenOptions::new().create(true).append(true).open(&path)?;
                         let len = f.metadata()?.len();
-                        files.insert(name.clone(), (f, len));
+                        files.insert(name.clone(), (f, len, Instant::now()));
                     }
                     let needs_rotate = files
                         .get(&name)
-                        .map(|(_, len)| *len + bytes.len() as u64 > limits.max_file_bytes)
+                        .map(|(_, len, _)| *len + bytes.len() as u64 > limits.max_file_bytes)
                         .unwrap_or(false);
                     if needs_rotate {
                         files.remove(&name);
                         rotate(&d, &name, limits.keep_files)?;
                         prune_by_age(&d, limits.max_age_secs);
                         let f = std::fs::OpenOptions::new().create(true).append(true).open(&path)?;
-                        files.insert(name.clone(), (f, 0));
+                        files.insert(name.clone(), (f, 0, Instant::now()));
                     }
-                    let (f, len) = files.get_mut(&name).expect("open");
+                    let (f, len, used) = files.get_mut(&name).expect("open");
                     f.write_all(&bytes)?;
                     *len += bytes.len() as u64;
+                    *used = Instant::now();
                     Ok(())
                 })();
                 match r {
@@ -173,6 +194,7 @@ impl DiskSink {
                     }
                 }
             }
+            st.open_files.store(0, Ordering::Relaxed);
         })?;
         Ok(DiskSink {
             tx,
@@ -231,6 +253,7 @@ impl DiskSink {
             "dropped": self.stats.dropped.load(Ordering::Relaxed),
             "errors": self.stats.errors.load(Ordering::Relaxed),
             "low_space_skips": self.stats.low_space_skips.load(Ordering::Relaxed),
+            "open_files": self.stats.open_files.load(Ordering::Relaxed),
             "free_bytes": free_bytes(&self.dir),
             "last_error": self.last_error.lock().unwrap().clone(),
         })
@@ -284,65 +307,6 @@ pub fn prune_by_age(dir: &Path, max_age_secs: u64) -> usize {
     n
 }
 
-/// Read persisted lines of a source (oldest first), at most `tail` from the end, optionally
-/// only one run.
-pub fn read_persisted(dir: &Path, source_id: &str, tail: usize, run: Option<&str>) -> std::io::Result<Vec<DiskLine>> {
-    read_persisted_at(dir, source_id, tail, run, None)
-}
-
-/// Like [`read_persisted`] but starting after `after_seq` (cursor pagination within one run),
-/// keeping the newest `tail` records.
-pub fn read_persisted_at(dir: &Path, source_id: &str, tail: usize, run: Option<&str>, after_seq: Option<u64>) -> std::io::Result<Vec<DiskLine>> {
-    read_persisted_page(dir, source_id, tail, run, after_seq, true)
-}
-
-/// `newest_window`: keep only the newest `tail` records (log viewing). When false the records
-/// *following* the cursor are returned in reading order, up to `tail` of them (pagination).
-pub fn read_persisted_page(
-    dir: &Path,
-    source_id: &str,
-    tail: usize,
-    run: Option<&str>,
-    after_seq: Option<u64>,
-    newest_window: bool,
-) -> std::io::Result<Vec<DiskLine>> {
-    let name = sanitize(source_id);
-    let mut files: Vec<PathBuf> = vec![];
-    for i in (1..100).rev() {
-        let p = dir.join(format!("{name}.ndjson.{i}"));
-        if p.exists() {
-            files.push(p);
-        }
-    }
-    let base = dir.join(format!("{name}.ndjson"));
-    if base.exists() {
-        files.push(base);
-    }
-    let mut out: std::collections::VecDeque<DiskLine> = Default::default();
-    for f in files {
-        let text = std::fs::read_to_string(&f)?;
-        for l in text.lines() {
-            if let Ok(d) = serde_json::from_str::<DiskLine>(l) {
-                if d.source_id != source_id || run.map(|r| r != d.run).unwrap_or(false) {
-                    continue;
-                }
-                if after_seq.map(|a| d.seq <= a).unwrap_or(false) {
-                    continue;
-                }
-                if newest_window {
-                    out.push_back(d);
-                    while out.len() > tail.max(1) {
-                        out.pop_front();
-                    }
-                } else if out.len() < tail.max(1) {
-                    out.push_back(d);
-                }
-            }
-        }
-    }
-    Ok(out.into_iter().collect())
-}
-
 /// List persisted sources (by file name).
 pub fn list_persisted(dir: &Path) -> Vec<String> {
     let mut v: Vec<String> = std::fs::read_dir(dir)
@@ -370,6 +334,42 @@ mod tests {
             text: format!("line {seq} 中文"),
             truncated: false,
         }
+    }
+
+    #[test]
+    fn historical_sources_have_bounded_handles_and_reopen_without_losing_output() {
+        let d = tempfile::tempdir().unwrap();
+        let sink = DiskSink::start(
+            d.path(),
+            "r",
+            DiskLimits {
+                low_water_bytes: 0,
+                queue: 1024,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        for i in 0..256 {
+            sink.record(&rec(1, &format!("op:{i}")));
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while sink.stats.written.load(Ordering::Relaxed) < 256 {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(sink.stats.open_files.load(Ordering::Relaxed) <= MAX_OPEN_FILES as u64);
+        // The oldest source was evicted. Reopening must append to its existing file.
+        sink.record(&rec(2, "op:0"));
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while sink.stats.written.load(Ordering::Relaxed) < 257 || sink.stats.open_files.load(Ordering::Relaxed) != 0 {
+            assert!(Instant::now() < deadline, "idle descriptors were not closed");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(
+            read_persisted(d.path(), "op:0", 10, None).unwrap().iter().map(|r| r.seq).collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+        assert_eq!(sink.stats.errors.load(Ordering::Relaxed), 0);
     }
 
     #[test]

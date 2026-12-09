@@ -15,6 +15,8 @@ v2 描述单主进程，不要求脚本实现系统指标采集。若需要显�
 
 ## 2. 配置与兼容
 
+dw 0.6.0 的 YAML 使用 `schema_version: 2`，所有命令对象统一通过 `command` 数组声明，旧 `argv` 字段拒绝加载。该配置迁移不改变脚本请求、响应协议或 `response` 的含义，升级步骤见[使用指南](USAGE.md#从-05-及更早版本升级配置)。
+
 每个 daemon 动作显式声明 `response`，不猜测 stdout 格式，也不在解析失败后降级：
 
 | response | stdout | 适用范围 |
@@ -55,14 +57,14 @@ services:
   api:
     mode: daemon
     daemon:
-      inspect: {argv: [python3, ./admin/manage.py, inspect], response: dw-script-v2}
-      start: {argv: [python3, ./admin/manage.py, start], response: dw-script-v2}
-      stop: {argv: [python3, ./admin/manage.py, stop], response: dw-script-v2}
+      inspect: {command: [python3, ./admin/manage.py, inspect], response: dw-script-v2}
+      start: {command: [python3, ./admin/manage.py, start], response: dw-script-v2}
+      stop: {command: [python3, ./admin/manage.py, stop], response: dw-script-v2}
       confirmation: {interval: 250ms, timeout: 5s}
       watch_interval: 1s
     checks:
       hang:
-        exec: {argv: [python3, ./admin/manage.py, check], response: dw-script-v2}
+        exec: {command: [python3, ./admin/manage.py, check], response: dw-script-v2}
         interval: 1s
         timeout: 2s
         failure_threshold: 2
@@ -73,7 +75,7 @@ services:
 
 ## 3. 请求与调用关联
 
-argv 按数组执行，不自动插入 shell。stdin 关闭；dw 设置：
+command 按数组执行，不自动插入 shell。stdin 关闭；dw 设置：
 
 | 环境变量 | 内容 |
 |---|---|

@@ -59,7 +59,9 @@ impl TerminalTask {
     pub fn advance(&self, attach: &AttachHandle, base: &mut ScreenSnapshot) -> Option<ScreenDelta> {
         let next = self.snapshot(attach);
         let delta = next.delta_from(base);
-        *base = next;
+        if delta.is_some() {
+            *base = next;
+        }
         delta
     }
 }
@@ -70,6 +72,43 @@ mod tests {
     use super::*;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+
+    #[test]
+    fn invisible_output_does_not_advance_the_clients_baseline() {
+        let shared = Shared::for_test("no-change", 2, 10, 0);
+        let task = task(shared.clone());
+        let attach = task.attach();
+        let mut baseline = task.snapshot(&attach);
+        let client_revision = baseline.revision;
+        // A split escape sequence, a redundant visibility mode, and SGR have no delta.
+        for bytes in [&b"\x1b["[..], &b"?25h"[..], &b"\x1b[31m"[..]] {
+            shared.feed(bytes);
+            assert!(task.advance(&attach, &mut baseline).is_none());
+            assert_eq!(baseline.revision, client_revision);
+        }
+        shared.feed(b"B");
+        let delta = task.advance(&attach, &mut baseline).unwrap();
+        assert_eq!(delta.base_revision, client_revision);
+        assert_eq!(delta.revision, baseline.revision);
+        assert_eq!(baseline.text_lines()[0], "B");
+    }
+
+    fn task(shared: Arc<Shared>) -> TerminalTask {
+        TerminalTask {
+            shared,
+            pid: None,
+            retain_output: true,
+            master: Mutex::new(None),
+            lease: Mutex::new(LeaseState {
+                holder: None,
+                generation: 0,
+                last_seq: 0,
+            }),
+            terminating: AtomicBool::new(false),
+            last_input_ms: AtomicI64::new(0),
+            escaped: Mutex::new(Default::default()),
+        }
+    }
 
     #[test]
     fn streamed_delta_baseline_matches_exactly_what_client_received_during_output() {

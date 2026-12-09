@@ -258,3 +258,51 @@ fn retain_output_projection_is_per_cell() {
     // the cells the new write covered are visible
     assert!(t.cell_visible_for_test(0, 0, attach_seq));
 }
+
+#[test]
+fn hidden_output_stays_hidden_through_scrolling_and_line_edits() {
+    for movement in ["\r\n", "\x1b[1S", "\x1b[1;1H\x1b[1M"] {
+        let shared = super::task::Shared::for_test("scroll", 2, 10, 10);
+        shared.feed(b"AAAAAA\r\nSECRET");
+        let attach = shared.revision_for_test();
+        shared.feed(movement.as_bytes());
+        let snapshot = super::task::project_for_test(&shared, attach);
+        assert!(snapshot.text_lines().iter().all(|l| l.is_empty()), "{movement:?}: {:?}", snapshot.text_lines());
+        shared.feed(b"\x1b[2;1HNEW");
+        let snapshot = super::task::project_for_test(&shared, attach);
+        assert_eq!(snapshot.text_lines(), vec!["", "NEW"]);
+    }
+}
+
+#[test]
+fn provenance_tracks_insert_delete_wide_characters_and_same_text_rewrites() {
+    let shared = super::task::Shared::for_test("edits", 3, 20, 10);
+    shared.feed("秘密OLD".as_bytes());
+    let attach = shared.revision_for_test();
+    // Move old wide cells right, then write a new wide character with application colours.
+    shared.feed("\x1b[1;1H\x1b[2@\x1b[38;2;5;6;7m新".as_bytes());
+    assert_eq!(super::task::project_for_test(&shared, attach).text_lines()[0], "新");
+    assert!(shared.cell_visible_for_test(0, 0, attach));
+    assert!(shared.cell_visible_for_test(0, 1, attach), "wide continuation moves with its leading cell");
+    shared.feed(b"\x1b[1;3H\x1b[2P");
+    assert_eq!(super::task::project_for_test(&shared, attach).text_lines()[0], "新");
+    // Rewriting identical text still constitutes new output.
+    shared.feed("\x1b[1;3H密".as_bytes());
+    assert_eq!(super::task::project_for_test(&shared, attach).text_lines()[0], "新密");
+}
+
+#[test]
+fn provenance_preserves_both_screens_and_resized_scrollback() {
+    let shared = super::task::Shared::for_test("screens", 2, 10, 10);
+    shared.feed(b"MAIN\x1b[?47hALT");
+    let attach = shared.revision_for_test();
+    shared.feed(b"\x1b[?47l");
+    assert!(super::task::project_for_test(&shared, attach).text_lines().iter().all(|l| l.is_empty()));
+    shared.feed(b"\x1b[?47h\x1b[2;1HNEW");
+    assert_eq!(super::task::project_for_test(&shared, attach).text_lines(), vec!["", "NEW"]);
+    shared.feed(b"\x1b[?47l\x1b[2;1H\r\nFRESH");
+    shared.resize_for_test(3, 10);
+    let rows = super::task::project_for_test(&shared, attach).text_lines();
+    assert!(!rows.iter().any(|l| l.contains("MAIN")), "{rows:?}");
+    assert!(rows.iter().any(|l| l.contains("FRESH")), "{rows:?}");
+}

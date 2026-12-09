@@ -195,6 +195,9 @@ impl Store {
     fn read_state_versioned(path: &Path, marker: &ProjectMarker) -> Result<(State, u64, String, u32), String> {
         let bytes = std::fs::read(path).map_err(|e| format!("state.json unreadable: {e}"))?;
         let env: EnvelopeIn = serde_json::from_slice(&bytes).map_err(|e| format!("state.json corrupt: {e}"))?;
+        if env.format_version > FORMAT_VERSION {
+            return Err(format!("unsupported state format {}", env.format_version));
+        }
         if env.project_id != marker.project_id || env.store_id != marker.store_id {
             return Err("state.json project/store identity mismatch".into());
         }
@@ -203,10 +206,15 @@ impl Store {
             return Err("state.json payload integrity check failed".into());
         }
         let revision: u64 = env.revision.parse().map_err(|_| "bad revision")?;
+        let prev: u64 = env.previous_revision.parse().map_err(|_| "bad previous_revision")?;
+        if revision == 0 || prev.checked_add(1) != Some(revision) {
+            return Err("state.json revision chain invalid".into());
+        }
         let state: State = serde_json::from_slice(raw).map_err(|e| format!("state payload invalid: {e}"))?;
         if state.project_id != marker.project_id || state.store_id != marker.store_id {
             return Err("payload identity mismatch".into());
         }
+        state.validate()?;
         Ok((state, revision, env.commit_id, env.format_version))
     }
 
@@ -240,29 +248,11 @@ impl Store {
     }
 
     pub(super) fn read_state(path: &Path, marker: &ProjectMarker) -> Result<(State, u64, String), String> {
-        let bytes = std::fs::read(path).map_err(|e| format!("state.json unreadable: {e}"))?;
-        let env: EnvelopeIn = serde_json::from_slice(&bytes).map_err(|e| format!("state.json corrupt: {e}"))?;
-        if env.format_version != FORMAT_VERSION {
-            return Err(format!("unsupported state format {}", env.format_version));
+        let (state, revision, commit_id, version) = Self::read_state_versioned(path, marker)?;
+        if version != FORMAT_VERSION {
+            return Err(format!("unsupported state format {version}"));
         }
-        if env.project_id != marker.project_id || env.store_id != marker.store_id {
-            return Err("state.json project/store identity mismatch".into());
-        }
-        let raw = env.payload.get().as_bytes();
-        if raw.len() as u64 != env.payload_bytes || sha256_hex(raw) != env.payload_sha256 {
-            return Err("state.json payload integrity check failed".into());
-        }
-        let revision: u64 = env.revision.parse().map_err(|_| "bad revision")?;
-        let prev: u64 = env.previous_revision.parse().map_err(|_| "bad previous_revision")?;
-        if revision == 0 || prev + 1 != revision {
-            return Err("state.json revision chain invalid".into());
-        }
-        let state: State = serde_json::from_slice(raw).map_err(|e| format!("state payload invalid: {e}"))?;
-        if state.project_id != marker.project_id || state.store_id != marker.store_id {
-            return Err("payload identity mismatch".into());
-        }
-        state.validate()?;
-        Ok((state, revision, env.commit_id))
+        Ok((state, revision, commit_id))
     }
 
     /// Initialize a brand-new project directory (caller holds both locks).

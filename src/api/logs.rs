@@ -56,34 +56,7 @@ async fn stream_logs(m: &M, source: &str, q: LogQ) -> Result<Response, ApiError>
         let Some(d) = m.logs.disk() else {
             return Err(err("not_found", "output persistence is not available"));
         };
-        // With a cursor the page starts after it; `limit` caps the page, `tail` caps the
-        // amount read when no cursor is given.
-        let limit = q.limit.unwrap_or(usize::MAX).min(100_000);
-        let want = match (q.after, q.limit) {
-            (Some(_), _) => limit,
-            (None, Some(n)) => n.min(100_000),
-            (None, None) => q.tail.unwrap_or(200).min(100_000),
-        };
-        // A cursor means "continue from here": return the next records in reading order.
-        // Without one, `tail` means "the newest N lines" (what a human asked for).
-        let mut lines = crate::output::disk::read_persisted_page(&d.dir, source, want, q.run.as_deref(), q.after, q.after.is_none() && q.limit.is_none())
-            .map_err(|e| err("internal_error", e.to_string()))?;
-        if q.limit.is_some() {
-            lines.truncate(limit);
-        }
-        let mut out = String::new();
-        let last = lines.last().map(|l| l.seq).unwrap_or(0);
-        for l in lines {
-            let f = if let Some(n) = l.lost {
-                json!({"type": "gap", "source_id": l.source_id, "from_seq": 0, "to_seq": 0, "reason": format!("{n} record(s) not persisted"), "run": l.run})
-            } else {
-                json!({"type": "record", "run": l.run, "record": {"source_id": l.source_id, "seq": l.seq, "ts_ms": l.ts_ms, "stream": l.stream, "generation": l.generation, "text": l.text, "truncated": l.truncated}})
-            };
-            out.push_str(&f.to_string());
-            out.push('\n');
-        }
-        out.push_str(&json!({"type": "end", "source_id": source, "last_seq": last}).to_string());
-        out.push('\n');
+        let out = persisted_body(d.dir.clone(), source.to_string(), q).await?;
         return Ok(([("content-type", "application/x-ndjson")], out).into_response());
     }
     let Some(src) = m.logs.get(source) else {
@@ -96,6 +69,45 @@ async fn stream_logs(m: &M, source: &str, q: LogQ) -> Result<Response, ApiError>
         return stream_logs_src(m, s, q);
     };
     stream_logs_src(m, src, q)
+}
+
+async fn persisted_body(dir: std::path::PathBuf, source: String, q: LogQ) -> Result<String, ApiError> {
+    tokio::task::spawn_blocking(move || persisted_body_blocking(&dir, &source, q))
+        .await
+        .map_err(|e| err("internal_error", e.to_string()))?
+        .map_err(|e| err("internal_error", e.to_string()))
+}
+
+fn persisted_body_blocking(dir: &std::path::Path, source: &str, q: LogQ) -> std::io::Result<String> {
+    // With a cursor the page starts after it; `limit` caps the page, `tail` caps the
+    // amount read when no cursor is given.
+    let limit = q.limit.unwrap_or(usize::MAX).min(100_000);
+    let want = match (q.after, q.limit) {
+        (Some(_), _) => limit,
+        (None, Some(n)) => n.min(100_000),
+        (None, None) => q.tail.unwrap_or(200).min(100_000),
+    };
+    // A cursor means "continue from here": return the next records in reading order.
+    // Without one, `tail` means "the newest N lines" (what a human asked for).
+
+    let mut lines = crate::output::disk::read_persisted_page(dir, source, want, q.run.as_deref(), q.after, q.after.is_none() && q.limit.is_none())?;
+    if q.limit.is_some() {
+        lines.truncate(limit);
+    }
+    let mut out = String::new();
+    let last = lines.last().map(|l| l.seq).unwrap_or(0);
+    for l in lines {
+        let f = if let Some(n) = l.lost {
+            json!({"type": "gap", "source_id": l.source_id, "from_seq": 0, "to_seq": 0, "reason": format!("{n} record(s) not persisted"), "run": l.run})
+        } else {
+            json!({"type": "record", "run": l.run, "record": {"source_id": l.source_id, "seq": l.seq, "ts_ms": l.ts_ms, "stream": l.stream, "generation": l.generation, "text": l.text, "truncated": l.truncated}})
+        };
+        out.push_str(&f.to_string());
+        out.push('\n');
+    }
+    out.push_str(&json!({"type": "end", "source_id": source, "last_seq": last}).to_string());
+    out.push('\n');
+    Ok(out)
 }
 
 fn stream_logs_src(m: &M, src: std::sync::Arc<crate::output::LogSource>, q: LogQ) -> Result<Response, ApiError> {
@@ -168,4 +180,54 @@ where
     let (tx, rx) = tokio::sync::mpsc::channel(256);
     tokio::spawn(f(tx));
     tokio_stream::wrappers::ReceiverStream::new(rx)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn slow_persisted_read_leaves_the_runtime_available() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("x.ndjson");
+        let cpath = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(cpath.as_ptr(), 0o600) }, 0);
+        let progressed = Arc::new(AtomicBool::new(false));
+        let observed = progressed.clone();
+        // A bounded slow writer lets this regression fail rather than deadlock if a future
+        // change accidentally moves the blocking read back onto this single runtime thread.
+        let writer = std::thread::spawn(move || {
+            let mut file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+            std::thread::sleep(Duration::from_millis(200));
+            let runtime_available = observed.load(Ordering::SeqCst);
+            file.write_all(b"{\"source_id\":\"x\",\"run\":\"r\",\"seq\":1,\"ts_ms\":0,\"stream\":\"stdout\",\"text\":\"ok\"}\n")
+                .unwrap();
+            runtime_available
+        });
+        let ticker = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            progressed.store(true, Ordering::SeqCst);
+        });
+        let query = LogQ {
+            tail: None,
+            after: None,
+            follow: None,
+            persisted: Some(true),
+            run: None,
+            limit: Some(1),
+        };
+        let body = persisted_body(dir.path().to_path_buf(), "x".into(), query)
+            .await
+            .unwrap_or_else(|_| panic!("history read failed"));
+        assert!(writer.join().unwrap(), "persisted history blocked the runtime thread");
+        ticker.await.unwrap();
+        let frames: Vec<Value> = body.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+        assert_eq!(frames[0]["record"]["text"], "ok");
+        assert_eq!(frames[1]["type"], "end");
+    }
 }

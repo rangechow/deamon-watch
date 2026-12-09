@@ -102,7 +102,7 @@ impl Drop for Env {
     }
 }
 
-const SERVICE: &str = "mode: foreground, foreground: {run: {argv: [/bin/sleep, '120']}, stop_timeout: 1s}";
+const SERVICE: &str = "mode: foreground, foreground: {run: {command: [/bin/sleep, '120']}, stop_timeout: 1s}";
 
 fn daemon_adapter(env: &Env) -> PathBuf {
     env.write(
@@ -126,7 +126,7 @@ else:
 
 fn daemon_service(name: &str, adapter: &std::path::Path, pidfile: &str) -> String {
     format!(
-        "  {name}:\n    mode: daemon\n    daemon:\n      pid_file: {{path: {pidfile}, missing_means_absent: true}}\n      start: {{argv: [/usr/bin/python3, '{}', start, {pidfile}], response: exit_code}}\n      stop: {{argv: [/usr/bin/python3, '{}', stop, {pidfile}], response: exit_code}}\n      force_stop: {{argv: [/usr/bin/python3, '{}', force_stop, {pidfile}], response: exit_code}}\n      confirmation: {{interval: 50ms, timeout: 300ms}}\n      watch_interval: 100ms\n",
+        "  {name}:\n    mode: daemon\n    daemon:\n      pid_file: {{path: {pidfile}, missing_means_absent: true}}\n      start: {{command: [/usr/bin/python3, '{}', start, {pidfile}], response: exit_code}}\n      stop: {{command: [/usr/bin/python3, '{}', stop, {pidfile}], response: exit_code}}\n      force_stop: {{command: [/usr/bin/python3, '{}', force_stop, {pidfile}], response: exit_code}}\n      confirmation: {{interval: 50ms, timeout: 300ms}}\n      watch_interval: 100ms\n",
         adapter.display(),
         adapter.display(),
         adapter.display()
@@ -146,7 +146,7 @@ fn stopped_paused_disabled_and_recovery_budgets_survive_manager_restart() {
     let env = Env::new();
     let adapter = daemon_adapter(&env);
     let config = format!(
-        "schema_version: 1\nproject_id: controls\ndefaults:\n  recovery: {{max_attempts: 3, interval: 100ms}}\nservices:\n  stopped: {{{SERVICE}}}\n  paused: {{{SERVICE}}}\n  disabled: {{{SERVICE}, recovery: {{enabled: false}}}}\n  partial: {{{SERVICE}}}\n  exhausted: {{{SERVICE}, recovery: {{max_attempts: 1}}}}\n{}{}",
+        "schema_version: 2\nproject_id: controls\ndefaults:\n  recovery: {{max_attempts: 3, interval: 100ms}}\nservices:\n  stopped: {{{SERVICE}}}\n  paused: {{{SERVICE}}}\n  disabled: {{{SERVICE}, recovery: {{enabled: false}}}}\n  partial: {{{SERVICE}}}\n  exhausted: {{{SERVICE}, recovery: {{max_attempts: 1}}}}\n{}{}",
         daemon_service("daemon_stopped", &adapter, "stopped.pid"),
         daemon_service("daemon_kept", &adapter, "kept.pid")
     );
@@ -213,7 +213,7 @@ fn new_run_abandons_failed_exit_and_releases_only_its_suppression() {
     let env = Env::new();
     let adapter = daemon_adapter(&env);
     let config = format!(
-        "schema_version: 1\nproject_id: controls\nservices:\n  a: {{{SERVICE}}}\n  paused: {{{SERVICE}}}\n{}",
+        "schema_version: 2\nproject_id: controls\nservices:\n  a: {{{SERVICE}}}\n  paused: {{{SERVICE}}}\n{}",
         daemon_service("b", &adapter, "failing.pid")
     );
     env.start(&config);
@@ -264,7 +264,7 @@ fn new_run_abandons_failed_exit_and_releases_only_its_suppression() {
 fn ordered_runtime_tasks_stop_or_continue_after_failure_and_claim_every_target() {
     let env = Env::new();
     let config = format!(
-        "schema_version: 1\nproject_id: controls\nservices:\n  zeta: {{{SERVICE}, enabled: false}}\n  alpha: {{{SERVICE}, enabled: false}}\n  beta: {{{SERVICE}, enabled: false}}\ngroups:\n  second: [beta, zeta]\n  first: [alpha, zeta]\nactions:\n  halt:\n    targets_from: runtime\n    steps:\n      - argv: [/bin/sh, -c, 'echo $DW_SERVICE_ID >> trace; test $DW_SERVICE_ID != alpha']\n  proceed:\n    targets_from: runtime\n    continue_on_failure: true\n    steps:\n      - argv: [/bin/sh, -c, 'echo $DW_SERVICE_ID >> trace; test $DW_SERVICE_ID != alpha']\n  hold:\n    targets_from: runtime\n    steps: [{{argv: [/bin/sleep, '1']}}]\n"
+        "schema_version: 2\nproject_id: controls\nservices:\n  zeta: {{{SERVICE}, enabled: false}}\n  alpha: {{{SERVICE}, enabled: false}}\n  beta: {{{SERVICE}, enabled: false}}\ngroups:\n  second: [beta, zeta]\n  first: [alpha, zeta]\nactions:\n  halt:\n    targets_from: runtime\n    steps:\n      - command: [/bin/sh, -c, 'echo $DW_SERVICE_ID >> trace; test $DW_SERVICE_ID != alpha']\n  proceed:\n    targets_from: runtime\n    continue_on_failure: true\n    steps:\n      - command: [/bin/sh, -c, 'echo $DW_SERVICE_ID >> trace; test $DW_SERVICE_ID != alpha']\n  hold:\n    targets_from: runtime\n    steps: [{{command: [/bin/sleep, '1']}}]\n"
     );
     env.start(&config);
     env.idle();

@@ -5,6 +5,7 @@ mod diagnostics;
 mod environment;
 mod fields;
 mod load;
+mod logs;
 mod merge;
 mod paths;
 mod project;
@@ -19,3 +20,9 @@ pub use merge::merge;
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod logs_tests;
+
+#[cfg(test)]
+mod command_schema_tests;

@@ -49,6 +49,12 @@ pub(super) fn decode_project(
     let schema = o.int_opt(cx, "schema_version");
     match schema {
         Some(v) if v as u32 == SCHEMA_VERSION && v > 0 => {}
+        Some(1) => cx.err(
+            "unsupported_schema",
+            o.get("schema_version").map(|n| &n.loc),
+            "schema_version",
+            "schema_version 1 is no longer supported; set schema_version: 2 and rename command fields from 'argv' to 'command'",
+        ),
         Some(v) => cx.err(
             "unsupported_schema",
             o.get("schema_version").map(|n| &n.loc),

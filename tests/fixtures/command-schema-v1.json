@@ -1,0 +1,157 @@
+{
+  "candidate": {
+    "format": 1,
+    "config": {
+      "schema_version": 1,
+      "project_id": "legacy-commands",
+      "root_dir": "/legacy/dw",
+      "services": {},
+      "groups": {},
+      "tools": {
+        "shell": {
+          "id": "shell",
+          "argv": [
+            "/bin/sh"
+          ],
+          "cwd": "/legacy/dw",
+          "env": {
+            "TOKEN": "private"
+          },
+          "targets": [],
+          "concurrency": "none",
+          "pause_recovery": false,
+          "idle_timeout": 900000,
+          "max_runtime": 7200000,
+          "retain_output": true,
+          "cols": 120,
+          "rows": 32
+        }
+      },
+      "actions": {
+        "maintenance": {
+          "id": "maintenance",
+          "steps": [
+            {
+              "argv": [
+                "/bin/sh",
+                "-c",
+                "printf legacy"
+              ],
+              "cwd": "/legacy/dw",
+              "env": {
+                "TOKEN": "private"
+              },
+              "response": "exit_code",
+              "success_exit_codes": [
+                0
+              ],
+              "timeout": 1000,
+              "cleanup": [
+                {
+                  "argv": [
+                    "/bin/sh",
+                    "-c",
+                    "printf legacy"
+                  ],
+                  "cwd": "/legacy/dw",
+                  "env": {
+                    "TOKEN": "private"
+                  },
+                  "response": "exit_code",
+                  "success_exit_codes": [
+                    0
+                  ],
+                  "timeout": 1000
+                }
+              ]
+            }
+          ],
+          "cleanup": [
+            {
+              "argv": [
+                "/bin/sh",
+                "-c",
+                "printf legacy"
+              ],
+              "cwd": "/legacy/dw",
+              "env": {
+                "TOKEN": "private"
+              },
+              "response": "exit_code",
+              "success_exit_codes": [
+                0
+              ],
+              "timeout": 1000
+            }
+          ],
+          "targets": [],
+          "targets_from": "runtime",
+          "continue_on_failure": false,
+          "concurrency": "exclusive",
+          "pause_recovery": true,
+          "params": {},
+          "timeout": 600000
+        }
+      },
+      "frontend_sessions": {
+        "idle_timeout": 900000,
+        "max_lifetime": 7200000
+      },
+      "access": {
+        "read_uids": [],
+        "control_uids": [],
+        "read_gids": [],
+        "control_gids": []
+      },
+      "limits": {
+        "log_history_bytes": 4194304,
+        "log_history_records": 20000,
+        "max_line_bytes": 16384,
+        "max_operations_in_flight": 256,
+        "stop_reserve": 16,
+        "max_tools": 16,
+        "max_sessions": 64,
+        "check_concurrency": 16,
+        "max_state_bytes": 67108864,
+        "operation_state_bytes": 65536,
+        "request_retention": 5000,
+        "operation_history": 500,
+        "manager_log_bytes": 8388608,
+        "manager_log_keep": 1
+      }
+    },
+    "config_revision": "cfg-44f8da96fb3caccc",
+    "sources": [
+      {
+        "path": "/legacy/dw/dw.yaml",
+        "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+        "bytes": 100
+      }
+    ],
+    "candidate_digest": "66705a6703a88925f3cd02365211954c4d5fe31abc04e319e38e221f158003ae"
+  },
+  "pending_cleanup": {
+    "block_id": "block-1",
+    "operation_id": "op-1",
+    "service_id": "worker",
+    "service_uid": "svc-1",
+    "label": "cleanup[0]",
+    "command": {
+      "argv": [
+        "/bin/sh",
+        "-c",
+        "printf legacy"
+      ],
+      "cwd": "/legacy/dw",
+      "env": {
+        "TOKEN": "private"
+      },
+      "response": "exit_code",
+      "success_exit_codes": [
+        0
+      ],
+      "timeout": 1000
+    },
+    "completed": false
+  }
+}

@@ -1,4 +1,4 @@
-schema_version: 1
+schema_version: 2
 project_id: demo
 defaults:
   recovery:
@@ -11,15 +11,15 @@ services:
   db:
     mode: daemon
     daemon:
-      inspect: {argv: [/usr/bin/python3, ./admin/daemon.py, inspect], response: dw-script-v2, timeout: 5s}
-      start: {argv: [/usr/bin/python3, ./admin/daemon.py, start], response: dw-script-v2, timeout: 10s}
-      stop: {argv: [/usr/bin/python3, ./admin/daemon.py, stop], response: dw-script-v2, timeout: 10s}
-      force_stop: {argv: [/usr/bin/python3, ./admin/daemon.py, force_stop], response: dw-script-v2, timeout: 5s}
+      inspect: {command: [/usr/bin/python3, ./admin/daemon.py, inspect], response: dw-script-v2, timeout: 5s}
+      start: {command: [/usr/bin/python3, ./admin/daemon.py, start], response: dw-script-v2, timeout: 10s}
+      stop: {command: [/usr/bin/python3, ./admin/daemon.py, stop], response: dw-script-v2, timeout: 10s}
+      force_stop: {command: [/usr/bin/python3, ./admin/daemon.py, force_stop], response: dw-script-v2, timeout: 5s}
       confirmation: {interval: 200ms, timeout: 5s}
       watch_interval: 1s
     checks:
       hang:
-        exec: {argv: [/usr/bin/python3, ./admin/daemon.py, check], response: dw-script-v2}
+        exec: {command: [/usr/bin/python3, ./admin/daemon.py, check], response: dw-script-v2}
         interval: 1s
         timeout: 3s
         failure_threshold: 2
@@ -30,14 +30,14 @@ services:
   api:
     mode: foreground
     foreground:
-      run: {argv: [/bin/sh, -c, 'echo "api up $$"; i=0; while true; do i=$((i+1)); echo "api tick $i 中文"; sleep 1; done']}
+      run: {command: [/bin/sh, -c, 'echo "api up $$"; i=0; while true; do i=$((i+1)); echo "api tick $i 中文"; sleep 1; done'], literal_args: [2]}
       stop_timeout: 3s
     depends_on:
       db: {coupling: order}
   worker:
     mode: foreground
     foreground:
-      run: {argv: [/bin/sh, -c, 'echo worker; sleep 3600']}
+      run: {command: [/bin/sh, -c, 'echo worker; sleep 3600'], literal_args: [2]}
       stop_timeout: 3s
     depends_on:
       api: {coupling: strong}
@@ -45,13 +45,13 @@ groups:
   backend: [api, worker]
 tools:
   shell:
-    argv: [/bin/sh]
+    command: [/bin/sh]
     idle_timeout: 10m
     max_runtime: 1h
 actions:
   hello:
     targets: [api]
     steps:
-      - {argv: [/bin/sh, -c, 'echo hello $DW_PARAM_NAME']}
+      - {command: [/bin/sh, -c, 'echo hello $DW_PARAM_NAME'], literal_args: [2]}
     params:
       name: {type: string, required: true}

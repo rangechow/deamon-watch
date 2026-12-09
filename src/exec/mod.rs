@@ -10,6 +10,7 @@ mod finite;
 mod gate;
 mod spawn;
 
+pub(crate) use finite::run_readonly_cancellable;
 pub use finite::{FiniteResult, LineSink, finish_finite, kill_group, run_readonly};
 pub use gate::{ERR_FD, GATE_FD, GATE_SUBCOMMAND, GateHandle, Release, gate_main};
 pub use spawn::{AttemptResult, GATE_EXE, Prepared, StdioMode, prepare, self_exe};

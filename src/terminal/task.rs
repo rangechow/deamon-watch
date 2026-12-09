@@ -15,6 +15,7 @@ use tokio::sync::watch;
 mod input;
 mod parser;
 mod projection;
+mod provenance;
 
 /// Max bytes of human input waiting in the writer queue.
 const INPUT_QUEUE_BYTES: usize = 64 * 1024;
@@ -95,17 +96,8 @@ impl std::fmt::Display for InputError {
 
 /// A client's view binding.
 ///
-/// With `retain_output=false`, at attach time the hashes of all non-blank
-/// rows visible on the screen are recorded; in this handle's snapshots and
-/// deltas, rows whose current text hashes to one of those values are
-/// rendered blank and `retained=false` is reported.
-///
-/// Limitations of this projection: (1) a post-attach row whose text is
-/// identical to a pre-attach row is also hidden; (2) a row partially
-/// overwritten after attach (text changed) becomes visible including any
-/// remaining old characters; (3) content on the inactive (main/alternate)
-/// screen at attach time is not hashed and may appear when the program
-/// switches screens. Scrollback is never exposed by snapshots.
+/// With `retain_output=false`, snapshots hide cells written before this handle's attach
+/// revision. Provenance follows terminal movement on both screens; scrollback is hidden.
 #[derive(Clone, Debug)]
 pub struct AttachHandle {
     pub attach_id: String,
@@ -135,7 +127,7 @@ struct ParserState {
     /// full snapshot taken in this state is *not* a valid screen (TECHNICAL-DESIGN §12.2).
     invalid: bool,
     /// Per-cell output provenance for the `retain_output=false` projection.
-    provenance: crate::terminal::screen::Provenance,
+    provenance: provenance::Provenance,
 }
 
 /// State shared with the reader / writer / waiter threads.
@@ -188,7 +180,7 @@ impl Shared {
                 revision: 0,
                 esc: Vec::new(),
                 invalid: false,
-                provenance: crate::terminal::screen::Provenance::new(rows, cols),
+                provenance: provenance::Provenance::new(rows, cols, scrollback),
             }),
             rev_tx,
             queue: Mutex::new(WQueue {
@@ -216,6 +208,12 @@ impl Shared {
 
     pub(crate) fn revision_for_test(&self) -> u64 {
         self.parser.lock().unwrap().revision
+    }
+
+    pub(crate) fn resize_for_test(&self, rows: u16, cols: u16) {
+        let mut state = self.parser.lock().unwrap();
+        state.parser.set_size(nz(rows), nz(cols));
+        state.provenance.resize(rows, cols);
     }
 
     pub(crate) fn cell_visible_for_test(&self, row: u16, col: u16, attach_seq: u64) -> bool {
@@ -325,7 +323,7 @@ fn start(
             revision: 0,
             esc: Vec::new(),
             invalid: false,
-            provenance: crate::terminal::screen::Provenance::new(rows, cols),
+            provenance: provenance::Provenance::new(rows, cols, spec.scrollback),
         }),
         rev_tx,
         queue: Mutex::new(WQueue {

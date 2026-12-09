@@ -15,7 +15,7 @@ pub(super) fn decode_tool(cx: &mut Ctx, tid: &str, n: &Node, root: &Path, penv: 
         n,
         &path,
         &[
-            "argv",
+            "command",
             "cwd",
             "env",
             "targets",
@@ -33,15 +33,18 @@ pub(super) fn decode_tool(cx: &mut Ctx, tid: &str, n: &Node, root: &Path, penv: 
         .str_opt(cx, "cwd")
         .map(|c| res.path(root, &interpolate(&c, &env).unwrap_or(c.clone())))
         .unwrap_or(root.to_path_buf());
-    let argv: Vec<String> = o
-        .req(cx, "argv")
-        .and_then(|_| o.str_list(cx, "argv"))
-        .unwrap_or_default()
-        .into_iter()
-        .map(|a| interpolate(&a, &env).unwrap_or(a))
-        .collect();
-    if argv.is_empty() && !cx.partial {
-        cx.err("invalid_value", Some(&n.loc), &o.p("argv"), "argv must not be empty");
+    let command = o.command_list(cx);
+    if command.as_ref().is_some_and(Vec::is_empty) && !cx.partial {
+        cx.err("invalid_value", o.get("command").map(|n| &n.loc), &o.p("command"), "command must not be empty");
+    }
+    let argv: Vec<String> = command.unwrap_or_default().into_iter().map(|a| interpolate(&a, &env).unwrap_or(a)).collect();
+    if argv.first().is_some_and(String::is_empty) && !cx.partial {
+        cx.err(
+            "invalid_value",
+            o.get("command").map(|n| &n.loc),
+            &format!("{}[0]", o.p("command")),
+            "command[0] (the executable) must not be empty",
+        );
     }
     let concurrency = match o.str_opt(cx, "concurrency").as_deref() {
         None | Some("none") => Concurrency::None,

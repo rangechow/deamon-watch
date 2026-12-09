@@ -699,7 +699,7 @@ mod scope_tests {
     }
 
     const YAML: &str = r#"
-schema_version: 1
+schema_version: 2
 project_id: demo
 groups:
   backend: [db, cache]
@@ -710,17 +710,17 @@ services:
     mode: daemon
     daemon:
       pid_file: {path: run/db.pid}
-      start: {argv: [/bin/true], response: exit_code}
-      stop: {argv: [/bin/true], response: exit_code}
+      start: {command: [/bin/true], response: exit_code}
+      stop: {command: [/bin/true], response: exit_code}
   cache:
     mode: daemon
     daemon:
       pid_file: {path: run/cache.pid}
-      start: {argv: [/bin/true], response: exit_code}
-      stop: {argv: [/bin/true], response: exit_code}
+      start: {command: [/bin/true], response: exit_code}
+      stop: {command: [/bin/true], response: exit_code}
   api:
     mode: foreground
-    foreground: {run: {argv: [/bin/true]}}
+    foreground: {run: {command: [/bin/true]}}
 "#;
 
     #[test]
