@@ -39,8 +39,7 @@ pub struct ServiceView {
 pub fn service_views(c: &Core) -> Vec<ServiceView> {
     let now = now_ms();
     c.cfg
-        .services
-        .values()
+        .ordered_services()
         .map(|s| {
             let rec = c.state.services.get(&s.id).filter(|r| r.included);
             let rt = c.rt.get(&s.id).cloned().unwrap_or_default();
@@ -52,8 +51,14 @@ pub fn service_views(c: &Core) -> Vec<ServiceView> {
                 Mode::Daemon => s.daemon.as_ref().map(|d| d.watch_interval.0 as i64 * 3 + 5000).unwrap_or(15000),
             };
             let fresh = rt.obs.at_ms > 0 && (s.mode == Mode::Foreground || now - rt.obs.at_ms <= fresh_window);
-            let op = rt.claim.as_ref().and_then(|id| c.state.op(id)).map(|o| {
-                serde_json::json!({"operation_id": o.id, "action": o.action.name(), "source": o.source, "phase": o.phase, "started_ms": o.created_ms})
+            let op = rt.claim.as_ref().and_then(|id| {
+                if let Some(o) = c.state.op(id) {
+                    Some(serde_json::json!({"kind": "operation", "operation_id": o.id, "action": o.action.name(), "source": o.source, "phase": o.phase, "started_ms": o.created_ms}))
+                } else {
+                    c.state.tasks.iter().find(|t| t.task_id == *id).map(|t| {
+                        serde_json::json!({"kind": "tool", "operation_id": t.task_id, "task_id": t.task_id, "action": format!("tool:{}", t.name), "source": "manual", "phase": if t.status.contains("CleanupIncomplete") { "cleaning" } else { "executing" }, "status": t.status, "started_ms": t.created_ms})
+                    })
+                }
             });
             let budget = rec.map(|r| &r.budget);
             let recovery = serde_json::json!({
@@ -64,6 +69,14 @@ pub fn service_views(c: &Core) -> Vec<ServiceView> {
                 "limit": budget.map(|b| b.limit),
                 "epoch": budget.map(|b| b.epoch),
                 "next_allowed_ms": budget.map(|b| b.next_allowed_ms),
+                "stable_reset": s.recovery.stable_reset.map(|w| w.0),
+                "backoff": s.recovery.backoff.as_ref().map(|b| serde_json::json!({
+                    "fast_attempts": b.fast_attempts,
+                    "fast_interval": b.fast_interval.0,
+                    "slow_interval": b.slow_interval.0,
+                })),
+                "last_reset_source": budget.and_then(|b| b.last_reset_source),
+                "last_reset_ms": budget.and_then(|b| b.last_reset_ms),
                 "state": recovery_state(c, s, rec, &sups, &blocks),
                 "on_hang": s.recovery.on_hang,
             });
@@ -159,13 +172,14 @@ pub fn op_view(o: &Operation) -> serde_json::Value {
         "source": o.source,
         "targets": o.targets,
         "groups": o.groups,
-        "phase": o.phase,
-        "outcome": o.outcome,
+        "phase": if o.result_pending { Phase::Cleaning } else { o.phase },
+        "outcome": if o.result_pending { None } else { o.outcome },
+        "result_pending": o.result_pending,
         "items": o.items,
         "steps": o.steps.iter().map(|s| serde_json::json!({"step_id": s.step_id, "service_id": s.service_id, "action": s.action, "state": s.state, "result": s.result, "exit_code": s.exit_code, "signal": s.signal, "started_ms": s.started_ms, "ended_ms": s.ended_ms})).collect::<Vec<_>>(),
         "created_ms": o.created_ms,
         "deadline_ms": o.deadline_ms,
-        "ended_ms": o.ended_ms,
+        "ended_ms": if o.result_pending { None } else { o.ended_ms },
         "cancel_requested": o.cancel_requested,
         "config_revision": o.config_revision,
         "manager_run_id": o.run_id,

@@ -11,6 +11,9 @@ pub struct FileLock {
 }
 
 impl FileLock {
+    pub(super) fn from_locked(file: std::fs::File, path: PathBuf) -> Self {
+        Self { fd: file.into(), path }
+    }
     /// Try to take an exclusive non-blocking flock. Returns Ok(None) when held elsewhere.
     pub fn try_acquire(path: &Path) -> std::io::Result<Option<FileLock>> {
         use std::os::unix::fs::OpenOptionsExt;
@@ -44,6 +47,9 @@ impl FileLock {
             return Err(std::io::Error::last_os_error());
         }
         let md = std::fs::metadata(path)?;
+        // libc's inode/device integer types vary across target ABIs. MetadataExt
+        // exposes both as u64, so normalize the libc values before comparing.
+        #[allow(clippy::unnecessary_cast)]
         if md.ino() != st.st_ino as u64 || md.dev() != st.st_dev as u64 {
             return Err(std::io::Error::other("inherited lock fd does not match lock file"));
         }

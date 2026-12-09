@@ -28,9 +28,18 @@ pub struct State {
     pub retired_services: Vec<ServiceRecord>,
     pub suppressions: Vec<Suppression>,
     pub safety_blocks: Vec<SafetyBlock>,
+    /// Frozen declared cleanup commands that failed. They are retried only by an explicit
+    /// request, independently of the already completed main command.
+    #[serde(default)]
+    pub pending_cleanups: Vec<PendingCleanup>,
     pub operations: Vec<Operation>,
     pub tasks: Vec<TaskRecord>,
     pub id_seq: u64,
+    /// OS boot generation (Linux boot_id, macOS boot time) this state was written in.
+    /// External identity evidence recorded on disk is only comparable within the same boot;
+    /// after a reboot or container recreation a numeric mismatch proves nothing.
+    #[serde(default)]
+    pub boot_generation: Option<String>,
 }
 
 impl State {
@@ -48,9 +57,11 @@ impl State {
             retired_services: vec![],
             suppressions: vec![],
             safety_blocks: vec![],
+            pending_cleanups: vec![],
             operations: vec![],
             tasks: vec![],
             id_seq: 0,
+            boot_generation: None,
         }
     }
 
@@ -192,6 +203,17 @@ pub struct InstanceRecord {
     pub expected_end: Option<String>,
 }
 
+/// Where the most recent budget reset came from (PRD F04: both sources exist and are
+/// separately visible; the epoch advances either way).
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ResetSource {
+    /// An operator ran `dw recovery reset`.
+    Explicit,
+    /// The instance stayed alive past `recovery.stable_reset`.
+    StableWindow,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Budget {
@@ -200,6 +222,12 @@ pub struct Budget {
     pub used: u32,
     pub reserved: Vec<String>,
     pub next_allowed_ms: i64,
+    /// Source and time of the last reset, kept distinct so queries can tell an operator
+    /// reset from a stable-window reset.
+    #[serde(default)]
+    pub last_reset_source: Option<ResetSource>,
+    #[serde(default)]
+    pub last_reset_ms: Option<i64>,
 }
 
 impl Budget {
@@ -210,6 +238,8 @@ impl Budget {
             used: 0,
             reserved: vec![],
             next_allowed_ms: 0,
+            last_reset_source: None,
+            last_reset_ms: None,
         }
     }
     pub fn available(&self) -> bool {
@@ -217,6 +247,13 @@ impl Budget {
     }
     pub fn exhausted(&self) -> bool {
         !self.available()
+    }
+
+    /// True when something was consumed or a retry is pending, i.e. a reset would actually
+    /// change the record. Guards the stable window against advancing the epoch on every
+    /// observation tick.
+    pub fn has_pending_state(&self, now_ms: i64) -> bool {
+        self.used > 0 || self.next_allowed_ms > now_ms
     }
 }
 
@@ -272,9 +309,25 @@ pub struct Suppression {
 pub enum BlockKind {
     ExecutionUnknown,
     CleanupIncomplete,
+    DeclaredCleanup,
     IdentityUnknown,
     OrphanForeground,
     Zombie,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct PendingCleanup {
+    pub block_id: String,
+    pub operation_id: String,
+    pub service_id: String,
+    pub service_uid: String,
+    pub label: String,
+    pub command: crate::config::CommandSpec,
+    /// Successful execution is committed before its block is released, preventing a retry
+    /// of the command merely because committing the release failed.
+    #[serde(default)]
+    pub completed: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -309,6 +362,33 @@ pub enum Source {
     ManagerExit,
     ConfigApply,
     Tool,
+}
+
+impl Source {
+    /// Token exposed to declared actions as `DW_OPERATION_SOURCE` and as the `source` key in
+    /// a v2 request's `params` (SCRIPT-PROTOCOL §2.1). It mirrors the persisted [`Source`]
+    /// exactly, so an action can never invent a different origin.
+    pub fn wire_token(self) -> &'static str {
+        match self {
+            Source::Manual => "manual",
+            Source::Initial => "initial",
+            Source::Recovery => "recovery",
+            Source::PlannedStart => "planned",
+            Source::Maintenance => "maintenance",
+            Source::ManagerExit => "exit",
+            Source::ConfigApply => "config_apply",
+            Source::Tool => "task",
+        }
+    }
+
+    /// Token actually injected: the PRD lists a check-driven restart ("hang") separately
+    /// from an absence-driven recovery, so the trigger refines it.
+    pub fn injected_token(self, trigger: Option<&str>) -> &'static str {
+        match (self, trigger) {
+            (Source::Recovery, Some("hang")) => "hang",
+            _ => self.wire_token(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -429,6 +509,10 @@ pub struct Operation {
     pub ended_ms: Option<i64>,
     pub phase: Phase,
     pub outcome: Option<Outcome>,
+    /// The terminal snapshot is being committed/published. Never persist this local
+    /// visibility guard: a loaded terminal snapshot has already crossed the writer boundary.
+    #[serde(skip)]
+    pub result_pending: bool,
     pub items: Vec<TargetResult>,
     pub steps: Vec<StepRecord>,
     pub cancel_requested: bool,
@@ -442,7 +526,7 @@ pub struct Operation {
 
 impl Operation {
     pub fn is_terminal(&self) -> bool {
-        self.phase == Phase::Terminal
+        self.phase == Phase::Terminal && !self.result_pending
     }
     pub fn item_mut(&mut self, sid: &str) -> Option<&mut TargetResult> {
         self.items.iter_mut().find(|i| i.service_id == sid)

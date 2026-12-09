@@ -61,10 +61,8 @@ pub fn parse_action(s: &str) -> Option<Action> {
         "reload" => Action::Reload,
         "include" => Action::Include,
         "exclude" => Action::Exclude,
-        other => {
-            let t = other.strip_prefix("task:")?;
-            Action::Task(t.into())
-        }
+        other if other.starts_with("tool:") => Action::Tool(other[5..].into()),
+        other => Action::Task(other.strip_prefix("task:")?.into()),
     })
 }
 
@@ -87,6 +85,9 @@ pub async fn submit(m: &M, req: SubmitReq, source: Source) -> Admission {
     let Some(action) = parse_action(&req.action) else {
         return reject("invalid_request", format!("unknown action '{}'", req.action));
     };
+    if matches!(action, Action::Tool(_)) {
+        return reject("invalid_request", "create tool tasks through the tools endpoint");
+    }
     if let Some(p) = &req.project_id
         && p != &m.ident.project_id
     {
@@ -106,7 +107,24 @@ pub async fn submit(m: &M, req: SubmitReq, source: Source) -> Admission {
         }
         if let Action::Task(t) = &action {
             match c.cfg.actions.get(t) {
-                Some(a) => a.targets.clone(),
+                // A74: `runtime` takes the caller's targets; `config` keeps the static list.
+                Some(a) => match a.targets_from {
+                    crate::config::TargetsFrom::Config => a.targets.clone(),
+                    crate::config::TargetsFrom::Runtime => {
+                        // Nothing to resolve means the caller forgot the targets; say so
+                        // instead of surfacing a bare "empty selection".
+                        if req.targets.is_empty() {
+                            return reject("invalid_request", format!("task '{t}' takes its targets at call time; pass at least one"));
+                        }
+                        match c.cfg.resolve_selection(&req.targets) {
+                            Ok(t) if !t.is_empty() => t,
+                            Ok(_) => {
+                                return reject("invalid_request", format!("task '{t}' takes its targets at call time; pass at least one"));
+                            }
+                            Err(e) => return reject("invalid_request", e),
+                        }
+                    }
+                },
                 None => return reject("invalid_request", format!("unknown task '{t}'")),
             }
         } else {
@@ -190,11 +208,25 @@ pub async fn submit(m: &M, req: SubmitReq, source: Source) -> Admission {
 }
 
 /// Core admission: validation, dedupe, claims and intent, persisted atomically.
-pub async fn admit(m: &M, int: Internal, request_id: Option<String>, session: Option<String>, timeout_ms: Option<u64>) -> Admission {
+pub async fn admit(m: &M, mut int: Internal, request_id: Option<String>, session: Option<String>, timeout_ms: Option<u64>) -> Admission {
     let op_id;
     let before_state;
     {
         let mut c = m.lock();
+        if int.source == Source::Initial {
+            // A raw client may know the socket before discovery is published. Any
+            // already accepted manual choice supersedes the startup default.
+            int.targets.retain(|sid| {
+                c.state
+                    .services
+                    .get(sid)
+                    .is_some_and(|r| r.included && r.desired == Desired::Running && r.intent_revision == 1)
+                    && !c.rt.get(sid).and_then(|rt| rt.claim.as_ref()).is_some_and(|owner| c.claim_active(owner))
+            });
+            if int.targets.is_empty() {
+                return reject("superseded", "initial startup targets were superseded by explicit control");
+            }
+        }
         before_state = c.state.clone();
         let cfg = c.cfg.clone();
         let run = m.ident.manager_run_id.clone();
@@ -215,7 +247,7 @@ pub async fn admit(m: &M, int: Internal, request_id: Option<String>, session: Op
         }
         // Capacity is checked before the operation is registered: refusing here keeps the
         // failure explicit instead of turning it into a failed commit later (§6.1, §13.3).
-        if let Some(e) = crate::app::capacity_error_locked(&c) {
+        if let Some(e) = crate::app::manager::capacity_error_for_locked(&c, matches!(int.action, Action::Stop | Action::Exit)) {
             return reject("capacity_exceeded", e);
         }
         if c.exiting.is_some() && !matches!(int.action, Action::Stop | Action::Exit) && int.source != Source::ManagerExit {
@@ -260,6 +292,16 @@ pub async fn admit(m: &M, int: Internal, request_id: Option<String>, session: Op
                 return reject("invalid_request", format!("unknown service '{t}'"));
             };
             let rec = c.state.services.get(t).filter(|r| r.included);
+            if !matches!(int.action, Action::Stop | Action::Exit | Action::Apply)
+                && rec.is_some_and(|r| {
+                    c.state
+                        .safety_blocks
+                        .iter()
+                        .any(|b| b.service_uid == r.uid && b.kind == BlockKind::DeclaredCleanup)
+                })
+            {
+                return reject("conflict", format!("'{t}' has unfinished declared cleanup; run recovery retry-cleanup first"));
+            }
             match &int.action {
                 Action::Include => {}
                 Action::Exclude => {
@@ -270,7 +312,14 @@ pub async fn admit(m: &M, int: Internal, request_id: Option<String>, session: Op
                         return reject("conflict", format!("foreground service '{t}' must be stopped before it can be excluded"));
                     }
                 }
-                Action::Task(_) | Action::Tool(_) => {}
+                Action::Task(_) | Action::Tool(_) => {
+                    if rec.is_none() {
+                        return reject("invalid_request", format!("'{t}' is not included in management"));
+                    }
+                    if s.management == Management::Observe {
+                        return reject("forbidden", format!("'{t}' is observe-only"));
+                    }
+                }
                 _ => {
                     if rec.is_none() {
                         return reject("invalid_request", format!("'{t}' is not included in management (use 'service include')"));
@@ -287,7 +336,7 @@ pub async fn admit(m: &M, int: Internal, request_id: Option<String>, session: Op
             if int.source != Source::Manual && int.source != Source::Initial && int.source != Source::ManagerExit {
                 // automatic: claims must be free
                 if let Some(cl) = c.rt.get(t).and_then(|r| r.claim.clone())
-                    && c.state.op(&cl).map(|o| !o.is_terminal()).unwrap_or(false)
+                    && c.claim_active(&cl)
                 {
                     return reject("conflict", format!("'{t}' is busy"));
                 }
@@ -296,11 +345,37 @@ pub async fn admit(m: &M, int: Internal, request_id: Option<String>, session: Op
         // claims & merge
         let mut blocking = None;
         for t in &int.targets {
-            if let Some(cl) = c.rt.get(t).and_then(|r| r.claim.clone())
-                && let Some(o) = c.state.op(&cl).filter(|o| !o.is_terminal())
-            {
+            if let Some(cl) = c.rt.get(t).and_then(|r| r.claim.clone()).filter(|cl| c.claim_active(cl)) {
+                let Some(o) = c.state.op(&cl) else {
+                    // A service stop cannot cancel a PTY task through op_cancel. The
+                    // caller must end that task explicitly; manager exit drains tools.
+                    if int.source != Source::ManagerExit {
+                        return Admission::Rejected {
+                            code: "conflict".into(),
+                            message: format!("'{t}' is owned by tool task {cl}; end the tool before changing the service"),
+                            blocking_operation: Some(cl),
+                        };
+                    }
+                    continue;
+                };
+                if matches!(o.action, Action::Task(_) | Action::Tool(_)) && int.source != Source::ManagerExit {
+                    // Maintenance owns its frozen scope until completion or explicit
+                    // cancellation/cleanup. A service stop is not task cancellation.
+                    let identical = o.action == int.action
+                        && o.source == int.source
+                        && o.params == int.params
+                        && o.targets.iter().map(|x| &x.service_id).eq(int.targets.iter());
+                    if !identical {
+                        return Admission::Rejected {
+                            code: "conflict".into(),
+                            message: format!("target is owned by operation {} (maintenance task)", o.id),
+                            blocking_operation: Some(o.id.clone()),
+                        };
+                    }
+                }
                 let same = o.action == int.action
                     && o.source == int.source
+                    && o.params == int.params
                     && o.targets.iter().map(|x| &x.service_id).collect::<Vec<_>>() == int.targets.iter().collect::<Vec<_>>();
                 if same && int.source == Source::Manual {
                     return Admission::MergedInto { operation_id: o.id.clone() };
@@ -373,6 +448,7 @@ pub async fn admit(m: &M, int: Internal, request_id: Option<String>, session: Op
             ended_ms: None,
             phase: Phase::Queued,
             outcome: None,
+            result_pending: false,
             items: targets
                 .iter()
                 .map(|t| TargetResult {
@@ -506,6 +582,7 @@ fn trim_history(c: &mut Core) {
                     .values()
                     .filter_map(|r| r.planned.as_ref().map(|t| t.exit_operation_id.clone())),
             )
+            .chain(c.state.pending_cleanups.iter().map(|p| p.operation_id.clone()))
             .collect();
         c.state.operations.retain(|o| {
             if drop_n > 0 && o.is_terminal() && !keep.contains(&o.id) {

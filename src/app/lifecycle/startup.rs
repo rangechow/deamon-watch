@@ -38,8 +38,8 @@ pub(super) fn berr(exit_code: i32, code: &'static str, message: impl Into<String
 pub struct Handoff {
     pub apply_op: String,
     pub nonce: String,
-    /// Inherited lock fds (foreground exec handoff): (deployment, project)
-    pub lock_fds: Option<(i32, i32)>,
+    /// Inherited lock fds (foreground exec handoff): (domain, deployment, project)
+    pub lock_fds: Option<(i32, i32, i32)>,
 }
 
 #[derive(Clone, Debug)]
@@ -90,9 +90,19 @@ pub async fn serve(opts: BootOpts) -> Result<ServeOutcome, BootError> {
 }
 
 async fn serve_inner(opts: BootOpts, paths: Paths, dep: DeploymentRecord) -> Result<ServeOutcome, BootError> {
+    let inherited_domain = opts.handoff.as_ref().and_then(|h| h.lock_fds.map(|(fd, _, _)| fd));
+    let domain = platform::DomainLease::acquire(&paths.root, inherited_domain)
+        .map_err(|e| berr(8, "permission_denied", format!("cannot acquire machine/container manager lease: {e}")))?
+        .ok_or_else(|| {
+            berr(
+                8,
+                "manager_busy",
+                "a manager already owns this machine/container; changing --root does not create another deployment domain",
+            )
+        })?;
     // 1. Deployment lease (or adopt inherited one).
     let dlock = match opts.handoff.as_ref().and_then(|h| h.lock_fds) {
-        Some((dfd, _)) => FileLock::adopt(dfd, &paths.manager_lock()).map_err(|e| berr(6, "handoff_failed", format!("adopt deployment lock: {e}")))?,
+        Some((_, dfd, _)) => FileLock::adopt(dfd, &paths.manager_lock()).map_err(|e| berr(6, "handoff_failed", format!("adopt deployment lock: {e}")))?,
         None => match FileLock::try_acquire(&paths.manager_lock()) {
             Ok(Some(l)) => l,
             Ok(None) => {
@@ -146,7 +156,9 @@ async fn serve_inner(opts: BootOpts, paths: Paths, dep: DeploymentRecord) -> Res
     let state_dir = paths.project_dir(&project_id);
     Store::ensure_dirs(&state_dir).map_err(|e| berr(8, "permission_denied", format!("{}: {e}", state_dir.display())))?;
     let plock = match opts.handoff.as_ref().and_then(|h| h.lock_fds) {
-        Some((_, pfd)) => FileLock::adopt(pfd, &state_dir.join("project.lock")).map_err(|e| berr(6, "handoff_failed", format!("adopt project lock: {e}")))?,
+        Some((_, _, pfd)) => {
+            FileLock::adopt(pfd, &state_dir.join("project.lock")).map_err(|e| berr(6, "handoff_failed", format!("adopt project lock: {e}")))?
+        }
         None => match FileLock::try_acquire(&state_dir.join("project.lock")) {
             Ok(Some(l)) => l,
             Ok(None) => return Err(berr(8, "project_busy", "project lock is held by another process")),
@@ -232,6 +244,7 @@ async fn serve_inner(opts: BootOpts, paths: Paths, dep: DeploymentRecord) -> Res
         started_ms: now_ms(),
     };
     let core = Core {
+        bootstrapping: true,
         mutation_seq: 0,
         commits_in_flight: 0,
         snapshot_bytes: 0,
@@ -251,7 +264,7 @@ async fn serve_inner(opts: BootOpts, paths: Paths, dep: DeploymentRecord) -> Res
         let bytes = serde_json::to_vec(&m.lock().state).map(|b| b.len() as u64).unwrap_or(0);
         m.lock().snapshot_bytes = bytes;
     }
-    *m.lock_fds.lock().unwrap() = vec![dlock.raw_fd(), plock.raw_fd()];
+    *m.lock_fds.lock().unwrap() = vec![domain.raw_fd(), dlock.raw_fd(), plock.raw_fd()];
     // durable copies of events, operation/action output and business output (rotated)
     match crate::output::disk::DiskSink::start(&state_dir.join("output"), &run_id, crate::output::disk::DiskLimits::default()) {
         Ok(sink) => m.logs.set_disk(sink, |id| id == "events" || id.starts_with("op:") || id.starts_with("svc:")),
@@ -265,6 +278,7 @@ async fn serve_inner(opts: BootOpts, paths: Paths, dep: DeploymentRecord) -> Res
     let mut initial_starts = vec![];
     if restricted.is_none() {
         initial_starts = reconcile(&m, &opts, &candidate).await.map_err(|e| berr(1, "storage_unavailable", e))?;
+        super::tools::reconcile_tools(&m).await;
     } else {
         m.event("manager", &format!("RESTRICTED: {}", restricted.clone().unwrap_or_default()));
     }
@@ -274,6 +288,22 @@ async fn serve_inner(opts: BootOpts, paths: Paths, dep: DeploymentRecord) -> Res
         let _ = std::fs::remove_file(&p); // we hold the deployment lock: these are stale
     }
     let api = crate::api::start(m.clone()).await.map_err(|e| berr(7, "socket_error", e))?;
+    // First inclusion is an initial start, even when recovery is explicitly disabled.
+    // Bind control sockets first (a bind failure must not leave business processes),
+    // but reserve initial claims before publishing discovery or starting observers.
+    if restricted.is_none() && !initial_starts.is_empty() {
+        let int = Internal {
+            action: Action::Start,
+            source: Source::Initial,
+            targets: initial_starts.clone(),
+            attempt: false,
+            params: BTreeMap::new(),
+            extra: serde_json::json!({"reason": "first inclusion"}),
+        };
+        let r = admit(&m, int, None, None, None).await;
+        m.event("manager", &format!("initial start of {initial_starts:?}: {r:?}"));
+    }
+    m.lock().bootstrapping = false;
     let disc = Discovery {
         deployment_id: dep.deployment_id.clone(),
         deployment_scope: dep.scope.clone(),
@@ -295,23 +325,12 @@ async fn serve_inner(opts: BootOpts, paths: Paths, dep: DeploymentRecord) -> Res
     // 7. Background work.
     if restricted.is_none() {
         observe::spawn_watchers(&m);
+        spawn_diag_rotation(&m);
         spawn_housekeeping(&m);
         spawn_storage_retry(&m);
         // complete config-apply handoff
         if let Some(h) = &opts.handoff {
             complete_handoff(&m, h).await;
-        }
-        if !initial_starts.is_empty() {
-            let int = Internal {
-                action: Action::Start,
-                source: Source::Initial,
-                targets: initial_starts.clone(),
-                attempt: false,
-                params: BTreeMap::new(),
-                extra: serde_json::json!({"reason": "first inclusion"}),
-            };
-            let r = admit(&m, int, None, None, None).await;
-            m.event("manager", &format!("initial start of {initial_starts:?}: {r:?}"));
         }
         let m2 = m.clone();
         tokio::spawn(async move {
@@ -340,11 +359,13 @@ async fn serve_inner(opts: BootOpts, paths: Paths, dep: DeploymentRecord) -> Res
     // keep locks until the very end (or hand them to the exec successor)
     let outcome = m.outcome.lock().unwrap().take().unwrap_or(ServeOutcome::Exit(0));
     if let ServeOutcome::Exec { .. } = &outcome {
+        std::mem::forget(domain);
         std::mem::forget(dlock);
         std::mem::forget(plock);
     } else {
         drop(dlock);
         drop(plock);
+        drop(domain);
     }
     Ok(outcome)
 }
@@ -372,7 +393,7 @@ fn spawn_signal_handler(m: &M) {
                 m.request_shutdown(ServeOutcome::Exit(0));
                 return;
             }
-            let r = begin_exit(&m, vec![], None, None).await;
+            let r = begin_exit(&m, vec![], false, None, None).await;
             m.event("signal", &format!("exit request: {r:?}"));
         }
     });
@@ -420,6 +441,50 @@ fn spawn_storage_retry(m: &M) {
     });
 }
 
+/// Bound `manager.log` from the writer side only (TECHNICAL-DESIGN §13.4).
+///
+/// The manager's stdout/stderr are this file, so the manager itself is its writer. Checks
+/// run on a timer; client queries, re-connections, TUI restarts and service operations never
+/// reach this code, so they can never truncate anything another client is reading. A failed
+/// rotation keeps the current file, records the failure and retries after a bounded delay
+/// instead of stopping service management.
+fn spawn_diag_rotation(m: &super::super::M) {
+    let m = m.clone();
+    tokio::spawn(async move {
+        let limits = {
+            let cfg = m.cfg();
+            crate::output::DiagLimits {
+                max_bytes: cfg.limits.manager_log_bytes,
+                keep: cfg.limits.manager_log_keep as usize,
+                retry_ms: 60_000,
+            }
+        };
+        let path = m.ident.deployment_root.join("manager.log");
+        loop {
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+                _ = m.shutdown.cancelled() => return,
+            }
+            let mut state = m.diag.lock().unwrap().clone();
+            match crate::output::rotate_if_needed(&path, &limits, &mut state) {
+                Ok(true) => {
+                    *m.diag.lock().unwrap() = state;
+                    m.event("diagnostics", &format!("manager.log rotated at {} bytes", limits.max_bytes));
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    let changed = m.diag.lock().unwrap().last_error.as_deref() != Some(e.as_str());
+                    *m.diag.lock().unwrap() = state;
+                    if changed {
+                        // Diagnostics only: the manager keeps running and keeps managing.
+                        m.event("diagnostics", &format!("manager.log rotation failed (will retry): {e}"));
+                    }
+                }
+            }
+        }
+    });
+}
+
 fn spawn_housekeeping(m: &M) {
     let m = m.clone();
     tokio::spawn(async move {
@@ -431,6 +496,7 @@ fn spawn_housekeeping(m: &M) {
             m.loop_progress_ms.store(now_ms(), std::sync::atomic::Ordering::Relaxed);
             m.sessions.lock().unwrap().expire();
             crate::app::lifecycle::tool_housekeeping(&m).await;
+            m.prune_output_history();
         }
     });
 }

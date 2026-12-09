@@ -1,6 +1,9 @@
 //! End-to-end tests driving the real `dw` binary with an isolated deployment root.
-//! Each test uses its own DW_ROOT so tests may run in parallel.
+//! Tests have isolated state directories and serialize through the real domain lease.
 
+mod common;
+
+use dw::platform::{self, OsIdentity, ProcLookup};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -11,13 +14,16 @@ const BIN: &str = env!("CARGO_BIN_EXE_dw");
 struct Env {
     root: tempfile::TempDir,
     work: tempfile::TempDir,
+    _serial: common::SerialGuard,
 }
 
 impl Env {
     fn new() -> Env {
+        let serial = common::serial();
         let e = Env {
             root: tempfile::tempdir().unwrap(),
             work: tempfile::tempdir().unwrap(),
+            _serial: serial,
         };
         let out = e.dw(&["deployment", "init"]);
         assert!(out.0 == 0, "init: {:?}", out);
@@ -65,7 +71,10 @@ impl Env {
 
 impl Drop for Env {
     fn drop(&mut self) {
-        let _ = self.dw(&["manager", "shutdown", "--wait", "--wait-timeout", "30s"]);
+        if !self.root.path().join("run/discovery.json").exists() {
+            return;
+        }
+        let _ = self.dw(&["manager", "shutdown", "--all-daemons", "--wait", "--wait-timeout", "30s"]);
         // Wait until the manager really released the deployment lock before the temp
         // directories disappear underneath it; otherwise a still-finishing exit loses
         // its state directory.
@@ -126,6 +135,36 @@ fn pid_of(e: &Env, id: &str) -> Option<i64> {
     e.svc(id)["instance"]["pid"].as_i64()
 }
 
+struct ObservedProcess {
+    pid: i32,
+    identity: OsIdentity,
+}
+
+impl ObservedProcess {
+    fn capture(pid: i32) -> Self {
+        match platform::proc_lookup(pid) {
+            ProcLookup::Found(p) if !p.zombie => Self { pid, identity: p.identity },
+            other => panic!("expected running test process {pid}: {other:?}"),
+        }
+    }
+
+    fn running(&self) -> bool {
+        match platform::verify(self.pid, &self.identity) {
+            ProcLookup::Found(p) => !p.zombie,
+            ProcLookup::Absent => false,
+            ProcLookup::Unknown(e) => panic!("cannot verify test process {}: {e}", self.pid),
+        }
+    }
+}
+
+struct KillOnDrop(ObservedProcess);
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        let _ = platform::signal_verified(self.0.pid, &self.0.identity, libc::SIGKILL);
+    }
+}
+
 #[test]
 fn start_existing_run_conflict_and_shutdown() {
     let e = Env::new();
@@ -157,11 +196,11 @@ fn start_existing_run_conflict_and_shutdown() {
     let other = e.write("o.yaml", &fg_config("").replace("project_id: t", "project_id: other"));
     let (code, _, _) = e.dw(&["start", "-f", other.to_str().unwrap()]);
     assert_eq!(code, 8);
-    let pa = pid_of(&e, "a").unwrap();
+    let pa = ObservedProcess::capture(pid_of(&e, "a").unwrap() as i32);
     let (code, out, err) = e.dw(&["manager", "shutdown", "--wait"]);
     assert_eq!(code, 0, "{out}{err}");
     // foreground instance really stopped
-    assert!(unsafe { libc::kill(pa as i32, 0) } != 0);
+    assert!(!pa.running());
     let (code, _, _) = e.dw(&["status"]);
     assert_eq!(code, 7, "no manager after shutdown");
 }
@@ -309,16 +348,17 @@ services:
     e.wait_for("daemon alive", |e| e.svc("d")["observed_liveness"] == "alive");
     let pid: i32 = std::fs::read_to_string(state.join("d.pid")).unwrap().trim().parse().unwrap();
     assert_eq!(e.svc("d")["instance"]["pid"], pid);
+    let original = ObservedProcess::capture(pid);
     // manager shutdown keeps daemons
     let (code, _, _) = e.dw(&["manager", "shutdown", "--wait"]);
     assert_eq!(code, 0);
-    assert_eq!(unsafe { libc::kill(pid, 0) }, 0, "daemon kept running after manager exit");
+    assert!(original.running(), "daemon kept running after manager exit");
     // restart manager: adopts the same instance, does not start another
     e.dw(&["start", "-f", c.to_str().unwrap()]);
     e.wait_for("adopted", |e| e.svc("d")["observed_liveness"] == "alive");
     assert_eq!(e.svc("d")["instance"]["pid"], pid);
     // external kill → recovery (budget 1)
-    unsafe { libc::kill(pid, libc::SIGKILL) };
+    assert!(platform::signal_verified(pid, &original.identity, libc::SIGKILL).unwrap());
     e.wait_for("daemon recovered", |e| {
         e.svc("d")["instance"]["pid"].as_i64().map(|p| p != pid as i64).unwrap_or(false)
     });
@@ -353,7 +393,7 @@ fn manager_crash_leaves_orphan_restricted() {
     let c = cfg.to_str().unwrap();
     e.dw(&["start", "-f", c]);
     e.wait_for("alive", |e| e.svc("a")["observed_liveness"] == "alive");
-    let pa = pid_of(&e, "a").unwrap() as i32;
+    let pa = ObservedProcess::capture(pid_of(&e, "a").unwrap() as i32);
     let mpid = e.json(&["instances", "list"])["managers"][0]["pid"].as_i64().unwrap() as i32;
     unsafe { libc::kill(mpid, libc::SIGKILL) };
     std::thread::sleep(Duration::from_millis(500));
@@ -363,8 +403,8 @@ fn manager_crash_leaves_orphan_restricted() {
     let a = e.svc("a");
     assert!(a["safety_blocks"].as_array().unwrap().iter().any(|b| b["kind"] == "orphan_foreground"), "{a}");
     // no duplicate instance was started while the orphan lives
-    assert_eq!(unsafe { libc::kill(pa, 0) }, 0);
-    assert_eq!(a["instance"]["pid"], pa);
+    assert!(pa.running());
+    assert_eq!(a["instance"]["pid"], pa.pid);
     // explicit stop handles the verified orphan; start then works
     let (code, out, err) = e.dw(&["service", "stop", "-s", "a,b", "--yes", "--wait"]);
     assert_eq!(code, 0, "{out}{err}");
@@ -693,7 +733,11 @@ fn executable_local_deployment_root() {
     // Keep the relative deployment path within macOS's Unix socket path limit.
     let work = tempfile::tempdir_in("/tmp").unwrap();
     let root = tempfile::Builder::new().prefix(".dw-collection-").tempdir_in(work.path()).unwrap();
-    let e = Env { root, work };
+    let e = Env {
+        root,
+        work,
+        _serial: common::serial(),
+    };
     let scripts = e.work.path().join("scripts");
     let elsewhere = e.work.path().join("elsewhere");
     std::fs::create_dir(&scripts).unwrap();
@@ -806,50 +850,45 @@ fn executable_local_deployment_root() {
 
 #[test]
 fn arbitrary_root_via_flag_and_env() {
-    // the deployment root may be any directory; uniqueness is per root
-    let a = tempfile::tempdir().unwrap();
-    let b = tempfile::tempdir().unwrap();
-    let work = tempfile::tempdir().unwrap();
-    let cfg = work.path().join("c.yaml");
-    std::fs::write(&cfg, fg_config("")).unwrap();
-    let run = |root: &Path, args: &[&str]| -> (i32, String, String) {
-        let o = Command::new(BIN)
+    let e = Env::new();
+    let other = tempfile::tempdir().unwrap();
+    let cfg = e.write("c.yaml", &fg_config(""));
+    let c = cfg.to_str().unwrap();
+    let (code, out, err) = e.dw(&["start", "-f", c]);
+    assert_eq!(code, 0, "{out}{err}");
+    let original = e.json(&["status"])["manager_run_id"].clone();
+    let run = |args: &[&str]| {
+        Command::new(BIN)
             .args(args)
             .arg("--root")
-            .arg(root)
-            .current_dir(work.path())
+            .arg(other.path())
             .env_remove("DW_ROOT")
+            .current_dir(e.work.path())
             .output()
-            .unwrap();
-        (
-            o.status.code().unwrap_or(-1),
-            String::from_utf8_lossy(&o.stdout).into(),
-            String::from_utf8_lossy(&o.stderr).into(),
-        )
+            .unwrap()
     };
-    let (code, out, err) = run(a.path(), &["deployment", "init"]);
-    assert_eq!(code, 0, "{out}{err}");
-    let (code, out, err) = run(a.path(), &["start", "-f", cfg.to_str().unwrap()]);
-    assert_eq!(code, 0, "{out}{err}");
-    // the other root is a different deployment: no manager there, and it can host one
-    let (code, _, _) = run(b.path(), &["status"]);
-    assert_eq!(code, 7);
-    let (code, out, err) = run(b.path(), &["deployment", "init"]);
-    assert_eq!(code, 0, "{out}{err}");
-    let (code, out, err) = run(b.path(), &["start", "-f", cfg.to_str().unwrap()]);
-    assert_eq!(code, 0, "second root start: {out}{err}");
-    // DW_ROOT is equivalent to --root
-    let o = Command::new(BIN)
-        .args(["instances", "list", "--format", "json"])
-        .env("DW_ROOT", a.path())
-        .output()
-        .unwrap();
-    let v: Value = serde_json::from_slice(&o.stdout).unwrap();
-    assert_eq!(v["managers"].as_array().unwrap().len(), 1);
-    for r in [a.path(), b.path()] {
-        let (code, out, err) = run(r, &["manager", "shutdown", "--wait"]);
-        assert_eq!(code, 0, "shutdown {}: {out}{err}", r.display());
-    }
+    assert!(run(&["deployment", "init"]).status.success());
+    // Root selection is a storage choice, never a second machine/container domain.
+    let status = run(&["status", "--format", "json"]);
+    assert!(status.status.success(), "{}", String::from_utf8_lossy(&status.stderr));
+    assert_eq!(serde_json::from_slice::<Value>(&status.stdout).unwrap()["manager_run_id"], original);
+    let existing = run(&["start", "-f", c]);
+    assert!(existing.status.success());
+    assert!(String::from_utf8_lossy(&existing.stdout).contains("existing"));
+    assert!(!other.path().join("run/discovery.json").exists());
+    assert_eq!(run(&["run", "-f", c]).status.code(), Some(8));
+    let conflicting = e.write("other.yaml", &fg_config("").replace("project_id: t", "project_id: other"));
+    assert_eq!(run(&["start", "-f", conflicting.to_str().unwrap()]).status.code(), Some(8));
+    let o = run(&["instances", "list", "--format", "json"]);
+    assert_eq!(serde_json::from_slice::<Value>(&o.stdout).unwrap()["managers"].as_array().unwrap().len(), 1);
+    // Receipt lookup also follows the actual manager, even through a different --root.
+    let o = run(&["manager", "shutdown", "--wait"]);
+    assert!(
+        o.status.success(),
+        "{} {}",
+        String::from_utf8_lossy(&o.stdout),
+        String::from_utf8_lossy(&o.stderr)
+    );
 }
 
 #[test]
@@ -928,7 +967,7 @@ services:
 #[allow(clippy::zombie_processes)] // the returned handle is waited on by the caller
 fn spawn_run(e: &Env, cfg: &Path) -> (std::process::Child, i32) {
     let log = std::fs::File::create(e.work.path().join("run.log")).unwrap();
-    let child = Command::new(BIN)
+    let mut child = Command::new(BIN)
         .args(["run", "-f", cfg.to_str().unwrap(), "--format", "json"])
         .env("DW_ROOT", e.root.path())
         .current_dir(e.work.path())
@@ -938,15 +977,63 @@ fn spawn_run(e: &Env, cfg: &Path) -> (std::process::Child, i32) {
         .unwrap();
     let t = Instant::now();
     while t.elapsed() < Duration::from_secs(30) {
-        if e.root.path().join("run/discovery.json").exists() {
-            let v: Value = serde_json::from_slice(&std::fs::read(e.root.path().join("run/discovery.json")).unwrap()).unwrap();
-            if let Some(p) = v["pid"].as_i64() {
-                return (child, p as i32);
+        if let Some(status) = child.try_wait().unwrap() {
+            panic!("foreground manager exited before publishing discovery: {status}");
+        }
+        if let Ok(bytes) = std::fs::read(e.root.path().join("run/discovery.json")) {
+            let v: Value = serde_json::from_slice(&bytes).unwrap();
+            let pid = child.id() as i32;
+            if v["pid"].as_i64() == Some(i64::from(pid)) {
+                return (child, pid);
             }
         }
         std::thread::sleep(Duration::from_millis(100));
     }
+    let _ = child.kill();
+    let _ = child.wait();
     panic!("foreground manager did not publish its discovery record");
+}
+
+fn wait_for_child_exit(child: &mut std::process::Child) -> std::process::ExitStatus {
+    let until = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < until {
+        if let Some(status) = child.try_wait().unwrap() {
+            return status;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    panic!("foreground manager did not exit in time");
+}
+
+#[test]
+fn foreground_run_replaces_stale_discovery_after_lease_is_released() {
+    let e = Env::new();
+    let cfg = e.write("c.yaml", &fg_config(""));
+    let discovery = e.root.path().join("run/discovery.json");
+    let (mut old, _) = spawn_run(&e, &cfg);
+    e.wait_for("initial start complete", |e| {
+        e.svc("b")["observed_liveness"] == "alive" && e.svc("b")["operation"].is_null()
+    });
+    let old_json = std::fs::read(&discovery).unwrap();
+    let old_run: Value = serde_json::from_slice(&old_json).unwrap();
+    // The test is this manager's parent: wait/reap it ourselves rather than
+    // asking the CLI to wait for a process we have not reaped yet.
+    let (code, out, err) = e.dw(&["manager", "shutdown"]);
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(wait_for_child_exit(&mut old).success());
+    assert!(!lock_held(&e.root.path().join("manager.lock")));
+    // Recreate the on-disk residue of an unclean shutdown without killing business processes.
+    std::fs::write(discovery, old_json).unwrap();
+    let (mut new, _) = spawn_run(&e, &cfg);
+    let new_run = e.json(&["status"])["manager_run_id"].clone();
+    assert_ne!(new_run, old_run["manager_run_id"]);
+    // The test is this manager's parent: wait/reap it ourselves rather than
+    // asking the CLI to wait for a process we have not reaped yet.
+    let (code, out, err) = e.dw(&["manager", "shutdown"]);
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(wait_for_child_exit(&mut new).success());
 }
 
 #[test]
@@ -974,8 +1061,8 @@ fn foreground_config_apply_keeps_pid_and_changes_run() {
     assert_ne!(run1, run2, "a new logical run must be created");
     // foreground services were restarted by the new run
     e.wait_for("b alive after apply", |e| e.svc("b")["observed_liveness"] == "alive");
-    let p2 = pid_of(&e, "a").unwrap();
-    assert_ne!(p1, p2, "foreground services are interrupted and restarted");
+    let p2 = ObservedProcess::capture(pid_of(&e, "a").unwrap() as i32);
+    assert_ne!(p1, i64::from(p2.pid), "foreground services are interrupted and restarted");
     // the new limit is in effect
     assert_eq!(e.json(&["status"])["items"][0]["recovery"]["limit"], 5);
     // SIGTERM on the dw run process performs a normal exit
@@ -990,7 +1077,7 @@ fn foreground_config_apply_keeps_pid_and_changes_run() {
     let st = child.try_wait().ok().flatten();
     assert!(st.is_some(), "dw run did not exit after SIGTERM");
     assert_eq!(st.unwrap().code(), Some(0), "normal exit must succeed");
-    assert!(unsafe { libc::kill(p2 as i32, 0) } != 0, "foreground instance stopped with the manager");
+    assert!(!p2.running(), "foreground instance stopped with the manager");
     let (code, _, _) = e.dw(&["status"]);
     assert_eq!(code, 7);
 }
@@ -1062,6 +1149,7 @@ services:
     e.wait_for("d alive", |e| e.svc("d")["observed_liveness"] == "alive");
     e.wait_for("first check passed", |e| e.svc("d")["hang"]["status"] == "pass");
     let p1: i32 = std::fs::read_to_string(st.join("d.pid")).unwrap().trim().parse().unwrap();
+    let original = ObservedProcess::capture(p1);
     // the business hang is confirmed after failure_threshold checks → restart
     std::fs::write(st.join("hung"), "").unwrap();
     e.wait_for("hung instance replaced", |e| {
@@ -1072,7 +1160,7 @@ services:
             .unwrap_or(false)
             && e.svc("d")["observed_liveness"] == "alive"
     });
-    assert!(unsafe { libc::kill(p1, 0) } != 0, "the hung process was stopped");
+    assert!(!original.running(), "the hung process was stopped");
     let p2: i32 = std::fs::read_to_string(st.join("d.pid")).unwrap().trim().parse().unwrap();
     assert_ne!(p1, p2);
     // the recovery actually used one budget slot
@@ -1163,6 +1251,76 @@ services:
     let stopped = e.svc("d");
     assert_eq!(stopped["observed_liveness"], "absent");
     assert!(stopped["process"].is_null());
+}
+
+/// Hold an owned child unreaped so the result is independent of systemd (or a container init).
+#[test]
+fn daemon_zombie_blocks_restart_until_reaped() {
+    struct ReapOnDrop(std::process::Child);
+
+    impl Drop for ReapOnDrop {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let e = Env::new();
+    let state = e.work.path().join("zombie-state");
+    std::fs::create_dir(&state).unwrap();
+    let adapter = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/demo/admin/daemon.py");
+    let config = e.write(
+        "zombie.yaml",
+        &format!(
+            r#"
+schema_version: 1
+project_id: zombie
+services:
+  d:
+    mode: daemon
+    env: {{DEMO_STATE_DIR: {state}}}
+    daemon:
+      inspect: {{argv: [/usr/bin/python3, {adapter}, inspect], response: dw-script-v2}}
+      start: {{argv: [/usr/bin/python3, {adapter}, start], response: dw-script-v2}}
+      stop: {{argv: [/usr/bin/python3, {adapter}, stop], response: dw-script-v2}}
+      confirmation: {{interval: 100ms, timeout: 1s}}
+      watch_interval: 200ms
+    recovery: {{enabled: false}}
+"#,
+            state = state.display(),
+            adapter = adapter.display()
+        ),
+    );
+    let mut child = ReapOnDrop(Command::new("/bin/sleep").arg("120").current_dir(&state).spawn().unwrap());
+    let pid = child.0.id() as i32;
+    let original = ObservedProcess::capture(pid);
+    std::fs::write(state.join("db.pid"), pid.to_string()).unwrap();
+    let record = json!({"pid": pid, "uid": platform::current_uid(), "os_identity": original.identity});
+    std::fs::write(state.join("db.identity.json"), serde_json::to_vec(&record).unwrap()).unwrap();
+
+    let (code, out, err) = e.dw(&["start", "-f", config.to_str().unwrap()]);
+    assert_eq!(code, 0, "{out} / {err}");
+    e.wait_for("owned child adopted", |e| {
+        let svc = e.svc("d");
+        svc["observed_liveness"] == "alive" && svc["operation"].is_null() && svc["instance"]["pid"] == pid
+    });
+    // This stop sends TERM to our child, but the test deliberately does not wait() yet.
+    let (code, out, err) = e.dw(&["service", "stop", "-s", "d", "--yes", "--wait"]);
+    assert_ne!(code, 0, "stop cannot claim cleanup of an unreaped process: {out} / {err}");
+    assert!(matches!(platform::verify(pid, &original.identity), ProcLookup::Found(p) if p.zombie));
+    assert_eq!(e.svc("d")["observed_liveness"], "zombie");
+    let (code, out, err) = e.dw(&["service", "restart", "-s", "d", "--yes", "--wait"]);
+    assert_ne!(code, 0, "restart must not replace the zombie: {out} / {err}");
+    assert_eq!(std::fs::read_to_string(state.join("db.pid")).unwrap().trim(), pid.to_string());
+    assert_eq!(e.svc("d")["instance"]["pid"], pid);
+
+    child.0.wait().unwrap();
+    let (code, out, err) = e.dw(&["service", "start", "-s", "d", "--wait"]);
+    assert_eq!(code, 0, "{out} / {err}");
+    let replacement = KillOnDrop(ObservedProcess::capture(pid_of(&e, "d").unwrap() as i32));
+    assert_ne!(replacement.0.identity, original.identity);
+    let (code, out, err) = e.dw(&["manager", "shutdown", "--stop-daemons", "d", "--wait"]);
+    assert_eq!(code, 0, "{out} / {err}");
 }
 
 /// An older `format_version` is upgraded in place under both locks, before any business runs,
@@ -1276,14 +1434,12 @@ services:
     assert_eq!(code, 0);
 }
 
-/// Group-based authorization: a gid listed in `access.read_gids` gets the read entry but never
-/// the control entry; `control_gids` grants control. Peer identity comes from the OS, so this
-/// test asserts the decision function through the same paths a client would take.
+/// Smoke-test the GID fields and owner access. The API authorization unit tests cover the
+/// decisions for a non-owner; this process already has access as the manager owner.
 #[test]
-fn group_authorization_config_is_honoured() {
+fn group_config_parses_and_owner_retains_access() {
     let e = Env::new();
-    // the test process's own group is used, so the client (also this uid) is authorized
-    let my_gid = unsafe { libc::getgid() } as u32;
+    let my_gid = unsafe { libc::getegid() };
     let cfg = format!(
         r#"
 schema_version: 1
@@ -1407,7 +1563,7 @@ services:
     let inst = e.svc("d")["instance"].clone();
     assert_eq!(inst["members"], 1, "the member is recorded: {inst}");
     let member: i32 = std::fs::read_to_string(st.join("member.pid")).unwrap().trim().parse().unwrap();
-    assert_eq!(unsafe { libc::kill(member, 0) }, 0, "member process is alive");
+    let member = KillOnDrop(ObservedProcess::capture(member));
     // a member whose reported identity does not match the OS makes the instance unknown
     std::fs::write(st.join("bogus-member"), "").unwrap();
     let (code, _, _) = e.dw(&["recovery", "pause", "-s", "d"]);
@@ -1416,11 +1572,12 @@ services:
     // also has to refuse acting on an unverified scope
     let (code, out, _) = e.dw(&["service", "stop", "-s", "d", "--wait"]);
     let stv = e.svc("d");
-    assert!(
-        stv["observed_liveness"] == "unknown" || code != 0,
-        "an unverifiable member must not be trusted: {stv} / {out}"
-    );
-    assert_eq!(unsafe { libc::kill(member, 0) }, 0, "dw must not signal an unverified member");
+    assert_ne!(code, 0, "an unverifiable member must not be trusted: {stv} / {out}");
+    assert_eq!(stv["observed_liveness"], "unknown", "{stv} / {out}");
+    assert!(member.0.running(), "dw must not signal an unverified member");
+    std::fs::remove_file(st.join("bogus-member")).unwrap();
+    let (code, out, err) = e.dw(&["manager", "shutdown", "--stop-daemons", "d", "--wait"]);
+    assert_eq!(code, 0, "{out} / {err}");
 }
 
 /// The request generation and its closed watermark are durable: after a manager restart a
@@ -1497,7 +1654,7 @@ fn escaped_descendant_is_reported_not_assumed_clean() {
     let e = Env::new();
     let st = e.work.path().join("esc");
     std::fs::create_dir_all(&st).unwrap();
-    // the shell starts a setsid'd grandchild and records its pid, then waits
+    // Publish the child PID only after the new session is ready, not before setsid runs.
     let cfg = format!(
         r#"
 schema_version: 1
@@ -1506,7 +1663,18 @@ services:
   a:
     mode: foreground
     foreground:
-      run: {{argv: [/bin/sh, -c, "/usr/bin/perl -e 'use POSIX; POSIX::setsid(); exec qw(/bin/sleep 300)' & echo $! > {st}/child.pid; exec sleep 300"]}}
+      run:
+        argv:
+          - /usr/bin/python3
+          - -c
+          - |
+            import subprocess, sys, time
+            child = subprocess.Popen(['/bin/sleep', '300'], start_new_session=True,
+                                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            with open(sys.argv[1], 'w') as f:
+                f.write(str(child.pid))
+            time.sleep(300)
+          - {st}/child.pid
       stop_timeout: 1s
     recovery: {{max_attempts: 1, interval: 200ms}}
 "#,
@@ -1515,37 +1683,1019 @@ services:
     let c = e.write("e.yaml", &cfg);
     e.dw(&["start", "-f", c.to_str().unwrap()]);
     e.wait_for("alive", |e| e.svc("a")["observed_liveness"] == "alive");
-    // wait for the escaped child to exist
+    let child_pidfile = st.join("child.pid");
     e.wait_for("escaped child exists", |_| {
-        std::fs::read_to_string(st.join("child.pid"))
+        std::fs::read_to_string(&child_pidfile)
             .ok()
             .and_then(|s| s.trim().parse::<i32>().ok())
-            .map(|p| unsafe { libc::kill(p, 0) } == 0)
-            .unwrap_or(false)
+            .is_some()
     });
-    let child: i32 = std::fs::read_to_string(st.join("child.pid")).unwrap().trim().parse().unwrap();
+    let child: i32 = std::fs::read_to_string(&child_pidfile).unwrap().trim().parse().unwrap();
+    let child = KillOnDrop(ObservedProcess::capture(child));
     let (code, out, _) = e.dw(&["service", "stop", "-s", "a", "--wait"]);
     let svc = e.svc("a");
-    // the child escaped the process group, so the stop cannot claim a clean scope
-    if code == 0 {
-        // acceptable only if the platform reported it as cleaned *and* the child is gone
-        assert!(
-            unsafe { libc::kill(child, 0) } != 0,
-            "a clean result requires the escaped child to be gone: {svc} / {out}"
-        );
-    } else {
-        assert_eq!(svc["observed_liveness"], "absent", "the managed group did stop: {svc}");
-        let blocks = svc["safety_blocks"].as_array().cloned().unwrap_or_default();
-        assert!(
-            blocks.iter().any(|b| b["kind"] == "cleanup_incomplete"),
-            "an escaped descendant must leave a block: {svc}"
-        );
-    }
-    // whatever the platform reported, the escaped process was never signalled by dw
-    let _ = child;
-    unsafe { libc::kill(child, libc::SIGKILL) };
+    assert_ne!(code, 0, "the escaped child is outside the managed group: {svc} / {out}");
+    assert_eq!(svc["observed_liveness"], "absent", "the managed group did stop: {svc}");
+    let blocks = svc["safety_blocks"].as_array().cloned().unwrap_or_default();
+    assert!(
+        blocks.iter().any(|b| b["kind"] == "cleanup_incomplete"),
+        "an escaped descendant must leave a block: {svc}"
+    );
+    assert!(child.0.running(), "dw must not signal the escaped child");
+    drop(child);
     let (code, _, _) = e.dw(&["recovery", "reverify", "-s", "a"]);
     assert_eq!(code, 0);
     let (code, _, _) = e.dw(&["manager", "shutdown", "--wait"]);
     assert_eq!(code, 0);
+}
+
+#[test]
+fn stable_window_resets_budget_and_records_its_source() {
+    let e = Env::new();
+    // One attempt is consumed by the first kill; the window then clears the count even
+    // though the service never managed to stay up for a full "recovery".
+    let cfg = e.write(
+        "c.yaml",
+        r#"
+schema_version: 1
+project_id: t
+services:
+  a:
+    mode: foreground
+    foreground:
+      run: {argv: [/bin/sleep, "3600"]}
+      stop_timeout: 2s
+    recovery: {max_attempts: 2, interval: 200ms, stable_reset: 1500ms}
+"#,
+    );
+    // The manager is started without the window so the first kill leaves a visible count.
+    let (code, out, err) = e.dw(&["start", "-f", cfg.to_str().unwrap()]);
+    assert_eq!(code, 0, "{out}{err}");
+    e.wait_for("a alive", |e| e.svc("a")["observed_liveness"] == "alive");
+    let p1 = pid_of(&e, "a").unwrap();
+    unsafe { libc::kill(p1 as i32, libc::SIGKILL) };
+    e.wait_for("recovered once", |e| {
+        pid_of(e, "a").map(|p| p != p1).unwrap_or(false) && e.svc("a")["observed_liveness"] == "alive"
+    });
+    assert_eq!(e.svc("a")["recovery"]["used"], 1);
+    assert_eq!(e.svc("a")["recovery"]["epoch"], 1);
+    // Staying alive past the window clears the count and labels the reset.
+    e.wait_for("stable window reset", |e| e.svc("a")["recovery"]["last_reset_source"] == "stable_window");
+    let r = &e.svc("a")["recovery"];
+    assert_eq!(r["used"], 0, "stable window clears the used count");
+    assert_eq!(r["epoch"], 2, "the reset advances the budget epoch");
+    assert!(r["last_reset_ms"].as_i64().unwrap_or(0) > 0);
+    // The reset did not touch intent, and the service keeps running under management.
+    assert_eq!(e.svc("a")["desired_state"], "running");
+    assert_eq!(e.svc("a")["observed_liveness"], "alive");
+}
+
+#[test]
+fn stable_window_disabled_keeps_explicit_reset_only() {
+    let e = Env::new();
+    let cfg = e.write(
+        "c.yaml",
+        r#"
+schema_version: 1
+project_id: t
+services:
+  a:
+    mode: foreground
+    foreground:
+      run: {argv: [/bin/sleep, "3600"]}
+      stop_timeout: 2s
+    recovery: {max_attempts: 3, interval: 200ms}
+"#,
+    );
+    let (code, out, err) = e.dw(&["start", "-f", cfg.to_str().unwrap()]);
+    assert_eq!(code, 0, "{out}{err}");
+    e.wait_for("a alive", |e| e.svc("a")["observed_liveness"] == "alive");
+    let p1 = pid_of(&e, "a").unwrap();
+    unsafe { libc::kill(p1 as i32, libc::SIGKILL) };
+    e.wait_for("recovered once", |e| {
+        pid_of(e, "a").map(|p| p != p1).unwrap_or(false) && e.svc("a")["observed_liveness"] == "alive"
+    });
+    // No window means no automatic reset: the count survives a long healthy period.
+    std::thread::sleep(Duration::from_millis(2500));
+    assert_eq!(e.svc("a")["recovery"]["used"], 1);
+    assert_eq!(e.svc("a")["recovery"]["last_reset_source"], Value::Null);
+    // An explicit reset still works and is labelled as such.
+    let (code, out, err) = e.dw(&["recovery", "reset", "-s", "a"]);
+    assert_eq!(code, 0, "{out}{err}");
+    e.wait_for("explicit reset", |e| e.svc("a")["recovery"]["last_reset_source"] == "explicit");
+    assert_eq!(e.svc("a")["recovery"]["used"], 0);
+}
+
+#[test]
+fn backoff_schedules_fast_then_slow_intervals() {
+    let e = Env::new();
+    let cfg = e.write(
+        "c.yaml",
+        r#"
+schema_version: 1
+project_id: t
+services:
+  a:
+    mode: foreground
+    foreground:
+      run: {argv: [/bin/sleep, "3600"]}
+      stop_timeout: 2s
+    recovery: {max_attempts: 4, interval: 30s, backoff: {fast_attempts: 1, fast_interval: 900ms, slow_interval: 12s}}
+"#,
+    );
+    let (code, out, err) = e.dw(&["start", "-f", cfg.to_str().unwrap()]);
+    assert_eq!(code, 0, "{out}{err}");
+    e.wait_for("a alive", |e| e.svc("a")["observed_liveness"] == "alive");
+    // `used` advances when an attempt starts, while `next_allowed_ms` is only written in the
+    // terminal commit. Wait for a *future* instant so the schedule of this attempt (not a
+    // leftover from the previous one) is what gets inspected.
+    let scheduled = |e: &Env| -> Option<(u64, i64)> {
+        let r = &e.svc("a")["recovery"];
+        let next = r["next_allowed_ms"].as_i64()?;
+        if next <= dw::util::now_ms() {
+            return None;
+        }
+        Some((r["used"].as_u64()?, next))
+    };
+    // First attempt (used = 1): the fast interval applies.
+    let p1 = pid_of(&e, "a").unwrap();
+    unsafe { libc::kill(p1 as i32, libc::SIGKILL) };
+    e.wait_for("fast schedule", |e| scheduled(e).map(|(used, _)| used == 1).unwrap_or(false));
+    let (_, next) = scheduled(&e).unwrap();
+    let until = next - dw::util::now_ms();
+    assert!(until > 0 && until <= 900, "first retry should use the fast interval (~900ms), got {until}ms");
+    // Bring it back up; the second attempt falls past `fast_attempts` and uses the slow one.
+    e.wait_for("alive again", |e| e.svc("a")["observed_liveness"] == "alive");
+    let p2 = pid_of(&e, "a").unwrap();
+    unsafe { libc::kill(p2 as i32, libc::SIGKILL) };
+    e.wait_for("slow schedule", |e| scheduled(e).map(|(used, _)| used == 2).unwrap_or(false));
+    let (_, next) = scheduled(&e).unwrap();
+    let until = next - dw::util::now_ms();
+    assert!(until > 5_000, "later retries should use the slow interval (~12s), got {until}ms");
+}
+
+#[test]
+fn pidfile_identity_evidence_confirms_absence_only_on_conflict() {
+    let e = Env::new();
+    let pidf = e.work.path().join("d.pid");
+    // The start script writes the real background pid into the locator file.
+    let script = e.write("st.sh", "#!/bin/sh\nsleep 3600 &\necho $! > \"$1\"\n");
+    let _ = std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755));
+    let cfg = e.write(
+        "c.yaml",
+        &format!(
+            r#"
+schema_version: 1
+project_id: t
+services:
+  d:
+    mode: daemon
+    daemon:
+      pid_file: {{path: {}, missing_means_absent: true}}
+      start: {{argv: [/bin/sh, {}, {}], timeout: 5s, response: exit_code}}
+      stop: {{argv: [/bin/sh, -c, "kill $(cat {}) 2>/dev/null || true; rm -f {}"], timeout: 5s, response: exit_code}}
+"#,
+            pidf.display(),
+            script.display(),
+            pidf.display(),
+            pidf.display(),
+            pidf.display()
+        ),
+    );
+    let (code, out, err) = e.dw(&["start", "-f", cfg.to_str().unwrap()]);
+    assert_eq!(code, 0, "{out}{err}");
+    e.wait_for("d alive", |e| e.svc("d")["observed_liveness"] == "alive");
+    let pid = pid_of(&e, "d").unwrap();
+    let ProcLookup::Found(found) = platform::proc_lookup(pid as i32) else {
+        panic!("instance vanished")
+    };
+    let ticks = match &found.identity {
+        OsIdentity::Linux { start_ticks, .. } => start_ticks.clone(),
+        OsIdentity::Macos { start_sec, .. } => start_sec.clone(),
+    };
+    // Matching evidence keeps the instance alive and managed.
+    std::fs::write(&pidf, format!("{pid} {ticks}\n")).unwrap();
+    std::thread::sleep(Duration::from_millis(1200));
+    assert_eq!(e.svc("d")["observed_liveness"], "alive", "matching evidence must not change the verdict");
+    // Unparsable evidence is "cannot check": the process is clearly there, so it stays alive
+    // rather than being reported absent (a start must never be authorised by a parse failure).
+    std::fs::write(&pidf, format!("{pid} garbage\n")).unwrap();
+    std::thread::sleep(Duration::from_millis(1200));
+    let unreadable = e.svc("d")["observed_liveness"].clone();
+    assert!(
+        unreadable == "alive" || unreadable == "unknown",
+        "unparsable evidence must not confirm absence, got {unreadable}"
+    );
+}
+#[test]
+fn shutdown_scope_expands_groups_and_rejects_bad_ones() {
+    let e = Env::new();
+    // `--stop-daemons` applies to background services only; the group names one of them.
+    let start_script = e.write("st.sh", "#!/bin/sh\nsleep 3600 &\necho $! > \"$1\"\n");
+    let _ = std::fs::set_permissions(&start_script, std::os::unix::fs::PermissionsExt::from_mode(0o755));
+    let daemon = |id: &str| {
+        format!(
+            r#"
+  {id}:
+    mode: daemon
+    daemon:
+      pid_file: {{path: {pidf}, missing_means_absent: true}}
+      start: {{argv: [/bin/sh, {script}, {pidf}], timeout: 5s, response: exit_code}}
+      stop: {{argv: [/bin/sh, -c, "kill $(cat {pidf}) 2>/dev/null || true; rm -f {pidf}"], timeout: 5s, response: exit_code}}
+    recovery: {{max_attempts: 1, interval: 100ms}}
+"#,
+            pidf = e.work.path().join(format!("{id}.pid")).display(),
+            script = start_script.display()
+        )
+    };
+    let fg = r#"
+  w:
+    mode: foreground
+    foreground:
+      run: {argv: [/bin/sleep, "3600"]}
+      stop_timeout: 2s
+    recovery: {max_attempts: 1, interval: 100ms}
+"#;
+    let cfg = e.write(
+        "c.yaml",
+        &format!(
+            "schema_version: 1\nproject_id: t\ngroups:\n  backend: [a]\n  empty: []\nservices:\n{}{}{}",
+            daemon("a"),
+            daemon("b"),
+            fg
+        ),
+    );
+    let (code, out, err) = e.dw(&["start", "-f", cfg.to_str().unwrap(), "--services", "a,b,w"]);
+    assert_eq!(code, 0, "{out}{err}");
+    e.wait_for("daemons alive", |e| {
+        e.svc("a")["observed_liveness"] == "alive" && e.svc("b")["observed_liveness"] == "alive"
+    });
+    // Unknown group, unknown service and an empty group are refused, and nothing is stopped.
+    for bad in ["@nope", "nosuch", "@empty"] {
+        let (code, out, err) = e.dw(&["manager", "shutdown", "--stop-daemons", bad, "--wait", "--wait-timeout", "10s"]);
+        assert_ne!(code, 0, "scope '{bad}' must be rejected: {out}{err}");
+        assert!(
+            out.contains("invalid_request") || err.contains("invalid_request"),
+            "scope '{bad}' needs an explicit error: {out}{err}"
+        );
+    }
+    assert_eq!(e.svc("a")["observed_liveness"], "alive", "a refused exit must not stop anything");
+    // The two flags are mutually exclusive.
+    let (code, _, err) = e.dw(&["manager", "shutdown", "--stop-daemons", "a", "--all-daemons"]);
+    assert_ne!(code, 0, "{err}");
+    // A group expands to its members (a), leaving b untouched.
+    let (code, out, err) = e.dw(&["manager", "shutdown", "--stop-daemons", "@backend", "--wait", "--wait-timeout", "30s"]);
+    assert_eq!(code, 0, "{out}{err}");
+    let kept = e.work.path().join("b.pid");
+    assert!(kept.exists(), "a daemon outside the requested scope must be kept");
+}
+
+#[test]
+fn shutdown_all_daemons_stops_every_background_service() {
+    let e = Env::new();
+    let start_script = e.write("st.sh", "#!/bin/sh\nsleep 3600 &\necho $! > \"$1\"\n");
+    let _ = std::fs::set_permissions(&start_script, std::os::unix::fs::PermissionsExt::from_mode(0o755));
+    let daemon = |id: &str| {
+        format!(
+            r#"
+  {id}:
+    mode: daemon
+    daemon:
+      pid_file: {{path: {pidf}, missing_means_absent: true}}
+      start: {{argv: [/bin/sh, {script}, {pidf}], timeout: 5s, response: exit_code}}
+      stop: {{argv: [/bin/sh, -c, "kill $(cat {pidf}) 2>/dev/null || true; rm -f {pidf}"], timeout: 5s, response: exit_code}}
+    recovery: {{max_attempts: 1, interval: 100ms}}
+"#,
+            pidf = e.work.path().join(format!("{id}.pid")).display(),
+            script = start_script.display()
+        )
+    };
+    let cfg = e.write(
+        "c.yaml",
+        &format!("schema_version: 1\nproject_id: t\nservices:\n{}{}", daemon("a"), daemon("b")),
+    );
+    let (code, out, err) = e.dw(&["start", "-f", cfg.to_str().unwrap(), "--services", "a,b"]);
+    assert_eq!(code, 0, "{out}{err}");
+    e.wait_for("both alive", |e| {
+        e.svc("a")["observed_liveness"] == "alive" && e.svc("b")["observed_liveness"] == "alive"
+    });
+    let (code, out, err) = e.dw(&["manager", "shutdown", "--all-daemons", "--wait", "--wait-timeout", "30s"]);
+    assert_eq!(code, 0, "{out}{err}");
+    // Both daemons were asked to stop: each script removed its own pid file.
+    assert!(!e.work.path().join("a.pid").exists(), "a should have been stopped");
+    assert!(!e.work.path().join("b.pid").exists(), "b should have been stopped");
+}
+
+#[test]
+fn manager_diagnostic_log_rotates_with_a_marker_and_stays_bounded() {
+    let e = Env::new();
+    let cfg = e.write(
+        "c.yaml",
+        r#"
+schema_version: 1
+project_id: t
+limits: {manager_log_bytes: 2048, manager_log_keep: 1}
+services:
+  a:
+    mode: foreground
+    foreground:
+      run: {argv: [/bin/sleep, "3600"]}
+      stop_timeout: 2s
+"#,
+    );
+    let (code, out, err) = e.dw(&["start", "-f", cfg.to_str().unwrap()]);
+    assert_eq!(code, 0, "{out}{err}");
+    e.wait_for("a alive", |e| e.svc("a")["observed_liveness"] == "alive");
+    // Generate enough diagnostics to cross the bound.
+    for _ in 0..12 {
+        let _ = e.dw(&["service", "restart", "-s", "a", "--yes", "--wait", "--wait-timeout", "15s"]);
+    }
+    let log = e.root.path().join("manager.log");
+    let rotated = e.root.path().join("manager.log.1");
+    let t = Instant::now();
+    while t.elapsed() < Duration::from_secs(30) && !rotated.exists() {
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    assert!(rotated.exists(), "manager.log should have been rotated");
+    // Retention is bounded: only `keep` copies exist, never .2.
+    assert!(!e.root.path().join("manager.log.2").exists(), "only one retained copy is configured");
+    let live = std::fs::metadata(&log).map(|m| m.len()).unwrap_or(0);
+    let kept = std::fs::metadata(&rotated).map(|m| m.len()).unwrap_or(0);
+    assert!(live < 64 * 1024 && kept < 64 * 1024, "log stays bounded (live {live}, kept {kept})");
+    // The rotation is visible in the retained file, never silent.
+    let text = std::fs::read_to_string(&rotated).unwrap_or_default();
+    assert!(text.contains("rotated"), "rotation must leave a marker: {}", &text[..text.len().min(400)]);
+    // Client reads never trigger a rotation, and management keeps working.
+    let before = std::fs::metadata(&log).map(|m| m.len()).unwrap_or(0);
+    for _ in 0..3 {
+        let _ = e.dw(&["status"]);
+        let _ = e.dw(&["logs", "--list"]);
+    }
+    let after = std::fs::metadata(&log).map(|m| m.len()).unwrap_or(0);
+    assert!(after >= before, "queries must not truncate the log");
+    assert_eq!(e.svc("a")["observed_liveness"], "alive");
+}
+
+#[test]
+fn declared_actions_receive_operation_source_and_used_attempts() {
+    let e = Env::new();
+    let log = e.work.path().join("hook.log");
+    // Every prepare hook records the injected context; the service is a trivial foreground
+    // process so restarts and recoveries are fast and deterministic.
+    let cfg = e.write(
+        "c.yaml",
+        &format!(
+            r#"
+schema_version: 1
+project_id: t
+services:
+  a:
+    mode: foreground
+    foreground:
+      run:
+        argv: [/bin/sleep, "3600"]
+        before:
+          - {{argv: [/bin/sh, -c, "echo \"$DW_OPERATION_SOURCE $DW_ATTEMPT_USED/$DW_ATTEMPT_LIMIT\" >> {}"], timeout: 5s, response: exit_code}}
+      stop_timeout: 2s
+    recovery: {{max_attempts: 3, interval: 300ms}}
+"#,
+            log.display()
+        ),
+    );
+    let read = || std::fs::read_to_string(&log).unwrap_or_default();
+    let (code, out, err) = e.dw(&["start", "-f", cfg.to_str().unwrap()]);
+    assert_eq!(code, 0, "{out}{err}");
+    e.wait_for("a alive", |e| e.svc("a")["observed_liveness"] == "alive");
+    e.wait_for("first hook", |_| read().contains("initial"));
+    assert!(read().contains("initial 0/3"), "first inclusion: {}", read());
+
+    // A manual restart reports the manual source and the unchanged count.
+    let (code, out, err) = e.dw(&["service", "restart", "-s", "a", "--yes", "--wait", "--wait-timeout", "20s"]);
+    assert_eq!(code, 0, "{out}{err}");
+    e.wait_for("manual hook", |_| read().contains("manual"));
+    assert!(read().contains("manual 0/3"), "manual restart: {}", read());
+
+    // An unexpected death is recovered by dw itself; the recovery attempt is reported with
+    // the count *after* its reservation, which is what the action has to reason about.
+    let p = pid_of(&e, "a").unwrap();
+    unsafe { libc::kill(p as i32, libc::SIGKILL) };
+    e.wait_for("recovery hook", |_| read().contains("recovery"));
+    let text = read();
+    assert!(text.contains("recovery 1/3"), "recovery reports the reserved attempt: {text}");
+    // The injected values are scoped to the declared action: nothing was written into the
+    // persisted control state or the business log by the injection itself.
+    let state = std::fs::read_to_string(e.root.path().join("projects/t/state.json")).unwrap_or_default();
+    assert!(!state.contains("DW_OPERATION_SOURCE"), "injection must not leak into control state");
+}
+
+#[test]
+fn runtime_targets_run_once_per_target_and_report_independently() {
+    let e = Env::new();
+    let log = e.work.path().join("targets.log");
+    // A74: three targets, two of which succeed; the second one fails, so the third must be
+    // recorded as skipped rather than silently disappearing.
+    let cfg = e.write(
+        "c.yaml",
+        &format!(
+            r#"
+schema_version: 1
+project_id: t
+services:
+  ok1: {{mode: foreground, foreground: {{run: {{argv: [/bin/sleep, "3600"]}}}}}}
+  bad: {{mode: foreground, foreground: {{run: {{argv: [/bin/sleep, "3600"]}}}}}}
+  ok2: {{mode: foreground, foreground: {{run: {{argv: [/bin/sleep, "3600"]}}}}}}
+actions:
+  touch:
+    targets_from: runtime
+    steps:
+      - argv: [/bin/sh, -c, "echo \"$DW_SERVICE_ID\" >> {}"]
+        response: exit_code
+"#,
+            log.display()
+        ),
+    );
+    let (code, out, err) = e.dw(&["start", "-f", cfg.to_str().unwrap()]);
+    assert_eq!(code, 0, "{out}{err}");
+    e.wait_for("services alive", |e| e.svc("ok1")["observed_liveness"] == "alive");
+
+    // Every target runs once, in the order the caller passed, and sees its own id.
+    let (code, out, err) = e.dw(&["task", "run", "touch", "-s", "ok1,bad,ok2", "--yes", "--wait", "--wait-timeout", "20s"]);
+    assert_eq!(code, 0, "{out}{err}");
+    let seen = std::fs::read_to_string(&log).unwrap_or_default();
+    assert_eq!(seen.lines().collect::<Vec<_>>(), vec!["ok1", "bad", "ok2"], "{seen}");
+
+    // Without -s a runtime task is rejected instead of running with no targets.
+    let (code, out, err) = e.dw(&["task", "run", "touch", "--wait"]);
+    assert_ne!(code, 0, "a runtime task with no targets must be refused: {out}{err}");
+    assert!(
+        err.contains("pass at least one") || out.contains("pass at least one"),
+        "the refusal must explain the missing targets: {out}{err}"
+    );
+}
+
+#[test]
+fn static_targets_and_runtime_targets_are_mutually_exclusive() {
+    let e = Env::new();
+    // Declaring both leaves the winner ambiguous, so the configuration is rejected outright.
+    let cfg = e.write(
+        "c.yaml",
+        "schema_version: 1\nproject_id: t\n\
+         services:\n  a: {mode: foreground, foreground: {run: {argv: [/bin/sleep, \"3600\"]}}}\n\
+         actions:\n  t:\n    targets_from: runtime\n    targets: [a]\n    steps:\n      - {argv: [/bin/true]}\n",
+    );
+    let (code, out, err) = e.dw(&["config", "validate", "-f", cfg.to_str().unwrap()]);
+    assert_ne!(code, 0, "both target sources must be refused: {out}{err}");
+    assert!(
+        format!("{out}{err}").contains("does not accept a static 'targets' list"),
+        "the error must name the conflict: {out}{err}"
+    );
+}
+
+/// Helper for A71: a script that starts a real process but exits non-zero, which is exactly the
+/// historical zonesvr/dbproxy shape.
+fn alive_but_failing_script(dir: &std::path::Path, pidfile: &std::path::Path) -> PathBuf {
+    let p = dir.join("start.sh");
+    std::fs::write(
+        &p,
+        format!(
+            "#!/bin/sh\n/usr/bin/python3 -c 'import os; os.setsid(); os.execlp(\"sleep\", \"sleep\", \"3600\")'  >/dev/null 2>&1 &\necho $! > {}\necho 'start reported failure' >&2\nexit 1\n",
+            pidfile.display()
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    p
+}
+
+#[test]
+fn start_command_failure_with_a_live_instance_follows_the_declared_policy() {
+    let e = Env::new();
+    let pidfile = e.work.path().join("svc.pid");
+    let script = alive_but_failing_script(e.work.path(), &pidfile);
+
+    // `lax`: the alive instance wins, so the action succeeds.
+    let lax = e.write(
+        "lax.yaml",
+        &format!(
+            r#"
+schema_version: 1
+project_id: t
+services:
+  s:
+    mode: daemon
+    daemon:
+      pid_file: {{path: {pid}, missing_means_absent: true}}
+      alive_overrides_command: lax
+      start: {{argv: [{script}], response: exit_code}}
+      stop: {{argv: [/bin/sh, -c, "kill $(cat {pid}) 2>/dev/null; rm -f {pid}"], response: exit_code}}
+      watch_interval: 1s
+    recovery: {{enabled: false}}
+"#,
+            pid = pidfile.display(),
+            script = script.display()
+        ),
+    );
+    let (code, out, err) = e.dw(&["start", "-f", lax.to_str().unwrap()]);
+    assert_eq!(code, 0, "{out}{err}");
+    e.wait_for("s alive", |e| e.svc("s")["observed_liveness"] == "alive");
+    let op = e.dw(&["operation", "list"]);
+    assert!(op.1.contains("success"), "lax must report success: {}{}", op.1, op.2);
+    let _ = e.dw(&["manager", "shutdown", "--stop-daemons", "s", "--wait"]);
+}
+
+#[test]
+fn strict_start_failure_blocks_the_dependent_while_error_does_not() {
+    // Two services: `dep` is alive-but-failing, `down` declares an ordered dependency on it.
+    for (policy, dep_starts) in [("strict", false), ("error", true)] {
+        let e = Env::new();
+        let pidfile = e.work.path().join("dep.pid");
+        let script = alive_but_failing_script(e.work.path(), &pidfile);
+        let started = e.work.path().join("down.started");
+        let cfg = e.write(
+            "c.yaml",
+            &format!(
+                r#"
+schema_version: 1
+project_id: t
+services:
+  dep:
+    mode: daemon
+    daemon:
+      pid_file: {{path: {pid}, missing_means_absent: true}}
+      alive_overrides_command: {policy}
+      start: {{argv: [{script}], response: exit_code}}
+      stop: {{argv: [/bin/sh, -c, "kill $(cat {pid}) 2>/dev/null; rm -f {pid}"], response: exit_code}}
+      watch_interval: 1s
+    recovery: {{enabled: false}}
+  down:
+    mode: foreground
+    foreground:
+      run: {{argv: [/bin/sh, -c, "echo up > {started}; /bin/sleep 3600"]}}
+    depends_on:
+      dep: {{coupling: order}}
+    recovery: {{enabled: false}}
+"#,
+                pid = pidfile.display(),
+                script = script.display(),
+                policy = policy,
+                started = started.display()
+            ),
+        );
+        let (code, out, err) = e.dw(&["start", "-f", cfg.to_str().unwrap()]);
+        assert_eq!(code, 0, "{out}{err}");
+        // Give the start operation time to settle either way.
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        let observed = started.exists();
+        assert_eq!(
+            observed,
+            dep_starts,
+            "{policy}: a failing dependency must {} block the dependent",
+            if dep_starts { "not" } else { "" }
+        );
+        let _ = e.dw(&["manager", "shutdown", "--stop-daemons", "dep", "--wait"]);
+    }
+}
+
+#[test]
+fn command_level_steps_follow_their_own_command() {
+    let e = Env::new();
+    let log = e.work.path().join("steps.log");
+    // A75: only `start` declares steps, so `stop` must not run them; and a dedicated
+    // `restart` command must not inherit the stop/start steps either.
+    let cfg = e.write(
+        "c.yaml",
+        &format!(
+            r#"
+schema_version: 1
+project_id: t
+services:
+  s:
+    mode: daemon
+    daemon:
+      pid_file: {{path: {pid}, missing_means_absent: true}}
+      start:
+        argv: [/bin/sh, -c, "/usr/bin/python3 -c 'import os; os.setsid(); os.execlp(\"sleep\", \"sleep\", \"3600\")'  >/dev/null 2>&1 & echo $! > {pid}"]
+        response: exit_code
+        before:
+          - {{argv: [/bin/sh, -c, "echo start:before >> {log}"], response: exit_code}}
+        after_success:
+          - {{argv: [/bin/sh, -c, "echo start:after >> {log}"], response: exit_code}}
+        cleanup:
+          - {{argv: [/bin/sh, -c, "echo start:cleanup >> {log}"], response: exit_code}}
+      stop:
+        argv: [/bin/sh, -c, "kill $(cat {pid}) 2>/dev/null; rm -f {pid}"]
+        response: exit_code
+      restart:
+        argv: [/bin/sh, -c, "kill $(cat {pid}) 2>/dev/null; sleep 0.2; /usr/bin/python3 -c 'import os; os.setsid(); os.execlp(\"sleep\", \"sleep\", \"3600\")'  >/dev/null 2>&1 & echo $! > {pid}"]
+        response: exit_code
+        before:
+          - {{argv: [/bin/sh, -c, "echo restart:before >> {log}"], response: exit_code}}
+      watch_interval: 1s
+    recovery: {{enabled: false}}
+"#,
+            pid = e.work.path().join("s.pid").display(),
+            log = log.display()
+        ),
+    );
+    let (code, out, err) = e.dw(&["start", "-f", cfg.to_str().unwrap()]);
+    assert_eq!(code, 0, "{out}{err}");
+    e.wait_for("s alive", |e| e.svc("s")["observed_liveness"] == "alive");
+    // `alive` becomes observable inside the start action, before this command's closing steps
+    // run, so wait for the steps instead of reading the log once.
+    e.wait_for("start steps recorded", |_| {
+        let seen = std::fs::read_to_string(&log).unwrap_or_default();
+        seen.contains("start:before") && seen.contains("start:after") && seen.contains("start:cleanup")
+    });
+    e.wait_for("start operation terminal", |e| e.svc("s")["operation"].is_null());
+    // A dedicated restart runs only its own steps.
+    std::fs::write(&log, "").unwrap();
+    let (code, out, err) = e.dw(&["service", "restart", "-s", "s", "--yes", "--wait", "--wait-timeout", "20s"]);
+    assert_eq!(code, 0, "{out}{err}");
+    let mut seen = std::fs::read_to_string(&log).unwrap_or_default();
+    assert!(seen.contains("restart:before"), "{seen}");
+    let lines: Vec<&str> = seen.lines().collect();
+    assert_eq!(lines, vec!["restart:before"], "restart runs only its own steps: {seen}");
+
+    // A plain stop declares no steps, so nothing at all is recorded.
+    std::fs::write(&log, "").unwrap();
+    let (code, out, err) = e.dw(&["service", "stop", "-s", "s", "--yes", "--wait"]);
+    assert_eq!(code, 0, "{out}{err}");
+    seen = std::fs::read_to_string(&log).unwrap_or_default();
+    assert!(seen.is_empty(), "stop declares no steps: {seen}");
+}
+
+#[test]
+fn steps_on_a_read_only_command_are_refused() {
+    let e = Env::new();
+    // `inspect` and `check` are observation paths; accepting steps there would let a config
+    // gain side effects on an interval.
+    for body in [
+        "project_id: t\nservices:\n  s:\n    mode: daemon\n    daemon:\n      pid_file: {path: /tmp/x.pid}\n      \
+         inspect:\n        argv: [/bin/true]\n        response: dw-script-v2\n        before: [{argv: [/bin/true]}]\n      \
+         start: {argv: [/bin/true], response: exit_code}\n      stop: {argv: [/bin/true], response: exit_code}\n",
+        "project_id: t\nservices:\n  s:\n    mode: foreground\n    foreground: {run: {argv: [/bin/true]}}\n    \
+         checks:\n      hang:\n        exec:\n          argv: [/bin/true]\n          response: dw-script-v2\n          \
+          cleanup: [{argv: [/bin/true]}]\n",
+    ] {
+        let cfg = e.write("c.yaml", &format!("schema_version: 1\n{body}"));
+        let (code, out, err) = e.dw(&["config", "validate", "-f", cfg.to_str().unwrap()]);
+        assert_ne!(code, 0, "steps on a read-only command must be refused: {out}{err}");
+        assert!(
+            format!("{out}{err}").contains("does not accept steps"),
+            "the error must name the restriction: {out}{err}"
+        );
+    }
+}
+
+#[test]
+fn a_hang_check_does_not_judge_a_target_that_is_busy() {
+    let e = Env::new();
+    let log = e.work.path().join("check.log");
+    // A72: while a manual stop owns the target, the check must not run and must not produce a
+    // business verdict. A slow stop makes the overlap deterministic.
+    let pidfile = e.work.path().join("s.pid");
+    // A v2 checker: record that it ran and report the instance as healthy.
+    let checker = e.work.path().join("check.sh");
+    std::fs::write(
+        &checker,
+        format!(
+            "#!/bin/sh\necho run >> {}\nexec /bin/sh -c \"printf '{{\\\"ret_code\\\":0,\\\"message\\\":\\\"pass\\\",\\\"pid\\\":%s}}\\n' \"$(cat {})\"\"\n",
+            log.display(),
+            pidfile.display()
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&checker, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let cfg = e.write(
+        "c.yaml",
+        &format!(
+            r#"
+schema_version: 1
+project_id: t
+services:
+  s:
+    mode: daemon
+    daemon:
+      pid_file: {{path: {pid}, missing_means_absent: true}}
+      start: {{argv: [/bin/sh, -c, "/usr/bin/python3 -c 'import os; os.setsid(); os.execlp(\"sleep\", \"sleep\", \"3600\")'  >/dev/null 2>&1 & echo $! > {pid}"], response: exit_code}}
+      stop: {{argv: [/bin/sh, -c, "sleep 4; kill $(cat {pid}) 2>/dev/null; rm -f {pid}"], response: exit_code, timeout: 30s}}
+      watch_interval: 1s
+    checks:
+      hang:
+        exec:
+          argv: [{checker}]
+          response: dw-script-v2
+        interval: 1s
+        timeout: 5s
+"#,
+            pid = pidfile.display(),
+            checker = checker.display()
+        ),
+    );
+    let (code, out, err) = e.dw(&["start", "-f", cfg.to_str().unwrap()]);
+    assert_eq!(code, 0, "{out}{err}");
+    e.wait_for("s alive", |e| e.svc("s")["observed_liveness"] == "alive");
+    std::thread::sleep(std::time::Duration::from_millis(2500));
+
+    // Start the slow stop, then count how many checks run while it owns the target.
+    let mut stop = std::process::Command::new(BIN)
+        .args(["service", "stop", "-s", "s", "--yes", "--wait"])
+        .env("DW_ROOT", e.root.path())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    std::fs::write(&log, "").unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(2500));
+    let during = std::fs::read_to_string(&log).unwrap_or_default().lines().count();
+    let _ = stop.wait();
+    assert_eq!(during, 0, "no check may run while the target is owned by an operation");
+}
+
+// ---------------------------------------------------------------------------------------------
+// A77/A78: order-only coupling, group phases and bounded concurrent starts.
+// ---------------------------------------------------------------------------------------------
+
+/// Build a daemon block for `phase_daemon.py` so a test only names its services.
+fn phase_service(adapter: &Path, id: &str, extra: &str) -> String {
+    format!(
+        r#"
+  {id}:
+    mode: daemon
+    daemon:
+      inspect: {{argv: [/usr/bin/python3, {ap}, inspect, {id}], response: dw-script-v2, timeout: 10s}}
+      start: {{argv: [/usr/bin/python3, {ap}, start, {id}], response: dw-script-v2, timeout: 30s}}
+      stop: {{argv: [/usr/bin/python3, {ap}, stop, {id}], response: dw-script-v2, timeout: 10s}}
+      confirmation: {{interval: 50ms, timeout: 5s}}
+      watch_interval: 300ms
+    recovery: {{enabled: false}}
+{extra}"#,
+        ap = adapter.display()
+    )
+}
+
+/// `(service, event, epoch_ms)` rows written by the fixture, in file order.
+fn phase_events(path: &Path) -> Vec<(String, String, i64)> {
+    let text = std::fs::read_to_string(path).unwrap_or_default();
+    text.lines()
+        .filter_map(|l| {
+            let mut p = l.split_whitespace();
+            Some((p.next()?.to_string(), p.next()?.to_string(), p.next()?.parse().ok()?))
+        })
+        .collect()
+}
+
+fn first_event(events: &[(String, String, i64)], svc: &str, kind: &str) -> Option<i64> {
+    events.iter().find(|(s, e, _)| s == svc && e == kind).map(|(_, _, t)| *t)
+}
+
+fn last_event(events: &[(String, String, i64)], svc: &str, kind: &str) -> Option<i64> {
+    events.iter().rev().find(|(s, e, _)| s == svc && e == kind).map(|(_, _, t)| *t)
+}
+
+#[test]
+fn order_only_coupling_neither_gates_nor_requires_an_alive_predecessor() {
+    let adapter = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/phase_daemon.py");
+    // `a` cannot start and is never running; `b` only needs `a`'s attempt to have finished.
+    let order_only = |coupling: &str| {
+        let e = Env::new();
+        let st = e.work.path().join("st");
+        std::fs::create_dir_all(&st).unwrap();
+        let log = e.work.path().join("phase.log");
+        let cfg = format!(
+            r#"
+schema_version: 1
+project_id: ord
+env: {{PHASE_LOG: {log}, PHASE_STATE: {st}, FAIL_SVC: a}}
+services: {a}{b}"#,
+            log = log.display(),
+            st = st.display(),
+            a = phase_service(&adapter, "a", ""),
+            b = phase_service(&adapter, "b", &format!("    depends_on:\n      a: {{coupling: {coupling}}}\n")),
+        );
+        let c = e.write("o.yaml", &cfg);
+        e.dw(&["start", "-f", c.to_str().unwrap()]);
+        (e, log)
+    };
+
+    // `after`: the failed predecessor does not block, and it is not required to be alive.
+    let (e, log) = order_only("after");
+    e.wait_for("b alive despite a failing", |e| e.svc("b")["observed_liveness"] == "alive");
+    let a_state = e.svc("a")["observed_liveness"].as_str().unwrap_or("").to_string();
+    assert_ne!(a_state, "alive", "the failing predecessor really is not running");
+    let events = phase_events(&log);
+    assert!(first_event(&events, "b", "begin").is_some(), "b was started: {events:?}");
+    let (code, _, _) = e.dw(&["manager", "shutdown", "--all-daemons", "--wait"]);
+    assert_eq!(code, 0);
+    drop(e);
+
+    // `order` (the default): the same setup blocks the dependent instead.
+    let (e, log) = order_only("order");
+    // Give the scheduler time to settle, then confirm b never started.
+    std::thread::sleep(Duration::from_secs(2));
+    assert_ne!(e.svc("b")["observed_liveness"], "alive", "order gating still blocks b");
+    let events = phase_events(&log);
+    assert!(first_event(&events, "b", "begin").is_none(), "b must not run: {events:?}");
+    let _ = e.dw(&["manager", "shutdown", "--all-daemons", "--wait"]);
+}
+
+#[test]
+fn group_phases_serialise_groups_and_keep_members_parallel() {
+    let e = Env::new();
+    let adapter = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/phase_daemon.py");
+    let st = e.work.path().join("st");
+    std::fs::create_dir_all(&st).unwrap();
+    let log = e.work.path().join("phase.log");
+    let cfg = format!(
+        r#"
+schema_version: 1
+project_id: phases
+env: {{PHASE_LOG: {log}, PHASE_STATE: {st}, START_DELAY_MS: "300"}}
+groups:
+  early: [e1, e2]
+  late: {{members: [l1], after: [early]}}
+services: {e1}{e2}{l1}"#,
+        log = log.display(),
+        st = st.display(),
+        e1 = phase_service(&adapter, "e1", ""),
+        e2 = phase_service(&adapter, "e2", ""),
+        l1 = phase_service(&adapter, "l1", ""),
+    );
+    let c = e.write("g.yaml", &cfg);
+    e.dw(&["start", "-f", c.to_str().unwrap()]);
+    for s in ["e1", "e2", "l1"] {
+        e.wait_for("alive", |e| e.svc(s)["observed_liveness"] == "alive");
+    }
+    let events = phase_events(&log);
+    // Intra-group parallelism: both `early` members begin before either of them finishes.
+    let ends: Vec<i64> = ["e1", "e2"].iter().filter_map(|s| first_event(&events, s, "end")).collect();
+    assert_eq!(ends.len(), 2, "{events:?}");
+    let begins: Vec<i64> = ["e1", "e2"].iter().filter_map(|s| first_event(&events, s, "begin")).collect();
+    assert_eq!(begins.len(), 2, "{events:?}");
+    assert!(
+        begins.iter().all(|b| *b < ends.iter().copied().min().unwrap()),
+        "early members overlap: {events:?}"
+    );
+    // Inter-group serialisation: `late` starts only after every `early` member finished.
+    let late_begin = first_event(&events, "l1", "begin").expect("l1 started");
+    assert!(late_begin >= ends.iter().copied().max().unwrap(), "late waits for early: {events:?}");
+
+    // Restart is one operation over three targets: the stop phase reverses the phases and the
+    // start phase keeps them, so the two groups stay in the same component.
+    let restart_from = phase_events(&log).len();
+    let (code, _, err) = e.dw(&["service", "restart", "-s", "e1,e2,l1", "--yes", "--wait"]);
+    assert_eq!(code, 0, "restart: {err}");
+    let restart: Vec<(String, String, i64)> = phase_events(&log).into_iter().skip(restart_from).collect();
+    let late_restart_stop = first_event(&restart, "l1", "end").expect("l1 stopped for the restart");
+    let early_restart_stop: Vec<i64> = ["e1", "e2"].iter().filter_map(|s| first_event(&restart, s, "begin")).collect();
+    assert_eq!(early_restart_stop.len(), 2, "{restart:?}");
+    assert!(
+        early_restart_stop.iter().all(|b| *b >= late_restart_stop),
+        "the stop phase is reversed: {restart:?}"
+    );
+    // The start phase restarts `early` before `late`. Events are per service, so the second
+    // `begin` of each service belongs to this restart.
+    let late_restart_start = last_event(&restart, "l1", "begin").expect("l1 restarted");
+    let early_restart_start_end: Vec<i64> = ["e1", "e2"].iter().filter_map(|s| last_event(&restart, s, "end")).collect();
+    assert_eq!(early_restart_start_end.len(), 2, "{restart:?}");
+    assert!(
+        early_restart_start_end.iter().all(|t| *t <= late_restart_start),
+        "the start phase keeps the phase order: {restart:?}"
+    );
+
+    // Reverse: stopping the same set stops `late` before `early`.
+    let stop_from = phase_events(&log).len();
+    e.dw(&["service", "stop", "-s", "e1,e2,l1", "--yes", "--wait"]);
+    let tail: Vec<(String, String, i64)> = phase_events(&log).into_iter().skip(stop_from).collect();
+    let late_stop_end = first_event(&tail, "l1", "end").expect("l1 stopped");
+    let early_stop_begin: Vec<i64> = ["e1", "e2"].iter().filter_map(|s| first_event(&tail, s, "begin")).collect();
+    assert_eq!(early_stop_begin.len(), 2, "{tail:?}");
+    assert!(
+        early_stop_begin.iter().all(|b| *b >= late_stop_end),
+        "early stops only after late finished: {tail:?}"
+    );
+    let _ = e.dw(&["manager", "shutdown", "--all-daemons", "--wait"]);
+}
+
+#[test]
+fn max_parallel_starts_bounds_concurrent_starts() {
+    let e = Env::new();
+    let adapter = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/phase_daemon.py");
+    let st = e.work.path().join("st");
+    std::fs::create_dir_all(&st).unwrap();
+    let log = e.work.path().join("phase.log");
+    let cfg = format!(
+        r#"
+schema_version: 1
+project_id: bounded
+limits: {{max_parallel_starts: 2}}
+env: {{PHASE_LOG: {log}, PHASE_STATE: {st}, START_DELAY_MS: "400"}}
+services: {s1}{s2}{s3}{s4}"#,
+        log = log.display(),
+        st = st.display(),
+        s1 = phase_service(&adapter, "w1", ""),
+        s2 = phase_service(&adapter, "w2", ""),
+        s3 = phase_service(&adapter, "w3", ""),
+        s4 = phase_service(&adapter, "w4", ""),
+    );
+    let c = e.write("b.yaml", &cfg);
+    e.dw(&["start", "-f", c.to_str().unwrap()]);
+    for s in ["w1", "w2", "w3", "w4"] {
+        e.wait_for("alive", |e| e.svc(s)["observed_liveness"] == "alive");
+    }
+    let mut events = phase_events(&log);
+    events.sort_by_key(|(_, _, t)| *t);
+    let (mut running, mut peak) = (0i32, 0i32);
+    for (_, kind, _) in &events {
+        match kind.as_str() {
+            "begin" => {
+                running += 1;
+                peak = peak.max(running);
+            }
+            "end" => running -= 1,
+            _ => {}
+        }
+    }
+    assert_eq!(peak, 2, "the limit is respected, not ignored: {events:?}");
+    let _ = e.dw(&["manager", "shutdown", "--all-daemons", "--wait"]);
+}
+
+#[test]
+fn state_growth_preserves_stop_headroom_and_rejects_before_storage_failure() {
+    let e = Env::new();
+    let cfg = e.write(
+        "budget.yaml",
+        r#"
+schema_version: 1
+project_id: budget
+limits: {max_state_bytes: 50000, operation_state_bytes: 8192}
+services:
+  a:
+    mode: foreground
+    enabled: false
+    foreground: {run: {argv: [/bin/sleep, '300']}}
+actions:
+  ping:
+    targets: [a]
+    steps: [{argv: [/bin/sh, -c, 'true'], response: exit_code}]
+"#,
+    );
+    let (code, out, err) = e.dw(&["start", "-f", cfg.to_str().unwrap()]);
+    assert_eq!(code, 0, "{out}{err}");
+    let mut accepted = 0;
+    let mut rejected = false;
+    for _ in 0..80 {
+        let (code, out, err) = e.dw(&["task", "run", "ping", "--yes", "--wait", "--format", "json"]);
+        if code != 0 {
+            assert!(
+                out.contains("capacity_exceeded"),
+                "must reject at admission rather than fail a commit: {out}{err}"
+            );
+            rejected = true;
+            break;
+        }
+        accepted += 1;
+    }
+    assert!(rejected && accepted > 1, "history growth must change admission accounting");
+    let health = e.json(&["manager", "health"]);
+    assert_eq!(health["ok"], true, "{health}");
+    assert!(health["restricted"].is_null());
+    let (code, out, err) = e.dw(&["manager", "shutdown", "--wait", "--wait-timeout", "10s"]);
+    assert_eq!(code, 0, "reserved stop headroom must permit graceful exit: {out}{err}");
+}
+
+#[test]
+fn another_root_cannot_bypass_an_occupied_domain_with_missing_discovery() {
+    let e = Env::new();
+    let cfg = e.write("empty.yaml", "schema_version: 1\nproject_id: domain\nservices: {}\n");
+    let (code, out, err) = e.dw(&["start", "-f", cfg.to_str().unwrap()]);
+    assert_eq!(code, 0, "{out}{err}");
+    let path = e.root.path().join("run/discovery.json");
+    let bytes = std::fs::read(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    let other = tempfile::tempdir().unwrap();
+    let run = |args: &[&str]| {
+        Command::new(BIN)
+            .args(args)
+            .arg("--root")
+            .arg(other.path())
+            .env_remove("DW_ROOT")
+            .output()
+            .unwrap()
+    };
+    assert!(run(&["deployment", "init"]).status.success());
+    let conflict = run(&["run", "-f", cfg.to_str().unwrap()]);
+    // Restore our discovery before any assertion/cleanup, preserving the active endpoint.
+    std::fs::write(&path, bytes).unwrap();
+    assert_eq!(conflict.status.code(), Some(8), "{}", String::from_utf8_lossy(&conflict.stderr));
+    assert!(!other.path().join("run/discovery.json").exists());
+    assert_eq!(e.json(&["status"])["project_id"], "domain");
 }

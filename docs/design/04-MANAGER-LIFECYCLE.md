@@ -1,10 +1,10 @@
 # dw 驻留管理器生命周期模块设计
 
-版本：0.2
+版本：0.3
 
-日期：2026-12-04
+日期：2026-12-08
 
-基线：[PRD 1.3](/Users/zhouyuan/Develop/github/deamon-watch/docs/PRD.md)、[总体技术设计 v0.5](/Users/zhouyuan/Develop/github/deamon-watch/docs/TECHNICAL-DESIGN.md)、[业务脚本协议](/Users/zhouyuan/Develop/github/deamon-watch/docs/SCRIPT-PROTOCOL.md)
+基线：[PRD 1.6](../PRD.md)、[总体技术设计 v0.8](../TECHNICAL-DESIGN.md)、[业务脚本协议](../SCRIPT-PROTOCOL.md)
 
 状态：模块设计，未进入实现
 
@@ -23,35 +23,35 @@
 | Supervisor | 内部任务登记、失效分类、关键健康和最终 join | 只在完成必要收尾后关闭根运行时 |
 | StartupWaiter | `start` 启动父命令的有界握手等待 | 只读取启动结果，不作为 manager 的生命维持者；`run` 不创建此类后台父子关系 |
 | ConfigHandoffExecutor | detached 模式下已登记的有限后继启动执行者 | 固定候选、nonce、旧 run/exit、期限及脱敏回执；没有业务管理权 |
-| ExecHandoff | foreground 模式下 bootstrap 持有的同进程交接上下文 | 旧运行收尾后携两把锁替换自身，不产生第二个 manager |
+| ExecHandoff | foreground 模式下 bootstrap 持有的同进程交接上下文 | 旧运行收尾后携三把锁替换自身，不产生第二个 manager |
 
 | 契约 | 输入/结果 | 边界 |
 |---|---|---|
 | StartManager | 项目、显式配置/候选、启动 nonce → 启动握手、已有实例或分类失败 | `start` 后台派生；仅同项目且同有效配置可返回已有实例；查询不隐式启动 |
 | RunManager | 项目、显式配置/候选 → 当前进程的前台运行 | 已有任意 manager 则非零退出；不返回成功后假称正在托管 |
 | ReconcileRun | 校验状态及旧运行记录 → 按目标核实清单 | 不把旧状态中的 alive 当当前事实 |
-| BeginExit | 明确选定后台、全部受管前台及来源 → ExitOperation | 普通局部服务停止不能隐式变成 manager 退出 |
+| BeginExit | 明确选定后台（稳定 ID、已配置分组或“全部后台服务”）、全部受管前台及来源 → 解析并冻结的 ExitOperation | 普通局部服务停止不能隐式变成 manager 退出；未知 ID、未知分组、空分组或与当前纳入范围不一致直接拒绝，不降级为全部后台，不从运行进程反推成员 |
 | ExitProgress | 每目标停止/清理结果及持久 CommitAck | 停止失败保持入口可用，不清空人工控制 |
 | PublishExitReceipt | 已提交退出记录 → 原子发布回执 | 发布失败不能按正常退出关闭入口 |
 | BeginHandoff | DurableRef + 旧退出/nonce/启动模式 → 有限执行者或 ExecHandoff | 保留当前启动模式；与提交 CLI 生命周期无关 |
 
-持久化接口统一为 CommitCandidate(mutation_seq, expected_revision, commit_id, 完整候选) → CommitAck / CommitRejected / CommitUnknown。领域阶段只在对应提交被确认后继续；文件替换方式由 [本地状态模块](/Users/zhouyuan/Develop/github/deamon-watch/docs/design/03-LOCAL-STATE.md) 定义。
+持久化接口统一为 CommitCandidate(mutation_seq, expected_revision, commit_id, 完整候选) → CommitAck / CommitRejected / CommitUnknown。领域阶段只在对应提交被确认后继续；文件替换方式由 [本地状态模块](03-LOCAL-STATE.md) 定义。
 
 ## 2. 唯一管理权、发现与资源认领
 
 部署级锁位于固定系统/容器目录 `deployment_root/manager.lock`：Linux/容器的根目录为 `/var/lib/deamon-watch`，macOS 为 `/Library/Application Support/deamon-watch`。路径不由 YAML、用户 HOME、cwd、project_id 或 `state_dir` 决定；部署安装时准备目录、锁文件及运行身份权限。没有权限时明确失败，不能回退到用户私有锁或临时目录。宿主本机和各独立容器具有各自部署域；不将宿主所有容器合为一个实例配额，也不把同一容器的不同用户视为独立部署域。
 
-启动顺序固定为验证入口与权限 → 取得 DeploymentLease → 核实部署发现记录 → 取得 ProjectLease → 校验固定 store_id 和权威状态位置 → 接续。除解析和读取用于分类的信息外，拿到两把锁前不得写控制状态、发布 manager 入口、核实并接管业务或派发脚本。改变项目、配置、状态目录或用户均不能绕过 DeploymentLease；项目目录迁移仍须显式完成，不能初始化另一份状态后接管同一项目。
+启动顺序固定为验证入口与权限 → 取得 DeploymentLease → 核实部署发现记录 → 取得 ProjectLease → 校验固定 store_id 和权威状态位置 → 接续。除解析和读取用于分类的信息外，拿到三把锁前不得写控制状态、发布 manager 入口、核实并接管业务或派发脚本。改变项目、配置、状态目录或用户均不能绕过 DeploymentLease；项目目录迁移仍须显式完成，不能初始化另一份状态后接管同一项目。
 
 | 机制 | 规则 |
 |---|---|
 | manager.lock | 部署域内固定 inode，排他持有；正常退出和崩溃均不删除文件，不能通过替换 inode 解锁 |
 | project.lock | 位于稳定状态目录，次于部署锁取得；与 manager.lock 一样不替换、不随 socket 清理 |
-| 锁 FD | 默认 CLOEXEC；业务、脚本、工具、gate runner、CLI/TUI 和有限 helper 均不继承；仅 §7 的同进程受控 exec 特许传递两把锁 |
+| 锁 FD | 默认 CLOEXEC；业务、脚本、工具、gate runner、CLI/TUI 和有限 helper 均不继承；仅 §7 的同进程受控 exec 特许传递三把锁 |
 | 部署发现记录 | 保存 deployment/project/store/run/socket/启动模式/版本/配置身份/诊断位置，客户端连接后再核实；不是存活或授权证据 |
 | 运行 socket | 只有同时确认锁、路径归属及旧实例失效后才能清理残留；权限错误不解释为过期 |
 | resource_key 认领 | 变更前排他认领，已知同一实例不被两个项目控制；注册记录只协调归属，不保存另一份控制状态 |
-| 资源锁顺序 | DeploymentLease → ProjectLease → 稳定排序的必要资源认领；注册临界区内不等待脚本、进程或客户端 |
+| 资源锁顺序 | DeploymentLease → RootLease → ProjectLease → 稳定排序的必要资源认领；注册临界区内不等待脚本、进程或客户端 |
 
 部署锁约束 dw manager，不代表外部 watchdog 已停止，也不能自动发现所有黑盒脚本背后的重叠。显式 resource_key 与已知实例冲突时拒绝控制；接入者仍需停用其他恢复器和确认遗留任务。业务归属仍依赖协议及 OS 身份，不通过全局扫描推断。gate runner、有限 helper 和客户端只是明确登记的其他角色，不能借此运行第二个管理循环。
 
@@ -76,7 +76,7 @@ reconciling 可以与 serving 部分重叠：完成基础装配和可靠初始�
 
 ### 3.1 `start`：后台启动
 
-启动父命令派生同一 manager run 核心，记录 `launch_mode=detached`，分离会话、终端与标准流，使用独立诊断路径和握手通道。父命令不先持锁再将锁交给任意子进程；实际驻留者按 §2 获得两把锁。握手包含 deployment_id、project_id、store_id、run_id、startup_nonce、manager 出生身份、配置摘要、启动模式、协议范围、控制入口及初始状态模式，父命令逐项核对后才返回。
+启动父命令派生同一 manager run 核心，记录 `launch_mode=detached`，分离会话、终端与标准流，使用独立诊断路径和握手通道。父命令不先持锁再将锁交给任意子进程；实际驻留者按 §2 获得三把锁。握手包含 deployment_id、project_id、store_id、run_id、startup_nonce、manager 出生身份、配置摘要、启动模式、协议范围、控制入口及初始状态模式，父命令逐项核对后才返回。
 
 父命令超时不代表 manager 未启动：继续提供原 nonce/诊断位置查询方式，不自动派生第二份；若已成为可连接的合法 manager，客户端可后续连接。启动命令返回后或启动终端关闭，manager 仍运行。
 
@@ -115,7 +115,7 @@ active、exit_failed 等是管理器阶段，不替代业务存活或任务清�
 2. 拒绝新的冲突变更并停止新的自动恢复。已有动作是否越过执行边界分别处理；只能撤销未放行步骤，已经执行的工作核实真实结果。
 3. 冲突维护/工具任务先取消推进并完成必要清理；不与业务停止竞争同一目标。无关组的收尾可以并行，前端会话结束不作为业务停止依据。
 4. 停止遵守声明的逆依赖顺序、普通失败后强停、当前强组失败中止规则；独立组继续。每个前台确认停止时即提交其结果和计划资格，不等待所有目标成功。
-5. 所有必要服务、工具和任务满足完成条件后，提交清理完成状态并按终结方式发布对应回执，再有界排空等待者、关闭入口。普通 shutdown 和 detached 交接发布 ExitReceipt，最终结束 OS 进程并释放两把锁；foreground 配置交接发布独立的 ExecHandoffPrepared，按 §7 保持两把锁并受控替换，不发布表示进程退出路径的 ExitReceipt。
+5. 所有必要服务、工具和任务满足完成条件后，提交清理完成状态并按终结方式发布对应回执，再有界排空等待者、关闭入口。普通 shutdown 和 detached 交接发布 ExitReceipt，最终结束 OS 进程并释放三把锁；foreground 配置交接发布独立的 ExecHandoffPrepared，按 §7 保持三把锁并受控替换，不发布表示进程退出路径的 ExitReceipt。
 
 exit_failed 保留逐目标成功/失败/未执行结果和对应抑制，不自动拉起已停前台。用户可以处理失败后重试退出，或明确恢复管理；后者只解除本次退出的控制来源，不清除其他人工意图、任务暂停及实际 SafetyBlock。重复部署终止请求关联当前退出，不隐含授权跳过强停失败或无限延长总时限。
 
@@ -144,7 +144,7 @@ exit_failed 保留逐目标成功/失败/未执行结果和对应抑制，不自
 
 ## 6. 新运行接续与放弃旧退出
 
-仅在取得唯一管理权或核验受控 exec 保留的两把锁、成功建立新的 ManagerRun 后执行接续。普通再次启动和受控替换分别记录来源；不以“PID 变了”代替 run 创建，也不因 exec 后 PID 相同复用旧 run。若旧退出无可靠成功终态，先将其标记 Abandoned；同一次状态提交解除 root_operation_id 指向该 ExitOperation 的控制抑制，并废止未派发的旧退出步骤。成功交接的旧退出按已完成处理，不伪装成 Abandoned。
+仅在取得唯一管理权或核验受控 exec 保留的三把锁、成功建立新的 ManagerRun 后执行接续。普通再次启动和受控替换分别记录来源；不以“PID 变了”代替 run 创建，也不因 exec 后 PID 相同复用旧 run。若旧退出无可靠成功终态，先将其标记 Abandoned；同一次状态提交解除 root_operation_id 指向该 ExitOperation 的控制抑制，并废止未派发的旧退出步骤。成功交接的旧退出按已完成处理，不伪装成 Abandoned。
 
 | 旧记录 | 新运行处理 |
 |---|---|
@@ -163,14 +163,14 @@ A 已停、B 强停失败的场景中，连接仍活着的旧 manager 不解除�
 
 ## 7. 配置应用的有限交接
 
-配置解析与候选冻结由 [配置模块](/Users/zhouyuan/Develop/github/deamon-watch/docs/design/05-CONFIGURATION.md) 完成；FrozenCandidate 绑定不可变有效配置、环境、摘要及来源，StageCandidate 将其持久暂存并返回 DurableRef。ConfigApplyOperation 再绑定该引用与已确认影响范围。本模块负责候选与旧退出、新运行之间的交接，不在重启期间重读可变 YAML。
+配置解析与候选冻结由 [配置模块](05-CONFIGURATION.md) 完成；FrozenCandidate 绑定不可变有效配置、环境、摘要及来源，StageCandidate 将其持久暂存并返回 DurableRef。ConfigApplyOperation 再绑定该引用与已确认影响范围。本模块负责候选与旧退出、新运行之间的交接，不在重启期间重读可变 YAML。
 
 | ConfigApply 阶段 | 推进所有者及条件 |
 |---|---|
 | staged | 旧 manager 已保存候选引用和应用操作，尚未停止业务 |
 | stopping_old | 旧 manager 按旧快照及真实旧范围执行 ExitOperation |
 | awaiting_handoff | 旧退出清理及交接凭据已持久；detached 有限执行者等旧进程结束，foreground 等运行时收尾后受控替换 |
-| starting_new | 后继取得两把锁或核验同进程继承的两把锁，以原凭据保存新逻辑运行 |
+| starting_new | 后继取得三把锁或核验同进程继承的三把锁，以原凭据保存新逻辑运行 |
 | applied | 新 run 已加载同一候选、关联原操作且可查询；业务计划启动结果另报 |
 | failed / incomplete | 旧退出失败、交接超时/失效、候选损坏或新运行失败；保留原身份与证据 |
 
@@ -208,12 +208,12 @@ sequenceDiagram
 2. 持久保存候选引用、原操作关联、退出清理结果、前台计划资格、`exec_replacement` 凭据与有限期限；取得全部关键 CommitAck 并发布准备回执。回执只证明可进入替换，不能提前标记 applied。
 3. 有界排空 API，关闭监听和普通连接，停止新业务/任务准入；显式 join 状态写入器、执行/输出监督任务、Tokio runtime 与专用线程。任何线程、写入或清理无法确认收尾时保持/恢复受限诊断，不能执行 exec。仅停止 runtime 不等于已结束阻塞线程。
 4. 同步 bootstrap 确认固定二进制、argv/env 和交接凭据，只为 DeploymentLease 和 ProjectLease 的既有 FD 暂时解除 CLOEXEC，调用平台最小替换端口。其他控制、状态、业务和工具 FD 均已关闭或 CLOEXEC；不 fork 出管理后继、不解锁重锁、不进行权限/cwd/stdio 的隐式切换。
-5. 后继内部入口先核实两把锁 FD 对应固定 inode、运行身份、原进程出生身份、候选和一次 nonce，再立即恢复 CLOEXEC；尚未完成校验不得创建线程或子进程。两把锁连续持有，后继不能按普通启动重新 open 同一锁并误报自己占用。
+5. 后继内部入口先核实三把锁 FD 对应固定 inode、运行身份、原进程出生身份、候选和一次 nonce，再立即恢复 CLOEXEC；尚未完成校验不得创建线程或子进程。三把锁连续持有，后继不能按普通启动重新 open 同一锁并误报自己占用。
 6. 校验持久交接记录，创建并提交新 ManagerRun 和原 apply 关联，再按接续门槛处理 daemon/前台计划启动。只有相同候选、原 nonce 和新 run 已可查询时，提交 applied 及交接完成回执；业务重启结果仍单独报告。
 
 从旧 run 创建的等待/事件全部按旧 run 归属，不能因 PID/出生身份相同污染新运行。旧 run 在成功替换后逻辑结束；客户端通过部署发现记录和新的 run_id 重连，按原 operation 查询，由服务端核验交接 nonce，普通客户端无需获得私有凭据。`dw manager shutdown --wait` 不使用此捷径，仍要求目标 OS 进程真正结束。
 
-exec 成功不运行 Rust 析构；Rust `CommandExt::exec` 的准备动作失败也可能改变进程状态，因此本设计采用预先冻结参数和最小平台替换端口，不依赖“返回错误后直接恢复完整运行时”。若替换调用返回错误，bootstrap 恢复两把锁的 CLOEXEC、保留准入栅栏与原操作身份、重建受限诊断入口并报告 exec 失败；已停前台不自动启动，不标记 applied。不可恢复的替换中断按异常结束核实，不能承诺原进程总能继续。Linux 的 exec/锁保持语义需与 macOS 同类能力分别验证。[Rust Unix CommandExt](https://doc.rust-lang.org/std/os/unix/process/trait.CommandExt.html)、[Linux execve](https://man7.org/linux/man-pages/man2/execve.2.html)、[Linux flock](https://man7.org/linux/man-pages/man2/flock.2.html)
+exec 成功不运行 Rust 析构；Rust `CommandExt::exec` 的准备动作失败也可能改变进程状态，因此本设计采用预先冻结参数和最小平台替换端口，不依赖“返回错误后直接恢复完整运行时”。若替换调用返回错误，bootstrap 恢复三把锁的 CLOEXEC、保留准入栅栏与原操作身份、重建受限诊断入口并报告 exec 失败；已停前台不自动启动，不标记 applied。不可恢复的替换中断按异常结束核实，不能承诺原进程总能继续。Linux 的 exec/锁保持语义需与 macOS 同类能力分别验证。[Rust Unix CommandExt](https://doc.rust-lang.org/std/os/unix/process/trait.CommandExt.html)、[Linux execve](https://man7.org/linux/man-pages/man2/execve.2.html)、[Linux flock](https://man7.org/linux/man-pages/man2/flock.2.html)
 
 ### 7.3 共同失败处理与范围
 
@@ -230,7 +230,7 @@ exec 成功不运行 Rust 析构；Rust `CommandExt::exec` 的准备动作失败
 | 检查/日志/终端组件 | 单独降级，显示未知/日志不可用/终端失步；不把组件故障等同业务死亡 |
 | 前端/普通连接 | 仅关闭该连接及输入租约，已受理任务和业务继续 |
 
-正常退出失败时，不取消根 supervisor 或关闭 API；任务级取消、工具结束、客户端断线和整个 runtime 关闭使用不同取消域。最终 join 不能靠 drop JoinSet 伪装成外部进程已清理，相关规则由 [执行模块](/Users/zhouyuan/Develop/github/deamon-watch/docs/design/02-EXECUTION-AND-ADAPTERS.md) 落实。
+正常退出失败时，不取消根 supervisor 或关闭 API；任务级取消、工具结束、客户端断线和整个 runtime 关闭使用不同取消域。最终 join 不能靠 drop JoinSet 伪装成外部进程已清理，相关规则由 [执行模块](02-EXECUTION-AND-ADAPTERS.md) 落实。
 
 `dw start` 提供 detached manager，`dw run` 提供当前进程常驻前台入口；后者与 service.mode=foreground 是两层含义。两种入口共用管理、脚本、恢复及退出规则；差别限于宿主关系、启动等待与配置交接方式。SIGINT/SIGTERM 等部署请求进入同一退出流程，记录部署来源；外部 SIGKILL、宿主机崩溃或不可恢复故障仍是异常结束，不能承诺优雅退出。外部监督器的重启策略不是 dw 的启动/配置应用成功条件。
 
@@ -249,12 +249,13 @@ PC 的 [detached 启动入口](/Users/zhouyuan/Develop/github/process-compose/sr
 | start 握手超时/父命令消失，run 信号/宿主终端关闭 | 超时不重复派生；后台独立存续，前台不暗中后台化；独立客户端退出不影响服务 | A12、A43、A62 |
 | 空项目、所有服务停止或恢复耗尽，全部客户端关闭 | manager 持续可连接并处理观察/任务 | A12、A43、A47 |
 | 退出部分停止、强组失败、工具清理未知、回执保存失败 | 不报告正常退出，入口可用，已停前台不自动回滚 | A10、A40、A51、A56、A59 |
+| 退出范围以分组、全部后台或错误表达提交 | 受理时展开为稳定 ID 集合并冻结；错误表达拒绝且不退化为全部；未选中的后台服务保留 | A69 |
 | A 已停/B 失败后重连旧 run 与建立新 run | 仅新 run 放弃旧退出及同根控制，其他限制不丢 | A05—A08、A54、A60 |
 | manager 崩溃，旧前台/启动器仍活，停止证据不完整 | 不重复启动，不误重建父子关系，不错误赠送计划资格 | A27、A40、A52、A54 |
 | apply 后断线、配置源变化、交接失效、另一启动抢先 | 候选固定、一个控制者、原结果可查，无自动重放/回滚 | A12、A18、A39、A51 |
-| 前台 run 由 PID 1/宿主监督，配置应用与两把锁竞争 | 原 PID 受控替换、无失锁窗口，新 run 不依赖 PID 变化；daemon 不被交接主动停止 | A54、A61、A64 |
+| 前台 run 由 PID 1/宿主监督，配置应用与三把锁竞争 | 原 PID 受控替换、无失锁窗口，新 run 不依赖 PID 变化；daemon 不被交接主动停止 | A54、A61、A64 |
 | exec 前线程未收尾、exec 返回错误、替换后提交前崩溃 | 不提前 applied；失败保留栅栏和可用诊断，异常按证据接续、不重复计划启动 | A40、A51、A54、A64 |
-| 所有业务/工具/helper 的 FD 检查，受控 exec 的两把锁核验 | 管理锁不泄漏；只有核验的同进程后继可接续两把锁，并在 spawn 前恢复 CLOEXEC | A61、A64 |
+| 所有业务/工具/helper 的 FD 检查，受控 exec 的三把锁核验 | 管理锁不泄漏；只有核验的同进程后继可接续三把锁，并在 spawn 前恢复 CLOEXEC | A61、A64 |
 | 终态早于等待建立、EOF 先到、成功回执但旧进程未结束 | 退出等待同时核实回执和真实结束，不丢极速结果 | A16、A38、A43 |
 | Linux PID 1/init、macOS 本机，部署信号及孤儿场景 | 信号/回收/容器退出语义一致且限制明确 | A16、A46、A47、A51、A52 |
 

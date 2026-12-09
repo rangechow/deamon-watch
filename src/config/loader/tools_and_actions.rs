@@ -1,4 +1,4 @@
-use super::command::{CmdKind, decode_command};
+use super::command::{CmdKind, Steps, decode_command};
 use super::diagnostics::Ctx;
 use super::environment::{env_layer, interpolate};
 use super::fields::Obj;
@@ -83,7 +83,17 @@ pub(super) fn decode_action(cx: &mut Ctx, aid: &str, n: &Node, root: &Path, penv
         cx,
         n,
         &path,
-        &["steps", "cleanup", "targets", "concurrency", "pause_recovery", "params", "timeout"],
+        &[
+            "steps",
+            "cleanup",
+            "targets",
+            "targets_from",
+            "continue_on_failure",
+            "concurrency",
+            "pause_recovery",
+            "params",
+            "timeout",
+        ],
     )?;
     let cmds = |cx: &mut Ctx, k: &str| -> Vec<CommandSpec> {
         match o.get(k) {
@@ -92,7 +102,7 @@ pub(super) fn decode_action(cx: &mut Ctx, aid: &str, n: &Node, root: &Path, penv
                 NodeKind::Seq(v) => v
                     .iter()
                     .enumerate()
-                    .filter_map(|(i, x)| decode_command(cx, x, &format!("{}[{i}]", o.p(k)), CmdKind::Plain, root, penv, res))
+                    .filter_map(|(i, x)| decode_command(cx, x, &format!("{}[{i}]", o.p(k)), CmdKind::Plain, Steps::Allowed, root, penv, res))
                     .collect(),
                 _ => {
                     cx.err("invalid_type", Some(&n.loc), &o.p(k), "expected list of commands");
@@ -139,11 +149,42 @@ pub(super) fn decode_action(cx: &mut Ctx, aid: &str, n: &Node, root: &Path, penv
             );
         }
     }
+    let targets = o.str_list(cx, "targets").unwrap_or_default();
+    let targets_from = match o.str_opt(cx, "targets_from").as_deref() {
+        None | Some("config") => TargetsFrom::Config,
+        Some("runtime") => TargetsFrom::Runtime,
+        Some(x) => {
+            cx.err("invalid_value", None, &o.p("targets_from"), format!("unknown targets_from '{x}'"));
+            TargetsFrom::Config
+        }
+    };
+    // A74: the two sources are mutually exclusive; declaring both would leave the caller
+    // unsure which one wins, so it is rejected instead of merged.
+    if targets_from == TargetsFrom::Runtime
+        && let Some(n) = o.get("targets")
+    {
+        cx.err(
+            "invalid_value",
+            Some(&n.loc),
+            &o.p("targets"),
+            "targets_from: runtime does not accept a static 'targets' list",
+        );
+    }
+    if targets_from == TargetsFrom::Config && targets.is_empty() && !cx.partial {
+        cx.err(
+            "invalid_value",
+            o.get("targets").map(|n| &n.loc),
+            &o.p("targets"),
+            "a static maintenance action needs at least one target; use targets_from: runtime for caller-selected targets",
+        );
+    }
     Some(ActionConfig {
         id: aid.to_string(),
         steps,
         cleanup,
-        targets: o.str_list(cx, "targets").unwrap_or_default(),
+        targets,
+        targets_from,
+        continue_on_failure: o.bool_or(cx, "continue_on_failure", false),
         concurrency,
         pause_recovery: o.bool_or(cx, "pause_recovery", true),
         params,

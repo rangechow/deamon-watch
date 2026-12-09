@@ -1,6 +1,6 @@
 use super::admission::parse_action;
 use crate::app::{Core, Live, Manager};
-use crate::config::{Coupling, Management, ProjectConfig};
+use crate::config::{Coupling, Management, ProjectConfig, TargetsFrom};
 use crate::store::model::*;
 use crate::util::now_ms;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -35,7 +35,7 @@ pub(super) fn impact(c: &Core, act: &Action, sel: &[String]) -> (String, bool) {
         .map(|(k, _)| k.clone())
         .collect();
     downstream.sort();
-    let disruptive = matches!(act, Action::Stop | Action::Restart);
+    let disruptive = matches!(act, Action::Stop | Action::Restart | Action::Task(_) | Action::Tool(_));
     let interrupted = t.iter().filter(|x| x.2).count();
     let requires = disruptive && (interrupted > 1 || (interrupted >= 1 && !downstream.is_empty()));
     let d = crate::util::sha256_hex(
@@ -53,10 +53,21 @@ pub fn plan(m: &Manager, action: &str, targets: &[String]) -> Result<serde_json:
 pub fn plan_for(m: &Manager, action: &str, targets: &[String], principal: Option<u32>) -> Result<serde_json::Value, String> {
     let c = m.lock();
     let act = parse_action(action).ok_or_else(|| format!("unknown action '{action}'"))?;
-    let sel = if let Action::Task(t) = &act {
-        c.cfg.actions.get(t).ok_or("unknown task")?.targets.clone()
-    } else {
-        c.cfg.resolve_selection(targets)?
+    let sel = match &act {
+        Action::Task(t) => {
+            let task = c.cfg.actions.get(t).ok_or("unknown task")?;
+            match task.targets_from {
+                TargetsFrom::Config => task.targets.clone(),
+                TargetsFrom::Runtime => {
+                    if targets.is_empty() {
+                        return Err(format!("task '{t}' takes its targets at call time; pass at least one"));
+                    }
+                    c.cfg.resolve_selection(targets)?
+                }
+            }
+        }
+        Action::Tool(t) => c.cfg.tools.get(t).ok_or("unknown tool")?.targets.clone(),
+        _ => c.cfg.resolve_selection(targets)?,
     };
     let groups = strong_groups(&c.cfg, &sel);
     let mut out_of_scope = vec![];
@@ -131,6 +142,25 @@ pub fn plan_for(m: &Manager, action: &str, targets: &[String], principal: Option
     }))
 }
 
+/// Check the same frozen impact for service operations and interactive tools.
+pub fn validate_plan(m: &Manager, action: &str, targets: &[String], plan_id: Option<&str>) -> Result<(), (String, String)> {
+    let act = parse_action(action).ok_or_else(|| ("invalid_request".into(), "unknown action".into()))?;
+    let (digest, requires) = impact(&m.lock(), &act, targets);
+    if let Some(id) = plan_id {
+        let plans = m.plans.lock().unwrap();
+        let plan = plans.get(id).ok_or_else(|| ("stale_plan".into(), "unknown plan; preview again".into()))?;
+        if plan.expires_ms <= now_ms() || plan.action != action || plan.targets != targets || plan.impact_digest != digest {
+            return Err(("stale_plan".into(), "operation targets or impact changed; preview again".into()));
+        }
+    } else if requires {
+        return Err((
+            "confirmation_required".into(),
+            "this operation affects running services; preview and confirm its impact".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Undirected connected components over strong edges inside `sel` (singletons omitted).
 pub fn strong_groups(cfg: &ProjectConfig, sel: &[String]) -> Vec<Vec<String>> {
     components(cfg, sel, true).into_iter().filter(|g| g.len() > 1).collect()
@@ -149,13 +179,32 @@ pub fn components(cfg: &ProjectConfig, sel: &[String], strong_only: bool) -> Vec
         p.insert(x.to_string(), r.clone());
         r
     }
+    let union = |parent: &mut HashMap<String, String>, x: &str, y: &str| {
+        let (a, b) = (find(parent, x), find(parent, y));
+        if a != b {
+            parent.insert(a, b);
+        }
+    };
     for s in sel {
         if let Some(sc) = cfg.services.get(s) {
             for (d, c) in &sc.depends_on {
                 if set.contains(d) && (!strong_only || *c == Coupling::Strong) {
-                    let (a, b) = (find(&mut parent, s), find(&mut parent, d));
-                    if a != b {
-                        parent.insert(a, b);
+                    union(&mut parent, s, d);
+                }
+            }
+        }
+    }
+    // A78: services ordered by a group phase belong to the same restart component, otherwise a
+    // restart would stop and start the two phases in parallel.
+    if !strong_only {
+        for gr in cfg.groups.values() {
+            for a in &gr.after {
+                let Some(ag) = cfg.groups.get(a) else { continue };
+                for m in &ag.members {
+                    for v in &gr.members {
+                        if set.contains(m) && set.contains(v) && m != v {
+                            union(&mut parent, m, v);
+                        }
                     }
                 }
             }

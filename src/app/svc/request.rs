@@ -38,6 +38,24 @@ pub(super) fn build_request(
         timeout_ms: timeout.as_millis().max(1) as u64,
         expected_state: expected_state.into(),
         expected_instance: expected,
-        params: Default::default(),
+        params: operation_params(c, op_id, sid),
     }
+}
+
+/// Operation context in the v2 request's `params` (SCRIPT-PROTOCOL §2.1): the same values
+/// the environment channel carries, taken from the same persisted snapshot so the two can
+/// never disagree. Periodic read-only checks have no operation and get no context.
+fn operation_params(c: &Core, op_id: Option<&str>, sid: &str) -> serde_json::Map<String, serde_json::Value> {
+    let mut params = serde_json::Map::new();
+    let Some(op) = op_id.and_then(|id| c.state.op(id)) else {
+        return params;
+    };
+    // Same computation as the environment channel (one snapshot, one rule).
+    let Some(ctx) = super::gate::operation_context_locked(c, op, Some(sid)) else {
+        return params;
+    };
+    params.insert("source".into(), serde_json::Value::String(ctx.source));
+    params.insert("attempt_used".into(), serde_json::json!(ctx.used));
+    params.insert("attempt_limit".into(), serde_json::json!(ctx.limit));
+    params
 }

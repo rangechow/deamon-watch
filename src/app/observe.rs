@@ -3,7 +3,7 @@
 use super::ops::{Internal, admit};
 use super::svc;
 use crate::app::{ExitInfo, HangState, HangStatus, Live, M, Observation};
-use crate::config::{CheckKind, Management, OnHang};
+use crate::config::{CheckKind, Coupling, Management, OnHang};
 use crate::protocol::script as sp;
 use crate::protocol::script::{ActionResult, ResponseData, ScriptAction, Verdict, WireInstance};
 use crate::store::model::*;
@@ -105,6 +105,31 @@ pub async fn on_foreground_exit(m: &M, sid: &str, instance_id: &str, info: ExitI
 pub fn spawn_watchers(m: &M) {
     super::resources::spawn_sampler(m);
     let cfg = m.cfg();
+    // Stable-window reset ticker: independent of the daemon watch interval and of hang
+    // checks, so a service with neither still gets its window honoured, and a manager that
+    // has just adopted a long-running instance satisfies it on the first tick.
+    {
+        let m2 = m.clone();
+        let sids: Vec<String> = cfg
+            .services
+            .iter()
+            .filter(|(_, s)| s.recovery.stable_reset.is_some())
+            .map(|(sid, _)| sid.clone())
+            .collect();
+        if !sids.is_empty() {
+            tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                        _ = m2.shutdown.cancelled() => return,
+                    }
+                    for sid in &sids {
+                        maybe_reset_stable_window(&m2, sid).await;
+                    }
+                }
+            });
+        }
+    }
     // Independent check capacity: a slow script must not consume control resources. The
     // ledger is the accounting side (reported through the API), the semaphore the gate.
     let permits = Arc::new(tokio::sync::Semaphore::new(cfg.limits.check_concurrency.max(1) as usize));
@@ -176,6 +201,21 @@ pub fn spawn_watchers(m: &M) {
                         }
                         continue;
                     };
+                    // A72: a target owned by an in-flight operation must not be judged.
+                    // Skipping changes no business verdict: the result is unknown, both
+                    // streaks keep their values and `confirmed_hung` is left untouched, so a
+                    // manual stop/restart window cannot produce a business conclusion about an
+                    // instance that is on its way out.
+                    let busy = { m2.lock().rt.get(&sid2).and_then(|r| r.claim.clone()).is_some() };
+                    if busy {
+                        let mut c = m2.lock();
+                        if let Some(hs) = c.rt(&sid2).hang.as_mut() {
+                            hs.status = HangStatus::Unknown;
+                            hs.last_reason = "target is busy with an operation".into();
+                            hs.last_at_ms = now_ms();
+                        }
+                        continue;
+                    }
                     let genr = { m2.lock().rt(&sid2).hang.as_ref().map(|h| h.generation).unwrap_or(0) };
                     // Wait for a check slot; if none frees up quickly the round becomes
                     // "delayed" and produces an unknown observation, never a business verdict.
@@ -192,6 +232,12 @@ pub fn spawn_watchers(m: &M) {
                         continue;
                     };
                     let verdict = run_check(&m2, &sid2, &h2.kind, &inst, h2.timeout.dur()).await;
+                    let verdict = if matches!(crate::platform::verify(inst.pid, &inst.os_identity), crate::platform::ProcLookup::Found(p) if !p.zombie && p.uid == inst.uid)
+                    {
+                        verdict
+                    } else {
+                        (Verdict::Unknown, "check instance disappeared or changed while the check ran".into())
+                    };
                     apply_verdict(&m2, &sid2, &inst, genr, verdict, &h2).await;
                 }
             });
@@ -278,6 +324,97 @@ async fn run_check(m: &M, sid: &str, kind: &CheckKind, inst: &InstanceRecord, ti
             expect_status,
             body_contains,
         } => http_check(url, expect_status, body_contains.as_deref(), timeout).await,
+    }
+}
+
+/// A recovery's final confirmation belongs to that operation, so periodic checks
+/// remain paused while it runs. A replacement PID alone is never recovery success.
+pub async fn confirm_hang_recovery(m: &M, op_id: &str, targets: &[String]) {
+    for sid in targets {
+        let cfg = m.cfg();
+        let Some(service) = cfg.services.get(sid) else { continue };
+        let Some(check) = service.hang_check.as_ref() else { continue };
+        let successful_start = m
+            .lock()
+            .state
+            .op(op_id)
+            .and_then(|o| o.items.iter().find(|i| i.service_id == *sid))
+            .is_some_and(|i| i.outcome == Some(Outcome::Success));
+        if !successful_start {
+            continue;
+        }
+        let deadline = {
+            let mut c = m.lock();
+            let Some(op) = c.state.op_mut(op_id) else { return };
+            op.phase = Phase::Confirming;
+            if let Some(item) = op.item_mut(sid) {
+                item.phase = Some(Phase::Confirming);
+            }
+            op.deadline_ms.min(now_ms() + service.recovery.confirm_timeout.0 as i64)
+        };
+        let token = m.op_token(op_id);
+        let failure = loop {
+            if token.is_cancelled() || m.lock().state.op(op_id).is_none_or(|o| o.cancel_requested) {
+                break Some((Outcome::Cancelled, "cancelled during business-hang confirmation".to_string()));
+            }
+            let left = deadline - now_ms();
+            if left <= 0 {
+                break Some((
+                    Outcome::TimedOut,
+                    "replacement is running but business hang was not confirmed cleared before the deadline".to_string(),
+                ));
+            }
+            let instance = m.lock().state.services.get(sid).and_then(|r| r.instance.clone());
+            let Some(inst) = instance else {
+                break Some((Outcome::Failed, "replacement exited before business-hang confirmation".to_string()));
+            };
+            let timeout = check.timeout.dur().min(Duration::from_millis(left as u64));
+            let mut verdict = tokio::select! {
+                _ = token.cancelled() => break Some((Outcome::Cancelled, "cancelled during business-hang confirmation".to_string())),
+                v = run_check(m, sid, &check.kind, &inst, timeout) => v,
+            };
+            if !matches!(crate::platform::verify(inst.pid, &inst.os_identity), crate::platform::ProcLookup::Found(p) if !p.zombie && p.uid == inst.uid) {
+                verdict = (Verdict::Unknown, "instance disappeared or changed during recovery confirmation".into());
+            }
+            let healthy = {
+                let mut c = m.lock();
+                let same = c
+                    .state
+                    .services
+                    .get(sid)
+                    .and_then(|r| r.instance.as_ref())
+                    .is_some_and(|i| i.instance_id == inst.instance_id);
+                let healthy = if same {
+                    let hs = c.rt(sid).hang.get_or_insert_with(|| HangState::new(true));
+                    hs.last_at_ms = now_ms();
+                    hs.last_reason = verdict.1;
+                    fold_verdict(hs, verdict.0, check.failure_threshold, check.success_threshold);
+                    hs.confirmed_hung == Some(false) && hs.status == HangStatus::Pass
+                } else {
+                    false
+                };
+                m.touch(&mut c);
+                healthy
+            };
+            if healthy {
+                break None;
+            }
+            let wait = check.interval.dur().min(Duration::from_millis((deadline - now_ms()).max(0) as u64));
+            tokio::select! {
+                _ = token.cancelled() => {},
+                _ = tokio::time::sleep(wait) => {},
+            }
+        };
+        if let Some((outcome, reason)) = failure {
+            let _ = m
+                .persist(|c| {
+                    if let Some(item) = c.state.op_mut(op_id).and_then(|o| o.item_mut(sid)) {
+                        item.outcome = Some(outcome);
+                        item.message = Some(reason.clone());
+                    }
+                })
+                .await;
+        }
     }
 }
 
@@ -382,6 +519,69 @@ pub fn fold_verdict(hs: &mut HangState, v: Verdict, failure_threshold: u32, succ
     }
 }
 
+/// Stable-window reset (PRD F04, TECHNICAL-DESIGN §6.4 and §9.2).
+///
+/// Decided on the observation side: when the current instance has been alive for at least
+/// `recovery.stable_reset` (measured from the *real* process start, not from when this
+/// manager noticed it), the used-attempt count and the next-allowed instant are cleared and
+/// the epoch advances. Both reset sources share that epoch and differ only in the recorded
+/// source, so queries can tell them apart.
+///
+/// Deliberately narrow: only the budget moves. Suppressions, a user stop intent, reserved
+/// attempts and planned-start eligibility are untouched, and a reset is only recorded when
+/// there is actually something to clear (otherwise every observation tick would advance the
+/// epoch).
+async fn maybe_reset_stable_window(m: &M, sid: &str) {
+    let now = now_ms();
+    let decision = {
+        let cfg = m.cfg();
+        let Some(s) = cfg.services.get(sid) else { return };
+        let Some(window) = s.recovery.stable_reset else { return };
+        let c = m.lock();
+        let Some(r) = c.state.services.get(sid).filter(|r| r.included) else { return };
+        let Some(inst) = r.instance.as_ref() else { return };
+        if c.rt.get(sid).map(|rt| rt.obs.liveness) != Some(Live::Alive) {
+            return;
+        }
+        if !r.budget.has_pending_state(now) {
+            return;
+        }
+        let up = crate::platform::process_uptime_ms(inst.pid, &inst.os_identity);
+        let Some(up) = up else { return };
+        if up < window.0 {
+            return;
+        }
+        Some((up, r.budget.used, r.budget.next_allowed_ms))
+    };
+    let Some((uptime, used, next)) = decision else { return };
+    let applied = m
+        .persist(move |c| {
+            let Some(r) = c.state.services.get_mut(sid) else { return false };
+            // Re-check under the committed candidate: a recovery that consumed an attempt
+            // between the observation and this commit must not lose that attempt.
+            if r.budget.used != used || r.budget.next_allowed_ms != next {
+                return false;
+            }
+            r.budget.epoch += 1;
+            r.budget.used = 0;
+            r.budget.next_allowed_ms = 0;
+            r.budget.last_reset_source = Some(ResetSource::StableWindow);
+            r.budget.last_reset_ms = Some(now_ms());
+            true
+        })
+        .await;
+    if applied == Ok(true) {
+        m.event(
+            "recovery",
+            &format!(
+                "{sid}: stable window reached (alive {}s >= {}s); budget reset from stable window",
+                uptime / 1000,
+                m.cfg().services.get(sid).and_then(|s| s.recovery.stable_reset).map(|w| w.0 / 1000).unwrap_or(0)
+            ),
+        );
+    }
+}
+
 /// Recompute recovery for every service (after operations / control changes).
 pub async fn reconsider_all(m: &M) {
     let sids: Vec<String> = m.lock().state.services.keys().cloned().collect();
@@ -417,6 +617,9 @@ pub async fn consider_recovery(m: &M, sid: &str, hang: bool) {
         if c.exiting.is_some() {
             why.push("manager exiting".into());
         }
+        if c.bootstrapping {
+            why.push("initial startup admission pending".into());
+        }
         if c.restricted.is_some() {
             why.push("manager restricted".into());
         }
@@ -430,7 +633,7 @@ pub async fn consider_recovery(m: &M, sid: &str, hang: bool) {
             why.push("user requested stop".into());
         }
         if let Some(cl) = &rt.claim
-            && c.state.op(cl).map(|o| !o.is_terminal()).unwrap_or(false)
+            && c.claim_active(cl)
         {
             why.push(format!("operation {cl} in progress"));
         }
@@ -443,17 +646,22 @@ pub async fn consider_recovery(m: &M, sid: &str, hang: bool) {
         for b in c.state.safety_blocks.iter().filter(|b| b.service_uid == r.uid) {
             why.push(format!("safety block {} ({:?})", b.id, b.kind));
         }
-        for d in s.depends_on.keys() {
+        for (d, coupling) in &s.depends_on {
+            // A77: `after` is only a phase boundary inside one operation, so a predecessor that
+            // is down must not keep this service from being recovered on its own.
+            if *coupling == Coupling::After {
+                continue;
+            }
             let dl = c.rt.get(d).map(|r| r.obs.liveness).unwrap_or(Live::NotObserved);
             if dl != Live::Alive {
                 why.push(format!("waiting for dependency '{d}' ({})", dl.as_str()));
             }
         }
         let planned = r.planned.as_ref().map(|t| t.state == TicketState::Available).unwrap_or(false) && !hang;
+        if !s.recovery.enabled {
+            why.push("recovery disabled".into());
+        }
         if !planned {
-            if !s.recovery.enabled {
-                why.push("recovery disabled".into());
-            }
             if r.budget.exhausted() {
                 why.push(format!(
                     "recovery budget exhausted ({}/{}; reserved {})",

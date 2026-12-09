@@ -71,5 +71,5 @@ pub async fn submit_apply(m: &M, files: &[PathBuf], confirm_digest: &str, reques
     let bytes = serde_json::to_vec(&cand).unwrap();
     Store::publish_config(&m.ident.state_dir, &cand.candidate_digest, &bytes).map_err(|e| ("storage_unavailable".to_string(), e.to_string()))?;
     let apply = serde_json::json!({"candidate_digest": cand.candidate_digest, "config_revision": cand.config_revision, "old_run_id": m.ident.manager_run_id});
-    Ok(begin_exit(m, vec![], Some(apply), request_id).await)
+    Ok(begin_exit(m, vec![], false, Some(apply), request_id).await)
 }

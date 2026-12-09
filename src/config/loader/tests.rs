@@ -38,6 +38,26 @@ fn env() -> BTreeMap<String, String> {
 }
 
 #[test]
+fn maintenance_target_sources_reject_empty_static_and_explicit_runtime_static_mix() {
+    let d = tempfile::tempdir().unwrap();
+    for declaration in ["targets: []", "targets_from: runtime\n    targets: []", "targets_from: config"] {
+        let path = write(
+            d.path(),
+            "targets.yaml",
+            &format!("{BASE}\nactions:\n  t:\n    {declaration}\n    steps: [{{argv: [/bin/sh, -c, 'exit 0']}}]\n"),
+        );
+        assert!(
+            load(&LoadOptions {
+                files: vec![path],
+                base_env: env()
+            })
+            .is_err(),
+            "{declaration}"
+        );
+    }
+}
+
+#[test]
 fn merge_presence() {
     let d = tempfile::tempdir().unwrap();
     let b = write(d.path(), "base.yaml", BASE);
@@ -157,10 +177,245 @@ fn digest_stable() {
     assert_eq!(c1.candidate_digest, c2.candidate_digest);
     assert_eq!(c1.config_revision, c2.config_revision);
     c1.verify().unwrap();
+    // A76: declaration and call-site order is preserved; a duplicate keeps its first position.
     assert_eq!(
         c1.config.resolve_selection(&["db".into(), "api".into(), "db".into()]).unwrap(),
-        vec!["api", "db"]
+        vec!["db", "api"]
     );
     assert!(c1.config.resolve_selection(&[]).is_err());
     assert!(c1.config.resolve_selection(&["nope".into()]).is_err());
+}
+
+#[test]
+fn selection_preserves_group_and_call_site_order() {
+    let d = tempfile::tempdir().unwrap();
+    let body = r#"
+schema_version: 1
+project_id: order
+groups:
+  late: [zzz, aaa, mmm]
+services:
+  zzz: {mode: foreground, foreground: {run: {argv: [./bin/z]}}}
+  aaa: {mode: foreground, foreground: {run: {argv: [./bin/a]}}}
+  mmm: {mode: foreground, foreground: {run: {argv: [./bin/m]}}}
+"#;
+    let c = load_one(d.path(), "order.yaml", body).unwrap();
+    // A76: a group expands in declared order, not sorted by name.
+    assert_eq!(c.config.resolve_selection(&["@late".into()]).unwrap(), vec!["zzz", "aaa", "mmm"]);
+    // Call-site order wins over declaration order, and repeats keep the first position.
+    assert_eq!(
+        c.config.resolve_selection(&["mmm".into(), "zzz".into(), "mmm".into()]).unwrap(),
+        vec!["mmm", "zzz"]
+    );
+    // Mixing a group and a bare id keeps both orders.
+    assert_eq!(c.config.resolve_selection(&["aaa".into(), "@late".into()]).unwrap(), vec!["aaa", "zzz", "mmm"]);
+}
+
+fn load_one(dir: &Path, name: &str, body: &str) -> Result<crate::config::FrozenCandidate, crate::config::ConfigErrors> {
+    let f = write(dir, name, body);
+    load(&LoadOptions {
+        files: vec![f],
+        base_env: env(),
+    })
+}
+
+fn with_recovery(extra: &str) -> String {
+    format!(
+        "schema_version: 1\nproject_id: demo\nservices:\n  api:\n    mode: foreground\n    foreground: {{run: {{argv: [/bin/true]}}}}\n    recovery: {extra}\n"
+    )
+}
+
+#[test]
+fn recovery_stable_window_and_backoff_decode_strictly() {
+    let d = tempfile::tempdir().unwrap();
+    let ok = load_one(
+        d.path(),
+        "ok.yaml",
+        &with_recovery("{stable_reset: 30s, backoff: {fast_attempts: 2, fast_interval: 1s, slow_interval: 30s}}"),
+    )
+    .unwrap();
+    let r = &ok.config.services["api"].recovery;
+    assert_eq!(r.stable_reset.map(|m| m.0), Some(30_000));
+    let b = r.backoff.as_ref().expect("backoff");
+    assert_eq!((b.fast_attempts, b.fast_interval.0, b.slow_interval.0), (2, 1_000, 30_000));
+    // Spacing is chosen from the attempts already consumed: 1..=fast_attempts is fast.
+    assert_eq!(r.next_interval(1).0, 1_000);
+    assert_eq!(r.next_interval(2).0, 1_000);
+    assert_eq!(r.next_interval(3).0, 30_000);
+
+    // A partial block is rejected rather than silently mixed with built-in defaults.
+    let errs = load_one(d.path(), "p.yaml", &with_recovery("{backoff: {fast_attempts: 2}}")).unwrap_err();
+    assert!(errs.0.iter().any(|e| e.code == "missing_field" && e.field.contains("backoff")), "{:?}", errs.0);
+
+    // Reversed intervals are a configuration error.
+    let errs = load_one(
+        d.path(),
+        "r.yaml",
+        &with_recovery("{backoff: {fast_attempts: 2, fast_interval: 9s, slow_interval: 1s}}"),
+    )
+    .unwrap_err();
+    assert!(
+        errs.0.iter().any(|e| e.code == "invalid_value" && e.field.contains("slow_interval")),
+        "{:?}",
+        errs.0
+    );
+}
+
+#[test]
+fn recovery_defaults_keep_fixed_interval() {
+    let d = tempfile::tempdir().unwrap();
+    let ok = load_one(
+        d.path(),
+        "f.yaml",
+        "schema_version: 1\nproject_id: demo\nservices:\n  api:\n    mode: foreground\n    foreground: {run: {argv: [/bin/true]}}\n",
+    )
+    .unwrap();
+    let r = &ok.config.services["api"].recovery;
+    assert!(r.stable_reset.is_none(), "no window declared means explicit resets only");
+    assert!(r.backoff.is_none());
+    assert_eq!(r.next_interval(9).0, r.interval.0);
+}
+
+/// Order-only coupling and group phases: `after` orders without gating, `groups.<g>.after`
+/// serialises groups, and `limits.max_parallel_starts` bounds concurrent starts.
+#[test]
+fn order_only_coupling_and_group_phases() {
+    let d = tempfile::tempdir().unwrap();
+    let body = r#"
+schema_version: 1
+project_id: phases
+limits: {max_parallel_starts: 3}
+groups:
+  early: [a, b]
+  late: {members: [c], after: [early]}
+services:
+  a: {mode: foreground, foreground: {run: {argv: [/bin/true]}}}
+  b: {mode: foreground, foreground: {run: {argv: [/bin/true]}}}
+  c:
+    mode: foreground
+    foreground: {run: {argv: [/bin/true]}}
+    depends_on:
+      a: {coupling: after}
+"#;
+    let c = load_one(d.path(), "phases.yaml", body).unwrap();
+    assert_eq!(c.config.groups["early"].members, vec!["a", "b"]);
+    assert!(c.config.groups["early"].after.is_empty(), "a bare list declares members only");
+    assert_eq!(c.config.groups["late"].members, vec!["c"]);
+    assert_eq!(c.config.groups["late"].after, vec!["early"]);
+    assert_eq!(c.config.services["c"].depends_on["a"], crate::config::Coupling::After);
+    assert_eq!(c.config.limits.max_parallel_starts, Some(3));
+    // Group selection keeps working with the mapping form.
+    assert_eq!(c.config.resolve_selection(&["@late".into()]).unwrap(), vec!["c"]);
+}
+
+#[test]
+fn parallel_starts_are_unlimited_by_default() {
+    let d = tempfile::tempdir().unwrap();
+    let c = load_one(d.path(), "b.yaml", BASE).unwrap();
+    assert_eq!(c.config.limits.max_parallel_starts, None);
+}
+
+#[test]
+fn group_phase_references_and_cycles_are_rejected() {
+    let d = tempfile::tempdir().unwrap();
+    let unknown = r#"
+schema_version: 1
+project_id: p
+groups:
+  late: {members: [a], after: [nope]}
+services:
+  a: {mode: foreground, foreground: {run: {argv: [/bin/true]}}}
+"#;
+    let e = load_one(d.path(), "u.yaml", unknown).unwrap_err();
+    assert!(e.0.iter().any(|x| x.code == "unknown_reference"), "{e}");
+
+    let cycle = r#"
+schema_version: 1
+project_id: p
+groups:
+  one: {members: [a], after: [two]}
+  two: {members: [b], after: [one]}
+services:
+  a: {mode: foreground, foreground: {run: {argv: [/bin/true]}}}
+  b: {mode: foreground, foreground: {run: {argv: [/bin/true]}}}
+"#;
+    let e = load_one(d.path(), "gc.yaml", cycle).unwrap_err();
+    assert!(e.0.iter().any(|x| x.code == "dependency_cycle"), "{e}");
+
+    // A group phase that contradicts `depends_on` is the same cycle: `second` must start
+    // before `first`, while `b` depends on `a`.
+    let mixed = r#"
+schema_version: 1
+project_id: p
+groups:
+  first: {members: [a], after: [second]}
+  second: [b]
+services:
+  a: {mode: foreground, foreground: {run: {argv: [/bin/true]}}}
+  b:
+    mode: foreground
+    foreground: {run: {argv: [/bin/true]}}
+    depends_on: {a: {coupling: strong}}
+"#;
+    let e = load_one(d.path(), "mx.yaml", mixed).unwrap_err();
+    assert!(e.0.iter().any(|x| x.code == "dependency_cycle"), "{e}");
+
+    let me = r#"
+schema_version: 1
+project_id: p
+groups:
+  one: {members: [a], after: [one]}
+services:
+  a: {mode: foreground, foreground: {run: {argv: [/bin/true]}}}
+"#;
+    let e = load_one(d.path(), "sf.yaml", me).unwrap_err();
+    assert!(e.0.iter().any(|x| x.code == "dependency_cycle"), "{e}");
+}
+
+#[test]
+fn group_members_and_after_are_deduplicated() {
+    let d = tempfile::tempdir().unwrap();
+    let body = r#"
+schema_version: 1
+project_id: p
+groups:
+  early: {members: [a, a, b], after: [late, late]}
+  late: [c]
+services:
+  a: {mode: foreground, foreground: {run: {argv: [/bin/true]}}}
+  b: {mode: foreground, foreground: {run: {argv: [/bin/true]}}}
+  c: {mode: foreground, foreground: {run: {argv: [/bin/true]}}}
+"#;
+    let c = load_one(d.path(), "dup.yaml", body).unwrap();
+    // Repeated members and phases keep their first occurrence and are not an error.
+    assert_eq!(c.config.groups["early"].members, vec!["a", "b"]);
+    assert_eq!(c.config.groups["early"].after, vec!["late"]);
+}
+
+#[test]
+fn observe_daemon_without_mutation_commands_is_valid_but_switching_to_managed_requires_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = write(
+        dir.path(),
+        "observe.yaml",
+        "schema_version: 1\nproject_id: observation\nservices:\n  db:\n    mode: daemon\n    management: observe\n    daemon:\n      pid_file: {path: db.pid, missing_means_absent: true}\n",
+    );
+    let candidate = load(&LoadOptions {
+        files: vec![base.clone()],
+        base_env: env(),
+    })
+    .unwrap();
+    let daemon = candidate.config.services["db"].daemon.as_ref().unwrap();
+    assert!(daemon.start.is_none());
+    assert!(daemon.stop.is_none());
+    assert!(candidate.config.services["db"].action_command(crate::config::ActionKind::Start).is_none());
+    let overlay = write(dir.path(), "managed.yaml", "services:\n  db:\n    management: managed\n");
+    let errors = load(&LoadOptions {
+        files: vec![base, overlay],
+        base_env: env(),
+    })
+    .unwrap_err()
+    .to_string();
+    assert!(errors.contains("daemon.start"), "{errors}");
+    assert!(errors.contains("daemon.stop"), "{errors}");
 }

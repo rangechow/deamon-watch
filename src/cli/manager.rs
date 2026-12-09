@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::time::Duration;
 
-pub(super) async fn cmd_shutdown(stop_daemons: Vec<String>, wait: bool, wait_timeout: &str, c: &Common) -> i32 {
+pub(super) async fn cmd_shutdown(stop_daemons: Vec<String>, all_daemons: bool, wait: bool, wait_timeout: &str, c: &Common) -> i32 {
     let out = Out::new(c);
     let cl = match connect(c, true).await {
         Ok(x) => x,
@@ -22,7 +22,13 @@ pub(super) async fn cmd_shutdown(stop_daemons: Vec<String>, wait: bool, wait_tim
     let root = cl.discovery.state_dir.clone();
     let _ = root;
     let rid = cl.new_request_id();
-    let v = match cl.post("/v1/manager/shutdown", &json!({"stop_daemons": stop_daemons, "request_id": rid})).await {
+    let v = match cl
+        .post(
+            "/v1/manager/shutdown",
+            &json!({"stop_daemons": stop_daemons, "all_daemons": all_daemons, "request_id": rid}),
+        )
+        .await
+    {
         Ok((_, v)) => v,
         Err(e) => return out.fail(&e),
     };
@@ -32,7 +38,13 @@ pub(super) async fn cmd_shutdown(stop_daemons: Vec<String>, wait: bool, wait_tim
         return 0;
     }
     let deadline = std::time::Instant::now() + dur(wait_timeout);
-    let receipt_path = crate::platform::deployment_root().path.join("receipts").join(format!("exit-{run}.json"));
+    let receipt_path = cl
+        .discovery
+        .diagnostics
+        .parent()
+        .unwrap_or(std::path::Path::new("."))
+        .join("receipts")
+        .join(format!("exit-{run}.json"));
     loop {
         // online result
         if let Ok(v) = cl.get(&format!("/v1/operations/{op}?wait_ms=1000")).await {

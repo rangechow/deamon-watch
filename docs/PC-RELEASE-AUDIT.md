@@ -1,9 +1,9 @@
 # process-compose 全版本发布审阅
 
-查阅日期：2026-12-03（Asia/Shanghai）  
-用途：为 [dw PRD 0.3](/Users/zhouyuan/Develop/github/deamon-watch/docs/archive/PRD-v0.3.md) 筛选可借鉴的特性、必须防止的故障，以及应保持独立的产品语义。能力与源码映射另见 [PC 对照依据](/Users/zhouyuan/Develop/github/deamon-watch/docs/PC-REFERENCE.md)。
+查阅日期：2026-12-03（Asia/Shanghai）<br>
+用途：为 [dw PRD 0.3](archive/PRD-v0.3.md) 筛选可借鉴的特性、必须防止的故障，以及应保持独立的产品语义。能力与源码映射另见 [PC 对照依据](PC-REFERENCE.md)。
 
-需求已更新为 [当前 PRD](/Users/zhouyuan/Develop/github/deamon-watch/docs/PRD.md)（2026-12-04），首版加入前台进程托管并明确长期驻留管理器；正常退出管理器停止前台服务、保留后台服务，退出客户端不影响管理。本审阅保留截至 2026-12-03 的发布研究及 0.3 版映射，下方排除前台托管等旧取舍不覆盖当前 PRD。
+需求已更新为 [当前 PRD](PRD.md)（2026-12-04），首版加入前台进程托管并明确长期驻留管理器；正常退出管理器停止前台服务、保留后台服务，退出客户端不影响管理。本审阅保留截至 2026-12-03 的发布研究及 0.3 版映射，下方排除前台托管等旧取舍不覆盖当前 PRD。
 
 ## 覆盖范围与核验方法
 
@@ -17,7 +17,7 @@
 | tag 交叉核对 | `git ls-remote --tags origin`，去除 annotated tag 的 `^{}` 解引用行后 79 个；本地同样 79 个，名称与 tag 对象一致。未修改或 fetch 参考仓库 |
 | 源码基线 | 本地非 shallow 仓库，HEAD `190d0262d156e3727206cbacce38c03adf409450`（2026-11-18），晚于最新公开 Release；当前静态审阅以此为准 |
 | 日期规则 | 下方索引使用 API `published_at` 转北京时间；不使用 tagger/commit 时间冒充发布时间，正文日期可能与公开日期不同 |
-| 可复核清单 | [版本清单与摘要](/Users/zhouyuan/Develop/github/deamon-watch/docs/research/pc-release-inventory.json)：记录 Release id、URL、发布时间、更新时间、正文 SHA-256、逐版筛选结论、tag 对象及覆盖核验信息 |
+| 可复核清单 | [版本清单与摘要](research/pc-release-inventory.json)：记录 Release id、URL、发布时间、更新时间、正文 SHA-256、逐版筛选结论、tag 对象及覆盖核验信息 |
 
 “全部”指本次查询时公开可见的 Release 和远程 tag，不包含未公开草稿、已删除记录或每个未打 tag 的提交。GitHub tags API 曾返回限流，随后通过只读 Git refs 完成了 tag 核验。版本号有跳跃不代表遗漏；项目的[发布工作流](/Users/zhouyuan/Develop/github/process-compose/.agent/workflows/generate-release-notes.md:27)说明 minor 会随新增功能数量递增。当前 [release-notes.md](/Users/zhouyuan/Develop/github/process-compose/docs/release-notes.md:3) 只有 2026 年十个版本和 Unreleased，单读这个文件无法完成全历史审阅。
 

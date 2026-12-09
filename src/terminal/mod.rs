@@ -12,11 +12,13 @@
 
 mod b64;
 mod frame;
+mod gate;
 mod screen;
 mod task;
 
 pub use b64::{decode_b64, encode_b64};
 pub use frame::{TermClientFrame, TermFrame};
+pub use gate::{PreparedTool, TOOL_GATE_SUBCOMMAND, prepare_tool, tool_gate_main};
 pub use screen::{Cell, ScreenDelta, ScreenSnapshot};
 pub use task::{AttachHandle, InputError, InputLease, LeaseError, TaskStatus, TerminalTask, ToolSpec, spawn_tool};
 

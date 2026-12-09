@@ -50,7 +50,7 @@ flowchart TB
   class adapter,daemons background
 ```
 
-Each deployment root has at most one manager, managing one project with multiple services. Clients use the same root to find the manager and connect over local Unix sockets. Select the root with `--root`, `DW_ROOT`, or a `deployment-root` file beside the executable (in that order); separate roots are separate deployments. Relative paths in that file are resolved from the executable's directory. See the [usage guide](docs/USAGE.md#固定程序使用的部署目录) for setup and system defaults.
+Each machine or independent container has at most one resident manager, managing one project with multiple services. A fixed OS lease enforces this across users and deployment directories; clients discover its actual root and connect over local Unix sockets. Select the state directory with `--root`, `DW_ROOT`, or a `deployment-root` file beside the executable (in that order). Changing that directory cannot start a second manager. Relative paths in that file are resolved from the executable's directory. See the [usage guide](docs/USAGE.md#固定程序使用的部署目录) for setup and system defaults.
 
 The arrows show communication and control. Background services retain their own process lifecycle, while dw locates, observes, and manages their instances.
 
@@ -108,7 +108,7 @@ export PATH="$PWD/target/release:$PATH"
 dw --version
 ```
 
-The current implementation is verified on **macOS arm64**. Linux arm64 currently fails to compile because of a `getgrouplist` argument type mismatch; see [implementation status](docs/IMPLEMENTATION.md) and [known issues](docs/TODO.md).
+The Linux production baseline is **Tencent Linux x86_64, kernel 3.10, glibc 2.17**. Build release binaries against glibc 2.17 and verify them on a VM with the same kernel; a build on a newer Linux distribution is not a substitute. See the [Linux deployment and release guide](docs/LINUX.md) for the build, release checks, and systemd limitations.
 
 Follow the [usage guide](docs/USAGE.md) to run the included database/API/worker example, connect your own services, and inspect their status and logs. The [example configuration](examples/demo/dw.yaml) includes both service modes, dependencies, recovery, a maintenance task, and a terminal tool; its [Python daemon adapter](examples/demo/admin/daemon.py) demonstrates script integration.
 

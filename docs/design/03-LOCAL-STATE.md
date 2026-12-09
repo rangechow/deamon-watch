@@ -1,9 +1,9 @@
 # dw 本地状态存储详细设计
 
-版本：0.2  
-日期：2026-12-04  
-状态：详细设计，尚未实现  
-基线：[PRD 1.3](/Users/zhouyuan/Develop/github/deamon-watch/docs/PRD.md)、[总体技术设计 v0.5](/Users/zhouyuan/Develop/github/deamon-watch/docs/TECHNICAL-DESIGN.md)
+版本：0.3<br>
+日期：2026-12-08<br>
+状态：详细设计，尚未实现<br>
+基线：[PRD 1.6](../PRD.md)、[总体技术设计 v0.8](../TECHNICAL-DESIGN.md)
 
 本模块负责把已确认的控制决定保存到本地文件，并准确报告“已提交、确定未提交、提交未知”。采用单个权威 state.json 完整快照，不使用数据库、提交日志回放或每服务独立覆盖文件。业务副作用的事实核实由执行模块负责，存储模块不能因为某个步骤记录较旧就决定重放脚本。
 
@@ -13,18 +13,18 @@
 |---|---|---|
 | coordinator | 已确认领域状态、待提交变更、即时执行栅栏 | 生成完整候选；不在事件处理内同步写文件 |
 | StoreWriter 专用线程 | 状态目录句柄、当前提交身份、临时文件、提交阶段 | 每项目最多一个提交在途；不调用业务脚本 |
-| bootstrap | DeploymentLease、ProjectLease、StoreWriter 生命周期 | 先部署锁再项目锁，之后加载/迁移；普通子进程不继承，只有受控 exec 后继可接续两把锁 |
+| bootstrap | DeploymentLease、ProjectLease、StoreWriter 生命周期 | 先部署锁再项目锁，之后加载/迁移；普通子进程不继承，只有受控 exec 后继可接续三把锁 |
 | 查询端 | 内存不可变视图、经授权的脱敏回执 | 不直接读取私有状态文件，不修改持久格式 |
 
 Rust 边界采用 StorePort 的窄契约和有界消息句柄，文件句柄由写线程独占。候选为不可变拥有值或共享不可变对象；不能把 coordinator 的可变集合借给后台线程后继续原地修改。序列化和摘要计算也在有界存储工作中完成，不长期占用协调任务。
 
 ## 2. 文件组织与权威性
 
-项目状态之外，安装级固定 deployment_root 含稳定 `manager.lock` 和 `deployment.json`：前者授予整个机器/独立容器的唯一驻留管理权，后者仅记录部署身份及范围，不保存第二份业务状态。Linux/容器使用 `/var/lib/deamon-watch`，macOS 使用 `/Library/Application Support/deamon-watch`；安装准备权限与服务身份。用户、项目 YAML、cwd、state_dir 和 CLI 不能改变锁根，缺失或不可访问时失败，不回退 `$HOME` 或临时目录。详细发现/部署规则见 [生命周期模块](/Users/zhouyuan/Develop/github/deamon-watch/docs/design/04-MANAGER-LIFECYCLE.md)。下表均为当前项目状态目录内的文件。
+项目状态之外，安装级固定 deployment_root 含稳定 `manager.lock` 和 `deployment.json`：前者授予整个机器/独立容器的唯一驻留管理权，后者仅记录部署身份及范围，不保存第二份业务状态。Linux/容器使用 `/var/lib/deamon-watch`，macOS 使用 `/Library/Application Support/deamon-watch`；安装准备权限与服务身份。用户、项目 YAML、cwd、state_dir 和 CLI 不能改变锁根，缺失或不可访问时失败，不回退 `$HOME` 或临时目录。详细发现/部署规则见 [生命周期模块](04-MANAGER-LIFECYCLE.md)。下表均为当前项目状态目录内的文件。
 
 | 位置 | 内容 | 丢失或损坏后的含义 |
 |---|---|---|
-| project.lock | 稳定 inode 的项目状态单写锁 | 不能替代 manager.lock；两把锁均不得在线删除/替换，换路径不产生另一份管理权 |
+| project.lock | 稳定 inode 的项目状态单写锁 | 不能替代 manager.lock；三把锁均不得在线删除/替换，换路径不产生另一份管理权 |
 | project.json | project_id、store_id、初始化格式 | 固定项目身份；与 state.json 不匹配时拒绝管理 |
 | state.json | 唯一当前控制快照 | 已初始化项目缺失/损坏则受限，不能自动初始化为空 |
 | .state.*.tmp | 本次完整候选临时文件 | 不具权威性，不因时间最新就自动提升 |
@@ -65,7 +65,7 @@ serde_json 的 RawValue 可保留原 JSON 值的字节表示，适合承接这�
 | service_controls | service_id/uid、纳入范围、运行意图、意图版本、有效配置引用 |
 | instances | 实例代次、出生身份、已知成员、来源、预期退出原因；不是新运行的实时存活证明 |
 | suppressions、safety_blocks | 按来源/目标保存控制抑制及清理/执行不确定事实，不合并成一个 paused |
-| recovery_budgets | budget_epoch、used、reserved、limit、next_allowed_at、attempt 关联 |
+| recovery_budgets | budget_epoch、used、reserved、limit、next_allowed_ms、最近重置来源、attempt 关联 |
 | operations、steps、executors | 固定计划、占用依据、调用身份、执行边界、结果与清理状态 |
 | request_index | request_generation、关闭水位、request_id、请求摘要、operation_id |
 | planned_starts | 退出来源、原实例、资格状态、消费/替代尝试 |
@@ -91,7 +91,7 @@ UI 的 view_revision 与持久 revision 分开。新观测、连接状态和瞬�
 | 输入 | 前置条件/内容 | 输出与失败 |
 |---|---|---|
 | LoadState | 已持有 DeploymentLease 与 ProjectLease，固定状态根 | Loaded(snapshot)、NewProject、Restricted(reason) |
-| Initialize | 已持两把锁，确认全新目录与固定 project/store 身份 | 初始 CommitAck；中断留下受限初始化，不隐式重试为另一项目 |
+| Initialize | 已持三把锁，确认全新目录与固定 project/store 身份 | 初始 CommitAck；中断留下受限初始化，不隐式重试为另一项目 |
 | CommitCandidate | mutation_seq、expected_revision、commit_id、完整候选、必要附属引用 | CommitAck、CommitRejected 或 CommitUnknown，见下节 |
 | ResolveCommit | 当前唯一未决 commit_id/expected_revision；仍持锁 | Committed、NotCommitted、Restricted；只核实文件，不执行业务 |
 | PublishImmutable | 配置内容/摘要或私有请求、受控种类和额度 | DurableRef；内容寻址对象已存在时先校验，不覆盖不同内容 |
@@ -149,13 +149,13 @@ ResolveCommit 读取并校验当前 state.json：若为目标 commit_id，则重
 
 ## 8. 附属文件和回执
 
-配置候选发布先于 state 对其引用。崩溃发生在发布后、引用前，只留下可清理的无引用对象；反过来必须禁止。同一逻辑候选的有效值、执行环境和来源文件摘要一并冻结，详见 [配置模块](/Users/zhouyuan/Develop/github/deamon-watch/docs/design/05-CONFIGURATION.md)。
+配置候选发布先于 state 对其引用。崩溃发生在发布后、引用前，只留下可清理的无引用对象；反过来必须禁止。同一逻辑候选的有效值、执行环境和来源文件摘要一并冻结，详见 [配置模块](05-CONFIGURATION.md)。
 
-ExitReceipt 至少含 deployment/project/store/run、operation_id、提交 revision/commit_id、清理结论、完成时间和回执版本。它由已提交结果生成并独立原子发布，证明必要退出清理完成；shutdown 等待仍须验证旧进程真正结束。配置交接另含 handoff_kind、launch_mode、candidate_digest、handoff_nonce、新 run 或明确失败：process_exit 后继必须重新取得两把锁；exec_replacement 使用独立的交接准备回执，不能作为旧 PID 已结束的证据。
+ExitReceipt 至少含 deployment/project/store/run、operation_id、提交 revision/commit_id、清理结论、完成时间和回执版本。它由已提交结果生成并独立原子发布，证明必要退出清理完成；shutdown 等待仍须验证旧进程真正结束。配置交接另含 handoff_kind、launch_mode、candidate_digest、handoff_nonce、新 run 或明确失败：process_exit 后继必须重新取得三把锁；exec_replacement 使用独立的交接准备回执，不能作为旧 PID 已结束的证据。
 
-foreground exec 前必须结束在途提交并停止/join StoreWriter，不能让线程继续写旧快照；同一可信 dw 后继验证继承的两把锁及交接身份后才创建新 writer。新逻辑 run 重新核验当前快照并加载原候选，成功后提交 applied；PID 未变不等于可跳过新运行规则，exec 失败也不等于已进入新 run。普通业务与 detached helper 不继承两把锁。
+foreground exec 前必须结束在途提交并停止/join StoreWriter，不能让线程继续写旧快照；同一可信 dw 后继验证继承的三把锁及交接身份后才创建新 writer。新逻辑 run 重新核验当前快照并加载原候选，成功后提交 applied；PID 未变不等于可跳过新运行规则，exec 失败也不等于已进入新 run。普通业务与 detached helper 不继承三把锁。
 
-detached 配置交接执行器不写 state.json，只在被授权的回执位置发布有限执行结果；新 manager 取得唯一权后验证并归并，不能让两个进程同时更新控制快照。exec 后继自行提交应用结果，不依赖存活的 CLI 或额外驻留进程。回执发布与验证约束见 [管理器生命周期](/Users/zhouyuan/Develop/github/deamon-watch/docs/design/04-MANAGER-LIFECYCLE.md)。
+detached 配置交接执行器不写 state.json，只在被授权的回执位置发布有限执行结果；新 manager 取得唯一权后验证并归并，不能让两个进程同时更新控制快照。exec 后继自行提交应用结果，不依赖存活的 CLI 或额外驻留进程。回执发布与验证约束见 [管理器生命周期](04-MANAGER-LIFECYCLE.md)。
 
 ## 9. 去重、保留与容量
 
@@ -180,5 +180,7 @@ request_id 绑定已公布接收世代，完整请求摘要包含固定目标、
 | 换用户/项目/状态目录，部署锁占用但发现缓存缺失 | 未取得部署唯一权就不能加载写入；无用户级锁回退或自动删锁 |
 | foreground exec 时提交在途、锁接续失败、PID 未变 | writer 先排空；唯一权连续、逻辑 run 区分；替换回执不能假报进程退出，失败不伪报 applied |
 | 大量未决任务、满盘、慢同步 | 新工作明确受理/拒绝；保留终态额度和停止栅栏，无界限外丢控制状态 |
+| 稳定窗口重置与显式重置并发、退避排定同批提交 | 两者都推进 budget_epoch 并保留各自来源；reserved 不被清零；重置或排定写入失败时不报告已重置 |
+| 管理器诊断日志轮转与状态提交并发 | 轮转只作用于日志文件，不改变控制状态、停服意图、暂停、预算与计划启动资格；写入失败仅标诊断受限 |
 
-本模块承接 F04、F05、F10、F13，重点对应 A04—A08、A18、A24、A39—A40、A46、A51、A54—A56、A59—A61、A64。进入实现后的门槛是两平台真实文件系统故障注入、提交回执交错及容器持久卷重启验证；这些是待执行验收，不是已通过的测试。
+本模块承接 F04、F05、F08、F10、F13，重点对应 A04—A08、A18、A24、A39—A40、A46、A51、A54—A56、A59—A61、A64、A66—A67、A70。进入实现后的门槛是两平台真实文件系统故障注入、提交回执交错及容器持久卷重启验证；这些是待执行验收，不是已通过的测试。

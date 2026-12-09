@@ -122,11 +122,11 @@ impl Builder {
             });
         }
     }
-    fn count(&self, n: &Node) -> usize {
+    fn count(n: &Node) -> usize {
         match &n.kind {
             NodeKind::Scalar(_) => 1,
-            NodeKind::Seq(v) => 1 + v.iter().map(|x| self.count(x)).sum::<usize>(),
-            NodeKind::Map(v) => 1 + v.iter().map(|(_, _, x)| self.count(x)).sum::<usize>(),
+            NodeKind::Seq(v) => 1 + v.iter().map(Self::count).sum::<usize>(),
+            NodeKind::Map(v) => 1 + v.iter().map(|(_, _, x)| Self::count(x)).sum::<usize>(),
         }
     }
     fn push_value(&mut self, node: Node, anchor: usize) {
@@ -290,7 +290,7 @@ impl MarkedEventReceiver for Builder {
             }
             Event::Alias(id) => match self.anchors.get(&id).cloned() {
                 Some(n) => {
-                    let c = self.count(&n);
+                    let c = Self::count(&n);
                     self.nodes += c;
                     if self.nodes > MAX_NODES {
                         self.fail("limit_exceeded", loc, "alias expansion exceeds node budget");

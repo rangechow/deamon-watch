@@ -1,7 +1,12 @@
 schema_version: 1
 project_id: demo
 defaults:
-  recovery: {enabled: true, max_attempts: 3, interval: 1s}
+  recovery:
+    enabled: true
+    max_attempts: 3
+    interval: 1s
+    stable_reset: 20s
+    backoff: {fast_attempts: 3, fast_interval: 500ms, slow_interval: 5s}
 services:
   db:
     mode: daemon
@@ -45,6 +50,7 @@ tools:
     max_runtime: 1h
 actions:
   hello:
+    targets: [api]
     steps:
       - {argv: [/bin/sh, -c, 'echo hello $DW_PARAM_NAME']}
     params:

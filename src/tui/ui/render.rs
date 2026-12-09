@@ -23,7 +23,7 @@ impl Ui {
         let area = f.area();
         let rows = Layout::default()
             .direction(Direction::Vertical)
-            .constraints([Constraint::Length(1), Constraint::Min(5), Constraint::Length(1)])
+            .constraints([Constraint::Length(2), Constraint::Min(5), Constraint::Length(1)])
             .split(area);
         // header
         let status = self.snap["manager_status"].as_str().unwrap_or("connecting");
@@ -37,7 +37,19 @@ impl Ui {
             self.stale.as_ref().map(|e| format!(" │ STALE: {e}")).unwrap_or_default()
         );
         f.render_widget(
-            Paragraph::new(hdr).style(
+            Paragraph::new(format!(
+                "{hdr}\n session {} │ idle {}s │ lifetime {}s │ Q end session / q detach",
+                self.session["session_id"].as_str().unwrap_or("?"),
+                self.session["idle_deadline_ms"]
+                    .as_i64()
+                    .map(|v| (v - crate::util::now_ms()).max(0) / 1000)
+                    .unwrap_or(0),
+                self.session["max_deadline_ms"]
+                    .as_i64()
+                    .map(|v| (v - crate::util::now_ms()).max(0) / 1000)
+                    .unwrap_or(0)
+            ))
+            .style(
                 Style::default()
                     .fg(Color::Black)
                     .bg(if self.stale.is_some() { Color::Red } else { Color::Cyan }),
@@ -70,14 +82,14 @@ impl Ui {
             Some((t, n)) if t.elapsed() < Duration::from_secs(6) => n.clone(),
             _ => match self.focus {
                 Focus::Tool => " Ctrl-A Esc: back to dw │ Ctrl-A Ctrl-A: send Ctrl-A │ keys go to the tool".into(),
-                _ => " ↑↓ select │ space mark │ s/x/r/L control │ p/P pause/resume │ B reset │ X cancel │ / filter │ +/- zoom │ Esc clear │ Tab source │ f follow │ w wrap │ o ops │ t/T tool │ ? help │ q quit".into(),
+                _ => " ↑↓ select │ space mark │ g filter/S sort │ m menu │ s/x/r/L control │ a tasks │ t/T tools │ E end tool │ Q end session │ / filter │ +/- zoom │ Esc clear │ Tab source │ f follow │ w wrap │ o ops │ t/T tool │ ? help │ q quit".into(),
             },
         };
         f.render_widget(Paragraph::new(foot).style(Style::default().fg(Color::White).bg(Color::DarkGray)), rows[2]);
         if self.focus == Focus::Confirm
-            && let Some((a, t, p)) = &self.confirm
+            && let Some((a, t, params, p)) = &self.confirm
         {
-            let r = centered(area, 72, 12);
+            let r = centered(area, 90, 18);
             f.render_widget(Clear, r);
             let issues: Vec<String> = p["targets"]
                 .as_array()
@@ -95,34 +107,81 @@ impl Ui {
             let groups = p["strong_groups"].as_array().map(|g| g.len()).unwrap_or(0);
             f.render_widget(
                 Paragraph::new(format!(
-                    "{a} → {}\n\nstrong groups in scope: {groups}\ndependents outside the selection (not changed): {}\n{}\nThese exact targets will be changed. y = confirm, other key = cancel.",
+                    "{a} → {}\n\nstrong groups in scope: {groups}\ndependents outside the selection: {}\n{}\n{}\nparameters: {}\nimpact: {}\ny = confirm, other key = cancel.",
                     t.join(", "),
                     if down.is_empty() { "none".to_string() } else { down.join(", ") },
-                    if issues.is_empty() { String::new() } else { format!("problems: {}", issues.join("; ")) }
+                    if issues.is_empty() { String::new() } else { format!("problems: {}", issues.join("; ")) },
+                    p["description"].as_str().unwrap_or("The displayed target list is fixed for this request."),
+                    params.keys().cloned().collect::<Vec<_>>().join(", "),
+                    self.impact_description(a, p)
                 ))
                 .block(Block::default().borders(Borders::ALL).title(" confirm "))
                 .wrap(Wrap { trim: true }),
                 r,
             );
         }
-        if self.focus == Focus::ToolPicker {
-            let r = centered(area, 60, (self.tool_candidates.len() as u16 + 4).min(16));
+        if self.focus == Focus::Menu {
+            let r = centered(area, 90, (self.menu.len() as u16 + 4).min(22));
             f.render_widget(Clear, r);
-            let items: Vec<Line> = self
-                .tool_candidates
+            let items: Vec<ListItem> = self
+                .menu
+                .iter()
+                .map(|m| {
+                    ListItem::new(format!(
+                        "{}{}",
+                        m.label,
+                        m.disabled.as_ref().map(|s| format!(" — unavailable: {s}")).unwrap_or_default()
+                    ))
+                    .style(Style::default().fg(if m.disabled.is_some() { Color::DarkGray } else { Color::White }))
+                })
+                .collect();
+            let mut state = ListState::default();
+            state.select(Some(self.menu_index));
+            f.render_stateful_widget(
+                List::new(items)
+                    .block(Block::default().borders(Borders::ALL).title(format!(" {} (↑↓ Enter, Esc) ", self.menu_title)))
+                    .highlight_style(Style::default().add_modifier(Modifier::REVERSED)),
+                r,
+                &mut state,
+            );
+        }
+        if self.focus == Focus::TaskForm
+            && let Some(form) = &self.form
+        {
+            let r = centered(area, 90, (form.fields.len() as u16 * 2 + 5).min(26));
+            f.render_widget(Clear, r);
+            let lines: Vec<Line> = form
+                .fields
                 .iter()
                 .enumerate()
-                .map(|(i, (id, tool, pid))| {
-                    let mark = if i == self.tool_picker_idx { "▶ " } else { "  " };
-                    Line::from(format!("{mark}{tool:<12} {id}  pid {}", pid.map(|p| p.to_string()).unwrap_or("-".into())))
+                .flat_map(|(i, field)| {
+                    [
+                        Line::styled(
+                            format!(
+                                "{} {} {} allowed={}",
+                                if i == form.index { "▶" } else { " " },
+                                field.name,
+                                if field.spec["required"] == true { "(required)" } else { "(optional)" },
+                                field.spec["allowed"]
+                            ),
+                            Style::default().fg(if i == form.index { Color::Yellow } else { Color::Gray }),
+                        ),
+                        Line::from(format!("  {}", field.value)),
+                    ]
                 })
                 .collect();
             f.render_widget(
-                Paragraph::new(items).block(Block::default().borders(Borders::ALL).title(" attach tool (↑↓ enter, esc) ")),
+                Paragraph::new(lines)
+                    .scroll(((form.index * 2).saturating_sub(r.height.saturating_sub(5) as usize) as u16, 0))
+                    .block(
+                        Block::default()
+                            .borders(Borders::ALL)
+                            .title(format!(" task {} — Tab fields, Enter next/preview, Esc cancel ", form.name)),
+                    ),
                 r,
             );
         }
-        if self.focus == Focus::Filter {
+        if matches!(self.focus, Focus::Filter | Focus::ServiceFilter) {
             let r = Rect {
                 x: area.x + 1,
                 y: area.y + area.height.saturating_sub(3),
@@ -130,15 +189,35 @@ impl Ui {
                 height: 1,
             };
             f.render_widget(
-                Paragraph::new(format!("/{}", self.filter_input)).style(Style::default().fg(Color::Black).bg(Color::Yellow)),
+                Paragraph::new(if self.focus == Focus::ServiceFilter {
+                    format!("services (@group, tag, name, state): {}", self.service_query)
+                } else {
+                    format!("/{}", self.filter_input)
+                })
+                .style(Style::default().fg(Color::Black).bg(Color::Yellow)),
                 r,
             );
         }
         if self.focus == Focus::Help {
             let r = centered(area, 70, 18);
             f.render_widget(Clear, r);
-            let text = "Service list keys\n  ↑/↓ j/k  select (selection follows the service id)\n  space    mark/unmark for batch actions\n  s/x/r/L  start / stop / restart / reload (confirmation shows exact targets)\n  p/P      pause / resume automatic recovery\n  B        reset recovery budget\n  X        cancel the selected service's current operation\n  Tab      switch log source (business output, files, actions, events)\n  f        pause/resume following  │  PgUp/PgDn scroll\n  w        wrap long lines │ C clear local view (server history kept)\n  o        toggle active operations view\n  /        filter log lines (Esc or empty clears) │ + / - zoom the log pane\n  t / T    start declared tool / choose which running tool to attach\n  q        quit this client (manager and tasks keep running)\n\nTool view: Ctrl-A Esc returns; all other keys go to the tool.";
+            let text = "Service list keys\n  ↑/↓ j/k  select (selection follows the service id)\n  g / S    filter services (@group, tag, state) / change sort\n  space    mark/unmark for batch actions\n  s/x/r/L  start / stop / restart / reload (confirmation shows exact targets)\n  p/P      pause / resume automatic recovery\n  B        reset recovery budget\n  X        cancel the selected service's current operation\n  Tab      switch log source (business output, files, actions, events)\n  f        pause/resume following  │  PgUp/PgDn scroll\n  w        wrap long lines │ C clear local view (server history kept)\n  o        toggle active operations view\n  /        filter log lines (Esc or empty clears) │ + / - zoom the log pane\n  m        operation menu (unavailable reasons shown)\n  a        choose maintenance command and enter its parameters\n  t / T    choose declared tool / choose tool task to attach\n  E        end a tool task  │ Q end this frontend session\n  q        quit this client (manager and tasks keep running)\n\nTool view: Ctrl-A Esc returns; all other keys go to the tool.";
             f.render_widget(Paragraph::new(text).block(Block::default().borders(Borders::ALL).title(" help ")), r);
+        }
+    }
+
+    fn impact_description(&self, action: &str, plan: &serde_json::Value) -> String {
+        let declared = action
+            .strip_prefix("tool:")
+            .map(|n| &self.config["tools"][n])
+            .or_else(|| action.strip_prefix("task:").map(|n| &self.config["actions"][n]));
+        if let Some(d) = declared {
+            format!(
+                "concurrency={}, pause recovery={}, timeout={}, idle={}, max runtime={}",
+                d["concurrency"], d["pause_recovery"], d["timeout"], d["idle_timeout"], d["max_runtime"]
+            )
+        } else {
+            plan["impact"].as_str().unwrap_or("only the displayed targets are changed").into()
         }
     }
 
@@ -180,7 +259,13 @@ impl Ui {
         let title = if svcs.is_empty() {
             " services (empty project) ".to_string()
         } else {
-            format!(" services ({}) ", svcs.len())
+            format!(
+                " services ({}/{}) {} marked={} ",
+                svcs.len(),
+                self.all_services().len(),
+                ["config order", "name", "state"][self.service_sort as usize],
+                self.marked.len()
+            )
         };
         f.render_stateful_widget(
             List::new(items)
@@ -310,28 +395,44 @@ impl Ui {
     }
 
     fn draw_ops(&self, f: &mut Frame, area: Rect) {
-        let ops = self.snap["active_operations"].as_array().cloned().unwrap_or_default();
+        let mut ops = self.snap["active_operations"].as_array().cloned().unwrap_or_default();
+        if let Some(last) = &self.last_operation
+            && !ops.iter().any(|o| o["operation_id"] == last["operation_id"])
+        {
+            ops.push(last.clone());
+        }
         let lines: Vec<Line> = if ops.is_empty() {
             vec![Line::from("no active operations")]
         } else {
             ops.iter()
-                .map(|o| {
-                    Line::from(format!(
+                .flat_map(|o| {
+                    let mut lines = vec![Line::from(format!(
                         "{} {} {} {} {}",
                         o["operation_id"].as_str().unwrap_or(""),
                         o["action"].as_str().unwrap_or(""),
                         o["source"].as_str().unwrap_or(""),
-                        o["phase"].as_str().unwrap_or(""),
+                        o["outcome"].as_str().or(o["phase"].as_str()).unwrap_or(""),
                         o["targets"]
                             .as_array()
                             .map(|t| t.iter().filter_map(|x| x["service_id"].as_str()).collect::<Vec<_>>().join(","))
                             .unwrap_or_default()
-                    ))
+                    ))];
+                    for item in o["items"].as_array().into_iter().flatten() {
+                        lines.push(Line::from(format!(
+                            "  {}: {} {} cleanup={} {}",
+                            item["service_id"].as_str().unwrap_or(""),
+                            item["phase"].as_str().unwrap_or(""),
+                            item["outcome"].as_str().unwrap_or("pending"),
+                            item["cleanup"],
+                            item["message"].as_str().unwrap_or("")
+                        )));
+                    }
+                    lines
                 })
                 .collect()
         };
         f.render_widget(
-            Paragraph::new(lines).block(Block::default().borders(Borders::ALL).title(" active operations ")),
+            Paragraph::new(lines).block(Block::default().borders(Borders::ALL).title(" operations / last result ")),
             area,
         );
     }

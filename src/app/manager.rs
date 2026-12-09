@@ -47,6 +47,8 @@ pub enum ServeOutcome {
 pub struct Manager {
     pub core: Mutex<Core>,
     writer: std::sync::mpsc::Sender<CommitRequest>,
+    /// Writer FIFO revision, independent of the order async waiters observe their ACKs.
+    next_commit_revision: std::sync::atomic::AtomicU64,
     pub ident: ManagerIdent,
     pub logs: LogHub,
     pub view_tx: watch::Sender<u64>,
@@ -67,6 +69,9 @@ pub struct Manager {
     /// Test pause points (inactive unless armed).
     hooks_arc: Arc<hooks::Hooks>,
     pub launch_env: BTreeMap<String, String>,
+    /// Rotation bookkeeping for `manager.log` (TECHNICAL-DESIGN §13.4). Only the writer side
+    /// (the periodic task below) mutates it; readers of the log never rotate it.
+    pub diag: Mutex<crate::output::DiagState>,
 }
 
 pub type M = Arc<Manager>;
@@ -74,12 +79,18 @@ pub type M = Arc<Manager>;
 /// Snapshot-budget check for callers that already hold the domain lock (admitting a request
 /// happens under it, so taking the lock again would deadlock).
 pub fn capacity_error_locked(c: &Core) -> Option<String> {
+    capacity_error_for_locked(c, false)
+}
+
+/// Ordinary work leaves one operation's growth budget for stopping/exiting under pressure.
+pub(crate) fn capacity_error_for_locked(c: &Core, stopping: bool) -> Option<String> {
     let limits = &c.cfg.limits;
     let in_flight = c.state.operations.iter().filter(|o| !o.is_terminal()).count() as u64 + 1;
-    let need = c.snapshot_bytes.saturating_add(in_flight.saturating_mul(limits.operation_state_bytes));
+    let slots = in_flight + u64::from(!stopping);
+    let need = c.snapshot_bytes.saturating_add(slots.saturating_mul(limits.operation_state_bytes));
     if need > limits.max_state_bytes {
         return Some(format!(
-            "state snapshot budget would be exceeded: about {need} bytes for {in_flight} operation(s) (current {} + {} reserved each) against a limit of {}",
+            "state snapshot budget would be exceeded: about {need} bytes for {slots} operation slot(s), including stop headroom when applicable (current {} + {} reserved each) against a limit of {}",
             c.snapshot_bytes, limits.operation_state_bytes, limits.max_state_bytes
         ));
     }
@@ -89,6 +100,7 @@ pub fn capacity_error_locked(c: &Core) -> Option<String> {
 impl Manager {
     pub fn new(core: Core, writer: std::sync::mpsc::Sender<CommitRequest>, ident: ManagerIdent, launch_env: BTreeMap<String, String>) -> M {
         let limits = core.cfg.limits.clone();
+        let revision = core.state_revision;
         let logs = LogHub::new(LogLimits {
             history_bytes: limits.log_history_bytes,
             history_records: limits.log_history_records,
@@ -100,6 +112,7 @@ impl Manager {
         Arc::new(Manager {
             core: Mutex::new(core),
             writer,
+            next_commit_revision: std::sync::atomic::AtomicU64::new(revision),
             ident,
             logs,
             view_tx,
@@ -122,6 +135,7 @@ impl Manager {
             hook_log: Mutex::new(Vec::new()),
             hooks_arc: Arc::new(hooks::Hooks::default()),
             launch_env,
+            diag: Mutex::new(crate::output::DiagState::default()),
         })
     }
 
@@ -142,25 +156,74 @@ impl Manager {
     /// Enqueue one complete-snapshot candidate.
     ///
     /// The writer serialises commits in FIFO order and the domain lock makes the enqueue order
-    /// equal to the mutation order, so the candidate for the n-th queued commit is exactly the
-    /// state that will be authoritative at revision `state_revision + n - 1`.
-    fn enqueue(&self, core: &mut Core) -> tokio::sync::oneshot::Receiver<Result<CommitAck, CommitError>> {
+    /// equal to the mutation order. ACK futures may resume out of order: the highest observed
+    /// revision plus the number of pending waiters is therefore NOT the writer's next revision.
+    fn enqueue(self: &Arc<Self>, core: &mut Core, recovering: bool) -> tokio::sync::oneshot::Receiver<Result<CommitAck, CommitError>> {
         core.mutation_seq += 1;
-        let expected_revision = core.state_revision + core.commits_in_flight;
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        if self
-            .writer
-            .send(CommitRequest {
-                mutation_seq: core.mutation_seq,
-                expected_revision,
-                state: core.state.clone(),
-                reply: tx,
-            })
-            .is_err()
-        {
-            // writer is gone: the receiver resolves to Err
+        let sequence = core.mutation_seq;
+        let expected_revision = self.next_commit_revision.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        core.commits_in_flight += 1;
+        let (writer_reply, writer_ack) = tokio::sync::oneshot::channel();
+        let (reply, ack) = tokio::sync::oneshot::channel();
+        let _ = self.writer.send(CommitRequest {
+            mutation_seq: sequence,
+            expected_revision,
+            state: core.state.clone(),
+            reply: writer_reply,
+        });
+        // Accounting belongs to the manager, not to the lifetime of an API/worker waiter.
+        // Dropping a waiting future must not leave a phantom in-flight commit forever.
+        let manager = self.clone();
+        tokio::spawn(async move {
+            manager.hooks().point(hooks::COMMIT).await;
+            manager.hooks().point(&format!("commit_ack:{sequence}")).await;
+            let result = writer_ack.await.unwrap_or_else(|_| Err(CommitError::Rejected("state writer stopped".into())));
+            manager.commit_acknowledged(&result, recovering);
+            let _ = reply.send(result);
+        });
+        ack
+    }
+
+    fn commit_acknowledged(&self, result: &Result<CommitAck, CommitError>, recovering: bool) {
+        let first_failure = {
+            let mut c = self.lock();
+            c.commits_in_flight = c.commits_in_flight.saturating_sub(1);
+            match result {
+                Ok(ack) => {
+                    if ack.revision >= c.state_revision {
+                        c.state_revision = ack.revision;
+                        if ack.payload_bytes > 0 {
+                            c.snapshot_bytes = ack.payload_bytes;
+                        }
+                    }
+                    if recovering {
+                        c.restricted = None;
+                        self.touch(&mut c);
+                    }
+                    false
+                }
+                Err(error) => {
+                    // Publish failure atomically with draining this ACK, so a retry cannot
+                    // see zero pending ACKs and then be restricted again by this old error.
+                    let first = c.restricted.is_none();
+                    c.restricted = Some(format!("{RESTRICT_STORAGE}{error}"));
+                    self.touch(&mut c);
+                    first
+                }
+            }
+        };
+        match result {
+            Ok(_) => self.last_commit_ms.store(now_ms(), std::sync::atomic::Ordering::Relaxed),
+            Err(error) => {
+                self.event(
+                    "storage",
+                    &format!("state commit failed: {error}; new dispatch suspended until a full snapshot commits"),
+                );
+                if first_failure {
+                    self.storage_retry_wake.notify_one();
+                }
+            }
         }
-        rx
     }
 
     /// Apply a durable mutation and wait until it is committed. Side effects belonging to
@@ -171,7 +234,7 @@ impl Manager {
     /// so callers do not proceed to new side effects. The next successful full-snapshot
     /// commit (automatic retry or `dw manager storage-retry`) persists everything at once;
     /// no rollback is needed because each commit is a complete snapshot.
-    pub async fn persist<R>(&self, f: impl FnOnce(&mut Core) -> R) -> Result<R, String> {
+    pub async fn persist<R>(self: &Arc<Self>, f: impl FnOnce(&mut Core) -> R) -> Result<R, String> {
         let (r, rx) = {
             let mut c = self.lock();
             let r = f(&mut c);
@@ -179,64 +242,18 @@ impl Manager {
             if let Some(reason) = &c.restricted {
                 return Err(format!("storage unavailable ({reason}); change kept in memory, pending commit"));
             }
-            let rx = self.enqueue(&mut c);
-            c.commits_in_flight += 1;
-            (r, rx)
+            (r, self.enqueue(&mut c, false))
         };
-        // test point: the commit is in flight; its acknowledgement is delayed while armed
-        self.hooks().point(hooks::COMMIT).await;
         match rx.await {
-            Ok(Ok(ack)) => {
-                self.last_commit_ms.store(now_ms(), std::sync::atomic::Ordering::Relaxed);
-                let mut c = self.lock();
-                c.commits_in_flight = c.commits_in_flight.saturating_sub(1);
-                if ack.revision > c.state_revision {
-                    c.state_revision = ack.revision;
-                }
-                if ack.payload_bytes > 0 {
-                    c.snapshot_bytes = ack.payload_bytes;
-                }
-                Ok(r)
-            }
-            Ok(Err(e)) => {
-                let msg = e.to_string();
-                {
-                    let mut c = self.lock();
-                    // A rejected candidate leaves the queued count unknowable: no new commit is
-                    // enqueued until a successful retry rebuilds the chain from state_revision.
-                    c.commits_in_flight = 0;
-                }
-                self.enter_storage_restricted(&msg);
-                Err(msg)
-            }
-            Err(_) => {
-                self.lock().commits_in_flight = 0;
-                self.enter_storage_restricted("state writer stopped");
-                Err("state writer stopped".into())
-            }
-        }
-    }
-
-    fn enter_storage_restricted(&self, msg: &str) {
-        let first = {
-            let mut c = self.lock();
-            let first = c.restricted.is_none();
-            c.restricted = Some(format!("{RESTRICT_STORAGE}{msg}"));
-            self.touch(&mut c);
-            first
-        };
-        self.event(
-            "storage",
-            &format!("state commit failed: {msg}; new dispatch suspended until a full snapshot commits"),
-        );
-        if first {
-            self.storage_retry_wake.notify_one();
+            Ok(Ok(_)) => Ok(r),
+            Ok(Err(error)) => Err(error.to_string()),
+            Err(_) => Err("commit acknowledgement task stopped".into()),
         }
     }
 
     /// Commit the complete current in-memory snapshot again; clears a commit-time storage
     /// restriction on success. Load-time restrictions are never cleared here.
-    pub async fn storage_retry(&self) -> Result<u64, String> {
+    pub async fn storage_retry(self: &Arc<Self>) -> Result<u64, String> {
         let rx = {
             let mut c = self.lock();
             match &c.restricted {
@@ -245,31 +262,22 @@ impl Manager {
                 Some(r) if r.contains("writer stopped") => return Err("the state writer thread has stopped; restart the manager (dw manager shutdown is blocked; use SIGKILL and start again — the next run reconciles)".into()),
                 _ => {}
             }
-            self.enqueue(&mut c)
+            if c.commits_in_flight != 0 {
+                return Err("waiting for all previous commit acknowledgements before retrying storage".into());
+            }
+            self.next_commit_revision.store(c.state_revision, std::sync::atomic::Ordering::Relaxed);
+            self.enqueue(&mut c, true)
         };
         match rx.await {
             Ok(Ok(ack)) => {
-                {
-                    let mut c = self.lock();
-                    c.restricted = None;
-                    if ack.revision > c.state_revision {
-                        c.state_revision = ack.revision;
-                    }
-                    self.touch(&mut c);
-                }
-                self.last_commit_ms.store(now_ms(), std::sync::atomic::Ordering::Relaxed);
                 self.event(
                     "storage",
                     &format!("state committed at revision {}; restriction cleared, dispatch resumed", ack.revision),
                 );
                 Ok(ack.revision)
             }
-            Ok(Err(e)) => {
-                let mut c = self.lock();
-                c.restricted = Some(format!("{RESTRICT_STORAGE}{e}"));
-                Err(e.to_string())
-            }
-            Err(_) => Err("state writer stopped".into()),
+            Ok(Err(error)) => Err(error.to_string()),
+            Err(_) => Err("commit acknowledgement task stopped".into()),
         }
     }
 
@@ -294,6 +302,27 @@ impl Manager {
     pub fn hook_expansions(&self, op_id: &str, sid: &str, label: &str) -> usize {
         let want = format!("{op_id}:{sid}:{label}");
         self.hook_log.lock().unwrap().iter().filter(|x| **x == want).count()
+    }
+
+    /// Bounded diagnostic history; recording hook execution must not grow for the lifetime
+    /// of a resident manager. Business audit results remain in the retained operations.
+    pub(crate) fn record_hook(&self, op_id: &str, sid: &str, label: &str) {
+        let mut history = self.hook_log.lock().unwrap();
+        if history.len() >= 4096 {
+            history.drain(..1024);
+        }
+        history.push(format!("{op_id}:{sid}:{label}"));
+    }
+
+    pub(crate) fn prune_output_history(&self) {
+        let retained: std::collections::BTreeSet<String> = self.lock().state.operations.iter().map(|o| o.id.clone()).collect();
+        for source in self.logs.list() {
+            if let Some(op) = source.source_id.strip_prefix("op:")
+                && !retained.contains(op)
+            {
+                self.logs.remove(&source.source_id);
+            }
+        }
     }
 
     pub fn test_hooks(&self) -> Arc<hooks::Hooks> {

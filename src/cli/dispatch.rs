@@ -7,7 +7,6 @@ use super::render::{Out, render_op_env, render_services};
 use super::request::{connect, simple_get, submit_op, wait_op};
 use super::sessions::cmd_session;
 use super::tools::cmd_tool;
-use crate::app::lifecycle::{self, Paths};
 use crate::client::Client;
 use serde_json::{Value, json};
 
@@ -75,6 +74,8 @@ pub(super) async fn dispatch(cmd: Cmd) -> i32 {
         }
         Cmd::Task(TaskCmd::Run {
             name,
+            yes,
+            services,
             params,
             params_file,
             wait,
@@ -98,7 +99,9 @@ pub(super) async fn dispatch(cmd: Cmd) -> i32 {
                     }
                 }
             }
-            submit_op(&format!("task:{name}"), &[], p, &c, wait, &wait_timeout, true).await
+            // A74: `runtime` tasks take their targets here; the manager rejects the call when
+            // the task needs targets and none were given, instead of silently doing nothing.
+            submit_op(&format!("task:{name}"), &services, p, &c, wait, &wait_timeout, yes).await
         }
         Cmd::Operation(OpCmd::Get { id, wait, wait_timeout, c }) => {
             let out = Out::new(&c);
@@ -217,6 +220,7 @@ pub(super) async fn dispatch(cmd: Cmd) -> i32 {
                 RecoveryCmd::Resume(t) => ("resume", t),
                 RecoveryCmd::Reset(t) => ("reset", t),
                 RecoveryCmd::Reverify(t) => ("reverify", t),
+                RecoveryCmd::RetryCleanup(t) => ("retry-cleanup", t),
             };
             let out = Out::new(&t.c);
             match connect(&t.c, true).await {
@@ -316,16 +320,22 @@ pub(super) async fn dispatch(cmd: Cmd) -> i32 {
         Cmd::Manager(ManagerCmd::Health(c)) => simple_get(&c.c, "/v1/health", |v| serde_json::to_string_pretty(v).unwrap()).await,
         Cmd::Manager(ManagerCmd::Shutdown {
             stop_daemons,
+            all_daemons,
             wait,
             wait_timeout,
             c,
-        }) => cmd_shutdown(stop_daemons, wait, &wait_timeout, &c).await,
+        }) => cmd_shutdown(stop_daemons, all_daemons, wait, &wait_timeout, &c).await,
         Cmd::Instances(InstancesCmd::List(c)) => {
             let out = Out::new(&c.c);
-            let root = crate::platform::deployment_root();
-            let paths = Paths::new(&root.path);
-            let d = lifecycle::read_discovery(&paths);
-            let held = crate::platform::lock_held(&paths.manager_lock()).ok();
+            let d = crate::client::discover().ok();
+            let root = d
+                .as_ref()
+                .and_then(|d| d.diagnostics.parent())
+                .map(std::path::Path::to_path_buf)
+                .unwrap_or_else(|| crate::platform::deployment_root().path);
+            let held = crate::platform::domain_owner()
+                .ok()
+                .map(|owner| matches!(owner, crate::platform::DomainOwner::Busy(_)));
             let reach = match &d {
                 Some(_) => match Client::connect(None, false).await {
                     Ok(cl) => json!({"reachable": true, "hello": cl.hello}),
@@ -333,13 +343,13 @@ pub(super) async fn dispatch(cmd: Cmd) -> i32 {
                 },
                 None => json!({"reachable": false}),
             };
-            let v = json!({"output_version": 1, "deployment_root": root.path, "manager_lock_held": held, "managers": d.iter().collect::<Vec<_>>(), "status": reach});
+            let v = json!({"output_version": 1, "deployment_root": root, "manager_lock_held": held, "managers": d.iter().collect::<Vec<_>>(), "status": reach});
             out.print(&v, |v| match &d {
                 Some(d) => format!(
                     "deployment {} ({})\n  project {}  run {}  pid {}  mode {:?}  reachable={}",
                     d.deployment_id, d.deployment_scope, d.project_id, d.manager_run_id, d.pid, d.launch_mode, v["status"]["reachable"]
                 ),
-                None => format!("no manager in deployment {} (lock held: {:?})", root.path.display(), held),
+                None => format!("no manager in deployment {} (lock held: {:?})", root.display(), held),
             });
             0
         }

@@ -163,7 +163,32 @@ pub fn spawn_file_tailer(src: Arc<LogSource>, path: PathBuf, max_line_bytes: usi
                     let path_md = tokio::fs::metadata(&path).await;
                     match path_md {
                         Ok(md) if ident(&md) != o.ident && o.ident.is_some() => {
-                            // Rotated: old handle already drained to EOF.
+                            // The writer may have appended its last bytes after our EOF read
+                            // but before renaming the path. Drain again after observing the
+                            // replacement so that these bytes precede the new generation.
+                            loop {
+                                match o.file.read(&mut buf).await {
+                                    Ok(0) => break,
+                                    Ok(n) => {
+                                        o.offset += n as u64;
+                                        dec.feed(&buf[..n], &mut lines);
+                                        push_lines(&src, StreamKind::File, Some(&gen_s), &mut lines);
+                                    }
+                                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                                    Err(e) => {
+                                        src.push(
+                                            StreamKind::Event,
+                                            Some(&gen_s),
+                                            &format!("[dw] old rotated file could not be fully drained: {e}"),
+                                            false,
+                                        );
+                                        break;
+                                    }
+                                }
+                                if cancel.is_cancelled() {
+                                    break;
+                                }
+                            }
                             dec.finish(&mut lines);
                             push_lines(&src, StreamKind::File, Some(&gen_s), &mut lines);
                             src.push(StreamKind::Event, Some(&gen_s), "[dw] file rotated", false);

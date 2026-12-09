@@ -20,7 +20,13 @@ fn spec(argv: &[&str], retain: bool) -> ToolSpec {
 }
 
 fn pty_available() -> bool {
-    portable_pty::native_pty_system().openpty(portable_pty::PtySize::default()).is_ok()
+    match portable_pty::native_pty_system().openpty(portable_pty::PtySize::default()) {
+        Ok(_) => true,
+        Err(e) => {
+            assert!(std::env::var_os("DW_TEST_REQUIRE_PTY").is_none(), "a real PTY is required: {e}");
+            false
+        }
+    }
 }
 
 /// Spawn with a real PTY; if this environment forbids opening PTYs (e.g. a

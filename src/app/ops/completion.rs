@@ -8,11 +8,27 @@ use std::collections::BTreeSet;
 /// Finalize: aggregate outcome, release claims, budgets, suppressions for cancel.
 pub async fn finalize(m: &M, op_id: &str, forced: Option<Outcome>, error: Option<String>) {
     let cfg = m.cfg();
-    let _ = m
+    let committed = m
         .persist(|c| {
+            if let Some(op) = c.state.op_mut(op_id) {
+                let unresolved: BTreeSet<_> = op
+                    .steps
+                    .iter()
+                    .filter(|s| s.state == StepState::Unknown)
+                    .filter_map(|s| s.service_id.clone())
+                    .collect();
+                for item in &mut op.items {
+                    if unresolved.contains(&item.service_id) {
+                        item.cleanup = Some("incomplete".into());
+                        if item.outcome == Some(Outcome::Success) {
+                            item.outcome = Some(Outcome::Unknown);
+                        }
+                    }
+                }
+            }
             let Some(o) = c.state.op(op_id).cloned() else { return };
             let outcomes: Vec<Outcome> = o.items.iter().map(|i| i.outcome.unwrap_or(Outcome::Unknown)).collect();
-            let agg = forced.unwrap_or_else(|| {
+            let mut agg = forced.unwrap_or_else(|| {
                 if o.cancel_requested && outcomes.iter().any(|x| *x != Outcome::Success) {
                     Outcome::Cancelled
                 } else if outcomes.is_empty() || outcomes.iter().all(|x| *x == Outcome::Success) {
@@ -27,6 +43,11 @@ pub async fn finalize(m: &M, op_id: &str, forced: Option<Outcome>, error: Option
                     Outcome::Failed
                 }
             });
+            // The primary command may succeed while mandatory cleanup fails. Keep its raw
+            // action_result, but never publish a completely successful operation in that case.
+            if agg == Outcome::Success && o.items.iter().any(|i| i.cleanup.as_deref() == Some("incomplete")) {
+                agg = Outcome::Failed;
+            }
             let now = now_ms();
             // cancellation suppressions
             if o.cancel_requested {
@@ -68,7 +89,7 @@ pub async fn finalize(m: &M, op_id: &str, forced: Option<Outcome>, error: Option
                     .any(|s| matches!(s.state, StepState::Released | StepState::Finished | StepState::Unknown));
                 let unknown = o.steps.iter().any(|s| s.state == StepState::Unknown);
                 for t in &o.targets {
-                    let interval = cfg.services.get(&t.service_id).map(|s| s.recovery.interval.0 as i64).unwrap_or(5000);
+                    let rec = cfg.services.get(&t.service_id).map(|s| s.recovery.clone());
                     if let Some(r) = c.state.services.get_mut(&t.service_id) {
                         if !unknown && let Some(p) = r.budget.reserved.iter().position(|a| a == att) {
                             r.budget.reserved.remove(p);
@@ -76,7 +97,11 @@ pub async fn finalize(m: &M, op_id: &str, forced: Option<Outcome>, error: Option
                                 r.budget.used += 1;
                             }
                         }
+                        // The next attempt is spaced by the count already consumed, so the
+                        // interval is chosen once, in this terminal commit (§6.4). Manual
+                        // starts and planned starts never rewrite this instant.
                         if o.source == Source::Recovery {
+                            let interval = rec.as_ref().map(|rc| rc.next_interval(r.budget.used).0 as i64).unwrap_or(5000);
                             r.budget.next_allowed_ms = now + interval;
                         }
                         if let Some(tk) = r.planned.as_mut()
@@ -98,6 +123,7 @@ pub async fn finalize(m: &M, op_id: &str, forced: Option<Outcome>, error: Option
                 }
             }
             if let Some(op) = c.state.op_mut(op_id) {
+                op.result_pending = true;
                 op.phase = Phase::Terminal;
                 op.outcome = Some(agg);
                 op.ended_ms = Some(now);
@@ -122,6 +148,19 @@ pub async fn finalize(m: &M, op_id: &str, forced: Option<Outcome>, error: Option
             }
         })
         .await;
+    {
+        let mut c = m.lock();
+        if let Some(op) = c.state.op_mut(op_id) {
+            op.result_pending = false;
+            if let Err(error) = committed {
+                op.outcome = Some(Outcome::Unknown);
+                op.error = Some(format!(
+                    "final result could not be durably saved: {error}; completed action results remain visible"
+                ));
+            }
+        }
+        m.touch(&mut c);
+    }
     m.op_cancel.lock().unwrap().remove(op_id);
     m.budget.finish(crate::app::budget::Class::Completion, op_id);
     let (out, act) = { m.lock().state.op(op_id).map(|o| (o.outcome, o.action.name())).unwrap_or((None, String::new())) };

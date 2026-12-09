@@ -22,7 +22,7 @@ pub(super) async fn reconcile(m: &M, opts: &BootOpts, cand: &crate::config::Froz
                 None
             }
         },
-        _ if first_project => Some(cfg.services.keys().cloned().collect()),
+        _ if first_project => Some(cfg.ordered_services().map(|s| s.id.clone()).collect()),
         _ => None,
     };
     if let Some(e) = sel_err {
@@ -48,8 +48,16 @@ pub(super) async fn reconcile(m: &M, opts: &BootOpts, cand: &crate::config::Froz
             c.state.runs.drain(..n);
         }
         c.state.current_config = Some(ConfigRef { candidate_digest: digest.clone(), config_revision: rev.clone() });
+        // Record which boot this state belongs to: external identity evidence written by a
+        // service locator is only comparable inside the same boot (reboot / container
+        // recreation invalidates it), see TECHNICAL-DESIGN §7.3.
+        c.state.boot_generation = platform::boot_generation();
         // previous-run operations
-        let prev_ops: Vec<String> = c.state.operations.iter().filter(|o| !o.is_terminal() && o.run_id != run_id).map(|o| o.id.clone()).collect();
+        let prev_ops: Vec<String> = c.state.operations.iter().filter(|o| {
+            o.run_id != run_id && (!o.is_terminal()
+                || (matches!(o.action, Action::Exit | Action::Apply)
+                    && !matches!(o.outcome, Some(Outcome::Success | Outcome::Abandoned))))
+        }).map(|o| o.id.clone()).collect();
         for id in prev_ops {
             let o = c.state.op(&id).cloned().unwrap();
             let is_handoff_apply = apply_op.as_deref() == Some(id.as_str());
@@ -99,6 +107,10 @@ pub(super) async fn reconcile(m: &M, opts: &BootOpts, cand: &crate::config::Froz
             }
             let is_exit = matches!(o.action, Action::Exit | Action::Apply);
             if let Some(op) = c.state.op_mut(&id) {
+                if is_exit && op.outcome.is_some() {
+                    op.extra["previous_outcome"] = serde_json::json!(op.outcome);
+                    op.extra["previous_error"] = serde_json::json!(op.error);
+                }
                 op.phase = Phase::Terminal;
                 op.ended_ms = Some(now);
                 op.outcome = Some(if is_exit { Outcome::Abandoned } else { Outcome::Unknown });

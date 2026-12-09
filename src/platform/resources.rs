@@ -39,6 +39,17 @@ pub fn sample_process(pid: i32, identity: &OsIdentity) -> Result<ProcessSample, 
     })
 }
 
+/// How long the *actual* process behind `identity` has been alive, read from the OS rather
+/// than from when this manager first noticed it. The stable-window reset (PRD F04) must key
+/// off this value so that a manager which starts and adopts a long-running instance satisfies
+/// the window immediately.
+pub fn process_uptime_ms(pid: i32, identity: &OsIdentity) -> Option<u64> {
+    match verify(pid, identity) {
+        ProcLookup::Found(p) if !p.zombie => counters(pid, identity).ok().map(|(_, _, up)| up),
+        _ => None,
+    }
+}
+
 #[cfg(target_os = "macos")]
 fn counters(pid: i32, identity: &OsIdentity) -> Result<(u64, u64, u64), String> {
     let mut task: libc::proc_taskinfo = unsafe { std::mem::zeroed() };
@@ -64,30 +75,24 @@ fn counters(pid: i32, identity: &OsIdentity) -> Result<(u64, u64, u64), String> 
 
 #[cfg(target_os = "linux")]
 fn counters(pid: i32, identity: &OsIdentity) -> Result<(u64, u64, u64), String> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).map_err(|e| e.to_string())?;
-    let close = stat.rfind(')').ok_or("invalid process stat")?;
-    let fields: Vec<&str> = stat[close + 2..].split_whitespace().collect();
-    let number = |index: usize| -> Result<u64, String> {
-        fields
-            .get(index)
-            .ok_or_else(|| "short process stat".to_string())?
-            .parse::<u64>()
-            .map_err(|e| e.to_string())
-    };
     let OsIdentity::Linux { start_ticks, .. } = identity else {
         return Err("OS identity mismatch".into());
     };
-    if fields.get(19).copied() != Some(start_ticks.as_str()) {
-        return Err("process replaced during sampling".into());
+    let bytes = super::linux_proc::read_stat(pid).map_err(|e| format!("read process stat: {e}"))?;
+    let stat = super::linux_proc::parse_stat(pid, &bytes).map_err(|e| e.to_string())?;
+    if start_ticks.parse::<u64>().ok() != Some(stat.start_ticks) || stat.zombie() {
+        return Err("process replaced or exited during sampling".into());
     }
     let ticks_per_sec = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
     let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
     if ticks_per_sec <= 0 || page_size <= 0 {
         return Err("system clock/page size unavailable".into());
     }
-    let ticks = number(11)?.saturating_add(number(12)?);
+    let ticks = stat.user_ticks.saturating_add(stat.system_ticks);
     let cpu_ns = ((ticks as u128 * 1_000_000_000) / ticks_per_sec as u128).min(u64::MAX as u128) as u64;
-    let rss = number(21)?.saturating_mul(page_size as u64);
+    let rss = u64::try_from(stat.rss_pages)
+        .map_err(|_| "invalid process RSS")?
+        .saturating_mul(page_size as u64);
     let uptime = std::fs::read_to_string("/proc/uptime").map_err(|e| e.to_string())?;
     let system_secs = uptime
         .split_whitespace()
@@ -95,7 +100,10 @@ fn counters(pid: i32, identity: &OsIdentity) -> Result<(u64, u64, u64), String> 
         .ok_or("invalid system uptime")?
         .parse::<f64>()
         .map_err(|e| e.to_string())?;
-    let uptime_ms = ((system_secs - number(19)? as f64 / ticks_per_sec as f64).max(0.0) * 1000.0) as u64;
+    if !system_secs.is_finite() || system_secs < 0.0 {
+        return Err("invalid system uptime".into());
+    }
+    let uptime_ms = ((system_secs - stat.start_ticks as f64 / ticks_per_sec as f64).max(0.0) * 1000.0) as u64;
     Ok((cpu_ns, rss, uptime_ms))
 }
 

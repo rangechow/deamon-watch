@@ -1,0 +1,378 @@
+use crate::terminal::{ScreenSnapshot, TermClientFrame, TermFrame};
+use crate::tui::background::{Cmd, Msg};
+use ratatui::style::{Color, Style};
+use ratatui::text::{Line, Span};
+use serde_json::Value;
+use std::collections::BTreeMap;
+use std::collections::VecDeque;
+use std::time::Instant;
+
+use super::menu::{MenuItem, TaskForm};
+
+type Confirmation = (String, Vec<String>, BTreeMap<String, String>, Value);
+
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub(super) enum Focus {
+    List,
+    Tool,
+    Confirm,
+    Help,
+    /// Typing a log filter (`/`); the pattern applies to incoming and stored lines.
+    Filter,
+    ServiceFilter,
+    /// Choosing a running tool task to attach (`T`).
+    Menu,
+    TaskForm,
+}
+
+pub(super) struct Ui {
+    pub(super) project: Option<String>,
+    pub(super) read_only: bool,
+    pub(super) snap: Value,
+    pub(super) stale: Option<String>,
+    pub(super) selected: Option<String>,
+    pub(super) marked: std::collections::BTreeSet<String>,
+    pub(super) log_source_idx: usize,
+    pub(super) log_generation: u64,
+    pub(super) log_lines: VecDeque<Line<'static>>,
+    pub(super) log_paused: bool,
+    pub(super) log_wrap: bool,
+    pub(super) log_scroll: usize,
+    pub(super) notices: VecDeque<(Instant, String)>,
+    pub(super) focus: Focus,
+    /// (action, targets, plan returned by the manager)
+    pub(super) confirm: Option<Confirmation>,
+    pub(super) term: Option<ScreenSnapshot>,
+    pub(super) term_task: Option<String>,
+    pub(super) term_generation: u64,
+    pub(super) term_status: String,
+    pub(super) term_finished: bool,
+    pub(super) term_lease: bool,
+    pub(super) ctrl_a: bool,
+    pub(super) input_seq: u64,
+    pub(super) show_ops: bool,
+    /// Case-insensitive substring filter applied to log lines (`None` = show everything).
+    pub(super) filter: Option<String>,
+    pub(super) filter_input: String,
+    /// Log zoom: number of extra columns used for the log pane (0 = default layout).
+    pub(super) zoom: u8,
+    pub(super) menu: Vec<MenuItem>,
+    pub(super) menu_index: usize,
+    pub(super) menu_title: String,
+    pub(super) form: Option<TaskForm>,
+    pub(super) config: Value,
+    pub(super) session: Value,
+    pub(super) session_ended: Option<String>,
+    pub(super) last_operation: Option<Value>,
+    pub(super) size: (u16, u16),
+    pub(super) selection_initialized: bool,
+    pub(super) service_query: String,
+    pub(super) service_sort: u8,
+}
+
+pub(super) fn live_color(s: &str) -> Color {
+    match s {
+        "alive" => Color::Green,
+        "absent" => Color::DarkGray,
+        "zombie" => Color::Magenta,
+        "unknown" => Color::Yellow,
+        _ => Color::Gray,
+    }
+}
+
+impl Ui {
+    pub(super) fn new(project: Option<String>, read_only: bool, session: Value) -> Self {
+        Self {
+            project,
+            read_only,
+            snap: Value::Null,
+            stale: None,
+            selected: None,
+            marked: Default::default(),
+            log_source_idx: 0,
+            log_generation: 0,
+            log_lines: VecDeque::new(),
+            log_paused: false,
+            log_wrap: false,
+            log_scroll: 0,
+            notices: VecDeque::new(),
+            focus: Focus::List,
+            confirm: None,
+            term: None,
+            term_task: None,
+            term_generation: 0,
+            term_status: String::new(),
+            term_finished: false,
+            term_lease: false,
+            ctrl_a: false,
+            input_seq: 0,
+            show_ops: false,
+            filter: None,
+            filter_input: String::new(),
+            zoom: 0,
+            menu: vec![],
+            menu_index: 0,
+            menu_title: String::new(),
+            form: None,
+            config: Value::Null,
+            session: session.clone(),
+            session_ended: None,
+            last_operation: None,
+            size: (80, 24),
+            selection_initialized: false,
+            service_query: String::new(),
+            service_sort: 0,
+        }
+    }
+
+    pub(super) fn all_services(&self) -> Vec<Value> {
+        self.snap["items"].as_array().cloned().unwrap_or_default()
+    }
+
+    pub(super) fn services(&self) -> Vec<Value> {
+        let mut items: Vec<_> = self
+            .all_services()
+            .into_iter()
+            .filter(|s| {
+                self.service_query.split_whitespace().all(|word| {
+                    if let Some(group) = word.strip_prefix('@') {
+                        self.snap["groups"][group]["members"]
+                            .as_array()
+                            .is_some_and(|members| members.iter().any(|m| m == &s["service_id"]))
+                    } else {
+                        let id = s["service_id"].as_str().unwrap_or("");
+                        format!(
+                            "{} {} {} {} {} {}",
+                            id, s["display_name"], s["mode"], s["observed_liveness"], s["recovery"]["state"], self.config["services"][id]["tags"]
+                        )
+                        .to_lowercase()
+                        .contains(&word.to_lowercase())
+                    }
+                })
+            })
+            .collect();
+        if self.service_sort == 1 {
+            items.sort_by_key(|s| s["service_id"].as_str().unwrap_or("").to_string());
+        }
+        if self.service_sort == 2 {
+            items.sort_by_key(|s| {
+                (
+                    s["observed_liveness"].as_str().unwrap_or("").to_string(),
+                    s["service_id"].as_str().unwrap_or("").to_string(),
+                )
+            });
+        }
+        items
+    }
+
+    pub(super) fn filter_selection(&mut self) {
+        if self
+            .selected
+            .as_ref()
+            .is_some_and(|id| !self.services().iter().any(|s| s["service_id"].as_str() == Some(id)))
+        {
+            self.selected = None;
+            self.selection_initialized = true;
+            self.notice("selected service is hidden by the filter; selection cleared (explicit marks retained)".into());
+        }
+    }
+
+    pub(super) fn selected_svc(&self) -> Option<Value> {
+        let sel = self.selected.as_ref()?;
+        self.services().into_iter().find(|s| s["service_id"].as_str() == Some(sel))
+    }
+
+    pub(super) fn sources(&self) -> Vec<String> {
+        let mut v: Vec<String> = self
+            .selected_svc()
+            .and_then(|s| {
+                s["log_sources"]
+                    .as_array()
+                    .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+            })
+            .unwrap_or_default();
+        if let Some(s) = &self.selected {
+            v.push(format!("svc:{s}:actions"));
+        }
+        v.push("events".into());
+        v
+    }
+
+    pub(super) fn current_source(&self) -> String {
+        let s = self.sources();
+        s.get(self.log_source_idx % s.len().max(1)).cloned().unwrap_or_default()
+    }
+
+    pub(super) fn targets(&self) -> Vec<String> {
+        if !self.marked.is_empty() {
+            return self
+                .all_services()
+                .iter()
+                .filter_map(|s| s["service_id"].as_str())
+                .filter(|id| self.marked.contains(*id))
+                .map(String::from)
+                .collect();
+        }
+        self.selected.clone().into_iter().collect()
+    }
+
+    pub(super) fn notice(&mut self, s: String) {
+        self.notices.push_back((Instant::now(), s));
+        while self.notices.len() > 3 {
+            self.notices.pop_front();
+        }
+    }
+
+    pub(super) fn apply(&mut self, m: Msg, cmd: &tokio::sync::mpsc::UnboundedSender<Cmd>) {
+        match m {
+            Msg::Snapshot(v) => {
+                self.snap = v;
+                self.stale = None;
+                let ids: Vec<String> = self.services().iter().filter_map(|s| s["service_id"].as_str().map(String::from)).collect();
+                // stable selection by service id; never silently move to a neighbour
+                match &self.selected {
+                    Some(s) if ids.contains(s) => {}
+                    Some(s) => {
+                        let s = s.clone();
+                        self.notice(format!("selected service '{s}' no longer exists; selection cleared"));
+                        self.selected = None;
+                    }
+                    None if !self.selection_initialized => self.selected = ids.first().cloned(),
+                    None => {}
+                }
+                self.selection_initialized = true;
+                self.marked.retain(|m| {
+                    self.snap["items"]
+                        .as_array()
+                        .is_some_and(|items| items.iter().any(|s| s["service_id"].as_str() == Some(m)))
+                });
+            }
+            Msg::Config(v) => self.config = v,
+            Msg::Session(v) => {
+                // A concurrent poll may arrive before an acknowledged activity response.
+                if v["last_activity_ms"].as_i64().unwrap_or(0) >= self.session["last_activity_ms"].as_i64().unwrap_or(0) {
+                    self.session = v;
+                }
+            }
+            Msg::SessionEnded(e) => self.session_ended = Some(e),
+            Msg::Operation(v) => {
+                self.last_operation = Some(v);
+                self.show_ops = true;
+            }
+            Msg::Disconnected(e) => self.stale = Some(e),
+            Msg::Notice(n) => self.notice(n),
+            Msg::Log { generation, frame } => {
+                if generation != self.log_generation {
+                    return; // late frame from a previous view
+                }
+                let line = match frame["type"].as_str() {
+                    Some("record") => {
+                        let r = &frame["record"];
+                        let ts = crate::util::ms_to_rfc3339(r["ts_ms"].as_i64().unwrap_or(0));
+                        let st = r["stream"].as_str().unwrap_or("");
+                        let color = match st {
+                            "stderr" => Color::Red,
+                            "event" => Color::Cyan,
+                            _ => Color::Reset,
+                        };
+                        Line::from(vec![
+                            Span::styled(format!("{} ", ts.get(11..19).unwrap_or("")), Style::default().fg(Color::DarkGray)),
+                            Span::styled(crate::cli::escape_ctrl(r["text"].as_str().unwrap_or("")), Style::default().fg(color)),
+                        ])
+                    }
+                    Some("gap") => Line::styled(
+                        format!(
+                            "··· gap {}..{} ({}) ···",
+                            frame["from_seq"],
+                            frame["to_seq"],
+                            frame["reason"].as_str().unwrap_or("")
+                        ),
+                        Style::default().fg(Color::Yellow),
+                    ),
+                    Some("error") => Line::styled(
+                        format!("··· {} ···", frame["message"].as_str().unwrap_or("")),
+                        Style::default().fg(Color::Yellow),
+                    ),
+                    Some("end") => Line::styled("··· source closed ···", Style::default().fg(Color::DarkGray)),
+                    _ => return,
+                };
+                self.log_lines.push_back(line);
+                while self.log_lines.len() > 2000 {
+                    self.log_lines.pop_front();
+                }
+                if self.log_paused {
+                    self.log_scroll += 1;
+                }
+            }
+            Msg::Term { generation, frame } => {
+                if generation != self.term_generation {
+                    return;
+                }
+                match frame {
+                    TermFrame::Snapshot { snapshot } => {
+                        if snapshot.invalid {
+                            self.term_status = "terminal state invalid; detach and inspect the task".into();
+                        }
+                        self.term = Some(snapshot)
+                    }
+                    TermFrame::Delta { delta } => {
+                        let ok = self.term.as_ref().map(|t| t.revision == delta.base_revision).unwrap_or(false);
+                        if let (true, Some(t)) = (ok, self.term.as_mut()) {
+                            if delta.cols != t.cols || delta.rows != t.rows {
+                                t.cols = delta.cols;
+                                t.rows = delta.rows;
+                                t.lines.resize(delta.rows as usize, vec![]);
+                            }
+                            for (r, cells) in delta.changed {
+                                if let Some(l) = t.lines.get_mut(r as usize) {
+                                    *l = cells;
+                                }
+                            }
+                            t.cursor = delta.cursor;
+                            t.cursor_visible = delta.cursor_visible;
+                            t.alternate = delta.alternate;
+                            t.revision = delta.revision;
+                        } else {
+                            let _ = cmd.send(Cmd::TermSend(TermClientFrame::Resync));
+                            self.notice("terminal delta out of sequence; resyncing".into());
+                        }
+                    }
+                    TermFrame::Status { status, code } => {
+                        self.term_finished = status != "running";
+                        self.term_status = format!("{status} {}", code.map(|c| format!("(code {c})")).unwrap_or_default());
+                    }
+                    TermFrame::Lease { granted, owner, .. } => {
+                        self.term_lease = granted;
+                        if !granted {
+                            self.term_status = format!("observing (input held by {})", owner.unwrap_or_else(|| "nobody".into()));
+                        } else {
+                            self.term_status = "input lease held".into();
+                            self.input_seq = 0;
+                            let _ = cmd.send(Cmd::TermSend(TermClientFrame::Resize {
+                                cols: self.size.0.saturating_sub(2),
+                                rows: self.size.1.saturating_sub(5),
+                            }));
+                        }
+                    }
+                    TermFrame::Error { message } => self.notice(format!("terminal: {message}")),
+                }
+            }
+            Msg::Plan { action, targets, params, plan } => {
+                let expanded = plan["targets"]
+                    .as_array()
+                    .map(|a| a.iter().filter_map(|x| x["service_id"].as_str().map(String::from)).collect())
+                    .unwrap_or(targets);
+                self.confirm = Some((action, expanded, params, plan));
+                self.focus = Focus::Confirm;
+            }
+            Msg::TermClosed { generation, reason } => {
+                if generation == self.term_generation {
+                    if !self.term_finished {
+                        self.term_status = format!("disconnected: {reason}");
+                    }
+                    self.term_lease = false;
+                }
+            }
+        }
+    }
+}

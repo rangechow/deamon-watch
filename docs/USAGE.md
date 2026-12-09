@@ -4,7 +4,7 @@
 
 ## 编译
 
-本指南在 macOS arm64、Rust 1.100.1 上验证。锁定依赖中的 `uuid` 要求 Rust 1.89 或更新。当前源码在 Linux ARM64 上会因 `getgrouplist` 参数类型不匹配而无法通过编译检查。
+源码构建需要 Rust 1.89 或更新；运行发布版 `dw` 不需要安装 Rust。Tencent Linux x86_64（内核 3.10、glibc 2.17）的构建、发布验证、跨用户授权及 systemd 219 注意事项见 [Linux 部署与发布](LINUX.md)。
 
 先准备稳定版 Rust、Cargo 和系统 C 链接器。首次安装可使用 rustup，已有工具链过旧时可运行 `rustup update stable`。macOS 缺少编译工具时，可用 `xcode-select --install` 安装 Command Line Tools。[Rust 安装说明](https://rust-lang.org/learn/get-started/) · [Apple 命令行工具安装说明](https://developer.apple.com/documentation/xcode/installing-the-command-line-tools/)
 
@@ -40,6 +40,10 @@ printf '%s\n' '../.dw-collection' > deployment-root
 
 路径文件缺失、无法读取或内容为空时继续使用下一项。`dw deployment show` 的 `source` 字段会显示来源，程序旁配置为 `exe:deployment-root`。通过符号链接调用时，读取实际二进制所在目录的配置。`--root`、`DW_ROOT` 和系统配置中的相对路径仍以当前工作目录为基准。服务 YAML 继续由 `-f` 显式指定。
 
+同一机器或独立容器只允许一个管理器。`--root` 选择状态存储位置，不创建新的管理域；客户端从固定发现套接字取得实际管理器位置，并核验内核提供的对端 PID／UID；共享锁文件的内容只作诊断，不用于路由控制请求。macOS 的锁位于 `/tmp/deamon-watch-manager.lock`；Linux 锁名带 PID namespace 标识，以区分独立容器；同目录下对应的 `.discover.sock` 提供只读发现。不使用用户的 `TMPDIR`，也不能删除锁文件来解锁。异常退出若留下其他用户拥有的发现套接字，会明确拒绝启动，须由其所有者确认失效后清理；不会绕过它另开管理器。前台配置交接连续保留域、目录和项目三把锁。
+
+升级到 0.3.0 前，应先明确退出仍运行的旧版管理器；旧二进制没有新的域锁，无法通过升级文件追溯限制它。状态格式保留原字段，新清理记录有兼容缺省值。`DW_ROOT` 是 dw 的路由选项，不再默认继承为业务环境或配置插值来源；业务路径使用独立环境变量，或在 YAML／env_files 中显式声明。
+
 ## 跑通仓库示例
 
 示例中，前台服务 `api` 依赖后台服务 `db`，前台服务 `worker` 又依赖 `api`。配置使用 `/usr/bin/python3` 和 `/bin/sh`。如果 Python 安装在其他位置，将下方示例副本的 `dw.yaml` 中所有 `/usr/bin/python3` 改为实际解释器的绝对路径。参见[示例配置](../examples/demo/dw.yaml)。
@@ -56,7 +60,7 @@ export DEMO_STATE_DIR="$DEMO_DIR/project/run"
 dw deployment init
 ```
 
-`DW_ROOT` 指定管理器的部署目录，用来保存锁、套接字和项目状态。一个部署目录同时只运行一个管理器，管理一个项目。`DEMO_STATE_DIR` 是示例脚本存放 `db.pid` 和 `db.log` 的目录。若另开终端查看，先用 `echo "$DW_ROOT"` 记下部署目录的绝对路径，在新终端设置相同的 `DW_ROOT`，也可以每次使用 `dw --root <部署目录> …`。正式部署请选择持久、可写的目录。
+`DW_ROOT` 指定管理器的部署目录，用来保存锁、套接字和项目状态。一个部署目录同时只运行一个管理器，管理一个项目。`DEMO_STATE_DIR` 是示例脚本存放 `db.pid`、`db.identity.json` 和 `db.log` 的目录。旧版示例如仍有只记录 PID 的在运行实例，先用原脚本正常停止，再切换示例；新版不会仅凭 PID 认领旧实例。若另开终端查看，先用 `echo "$DW_ROOT"` 记下部署目录的绝对路径，在新终端设置相同的 `DW_ROOT`，也可以每次使用 `dw --root <部署目录> …`。正式部署请选择持久、可写的目录。
 
 **2. 校验配置并启动。** 校验会解析 YAML、检查字段和依赖关系。看到 `valid: project demo (3 services)` 后，启动管理器，再等待三个业务进程。
 
@@ -85,7 +89,7 @@ dw manager shutdown --stop-daemons db --wait
 dw instances list
 ```
 
-第一条会停止前台服务、交互工具及点名的 `db`，等待管理器实际退出。此时 `instances list` 应显示 `no manager in deployment`。平时若要保留后台业务，用 `dw manager shutdown --wait`，下次管理器启动时会重新检查仍在运行的 daemon。显式停止 `db` 会保存停服意图。复用该部署做下一次演示时，可在管理器启动后执行 `dw service start -s db --wait`。
+第一条会停止前台服务、交互工具及点名的 `db`，等待管理器实际退出。`--stop-daemons` 可写稳定 ID，也可写 `@分组`（例如 `--stop-daemons @backend`），还可逗号组合；`--all-daemons` 表示一并停止全部已纳入的后台服务。两者互斥；分组为空、未知或展开结果与当前纳入范围不一致时直接报错，不会退化成“停掉全部后台”。此时 `instances list` 应显示 `no manager in deployment`。平时若要保留后台业务，用 `dw manager shutdown --wait`，下次管理器启动时会重新检查仍在运行的 daemon。显式停止 `db` 会保存停服意图。复用该部署做下一次演示时，可在管理器启动后执行 `dw service start -s db --wait`。
 
 ## 为自己的项目写配置
 
@@ -123,7 +127,39 @@ dw --root "$HOME/.dw-heartbeat" run -f dw.yaml
 | 业务文件的位置 | YAML 的 `root_dir` 默认是第一个 `-f` 文件所在目录。服务的 `cwd` 相对此目录解析。命令默认在服务的 `cwd` 下执行，日志文件和 PID 文件的相对路径也以这个目录为基准。 |
 | 命令与环境 | `argv` 每项是一个参数。需要管道、循环或重定向时显式使用 shell。配置支持 `${VAR}` 插值。如需将 shell 正文原样传入，可在命令的 `argv` 同级设 `literal_args: [2]`，表示跳过第 3 项的插值。项目和服务可通过 `env` 或 `env_files` 提供变量。 |
 | 环境差异 | 例如 `dw config validate -f dw.yaml -f production.yaml`。文件按顺序合并，同名映射逐键覆盖，列表整体替换。启动和应用时传同一组 `-f` 参数。`dw config show-effective -f dw.yaml -f production.yaml` 可以在启动前查看合并结果。 |
-| 服务依赖与分组 | 示例中的 `api.depends_on` 指向 `db`，`worker` 与 `api` 使用强依赖。同次操作中按依赖顺序启动、反序停止。强依赖组中某一步失败会阻止组内后续步骤。启动时，所选范围外的依赖需要已经存活。`groups.backend: [api, worker]` 让两者可用 `-s @backend` 一起选中。 |
+| 服务依赖与分组 | 示例中的 `api.depends_on` 指向 `db`，`worker` 与 `api` 使用强依赖。同次操作中按依赖顺序启动、反序停止。强依赖组中某一步失败会阻止组内后续步骤。启动时，所选范围外的依赖需要已经存活。`groups.backend: [api, worker]` 让两者可用 `-s @backend` 一起选中。三种耦合与分组阶段的差别见[依赖耦合与分组阶段](#依赖耦合与分组阶段)。 |
+
+### 依赖耦合与分组阶段
+
+`depends_on` 的取值决定前置的**结果**能影响本目标多少：
+
+| 写法 | 启动时前置失败 | 停止时下游失败 | 范围外前置 | 自动恢复时前置存活 |
+| --- | --- | --- | --- | --- |
+| `db: null` 或 `db: {coupling: order}` | 跳过本目标 | 不中止 | 必须存活 | 要求 |
+| `db: {coupling: after}` | **不跳过，只等它结束** | 不中止 | 不查询 | 不要求 |
+| `db: {coupling: strong}` | 跳过本目标 | 中止 | 必须存活 | 要求 |
+
+`after` 用来表达“先后”而不是“门禁”：脚本驱动的冷启动按名单顺序拉起几十个服务时，一个服务起不来不能让后面的服务不再启动。它仍然参与环检测与重启的停止逆序，只是不传递失败。
+
+分组可以声明阶段，得到“组内并行、组间串行”：
+
+```yaml
+groups:
+  db: [dbproxy, dbproxypp]
+  scene: [scenesvr, dungeonsvr]
+  front: {members: [zonesvr, httpsvr], after: [db, scene]}
+```
+
+`front` 的每个成员都要等到 `db` 与 `scene` 的每个成员（且在同一次操作的目标范围内）结束本次尝试后才开始；`front` 内部成员之间没有额外约束，因此并行。阶段同样是只排先后：`db` 里某成员失败不会阻止 `front`，需要硬门禁时改用 `strong` 边。阶段与 `depends_on` 约束同一个启动顺序，两者矛盾（形成环）会在 `config validate` 时拒绝并给出声明位置，不做“谁优先”的隐式裁决。停止方向按阶段逆序。`groups` 的列表写法等价于只声明成员、不声明阶段。
+
+一次启动几十个服务时可以用 `limits.max_parallel_starts` 限制同时运行的命令数：
+
+```yaml
+limits:
+  max_parallel_starts: 8   # 缺省不限制；只作用于启动方向，停止与强停不排队
+```
+
+名额在同一批调度内计算，超出的目标在获得名额后才执行；它不改变依赖与阶段的语义，只限制并发度。改这个值需要 `dw config apply`。
 
 ### 已经由脚本启动到后台的程序
 
@@ -138,6 +174,8 @@ dw --root "$HOME/.dw-heartbeat" run -f dw.yaml
 | 停止 | `daemon.stop` 在发送停止信号前核对目标身份。采用 PID 文件时，在受管进程退出后清理文件。 | 已确认停止的服务可直接返回成功。否则，停止脚本要返回成功，dw 还要确认原主进程及已知受管成员均已退出，服务范围内也没有替代实例（`absent`）。 |
 
 使用 PID 文件时，缺文件默认得到 `unknown`。只有当服务运行期间文件始终有效、相关进程退出后才会删除时，才适合配置 `pid_file: {path: run/db.pid, missing_means_absent: true}`。即使启用此选项，文件删除后只要先前确认的进程仍在，dw 就会保留 `unknown`。
+
+PID 文件可只写 `<pid>`，也可写成 `<pid> <starttime>` 附带身份证据。第二个字段取 `/proc/<pid>/stat` 第 22 字段（Linux）或进程启动秒（macOS），与 dw 自身的出生身份同源。证据一致时按既有规则判定；**证据矛盾说明该 PID 已被无关进程复用，原实例判定为已结束**，允许恢复或启动；证据不可解析、进程身份读不出、或状态记录的 OS 启动代际与当前不同时保持 `unknown`，不会据此启动新副本。未附带证据的老写法行为不变。
 
 仓库示例 `db` 采用只读检查脚本，三个子命令都在项目的 `admin/daemon.py` 中实现，另行声明了可选的业务日志。
 
@@ -154,6 +192,33 @@ logs:
 - **后台运行。** 业务进程要脱离启动器的进程组，并另行处理标准输入、输出和错误流。示例使用 Python 的 `start_new_session=True`，将业务日志写入 `db.log`。
 - **兼容旧脚本。** 每个 daemon 脚本动作都要声明 `response`。能够自行核对目标的旧启停脚本可用 `exit_code`，默认成功码是 0。需要从 dw 取得预期实例的脚本使用 `dw-script-v2`；已有 v1 继续兼容。
 - **按需扩展。** 可另外配置强停（`force_stop`）、专用重启（`restart`）或重载（`reload`）。进程意外消失时，dw 可以按恢复策略复用 `start`。若要识别进程仍在但业务已经卡死的情况，可再声明 `checks.hang`。
+- **恢复节奏。** `recovery` 可按服务声明 `stable_reset`（持续存活多久算恢复稳定，届时清零已用次数与下次允许时间）和 `backoff`（前若干次用短间隔、其后用长间隔）：
+
+```yaml
+recovery:
+  enabled: true
+  max_attempts: 5
+  interval: 5s
+  stable_reset: 30s
+  backoff: {fast_attempts: 3, fast_interval: 1s, slow_interval: 30s}
+```
+
+`backoff` 的三个字段必须同时给出；`slow_interval` 不得短于 `fast_interval`。人工启动与重启不会改写已经排好的下次尝试时间，次数上限仍然优先。未声明这两项时保持原来的单一固定间隔，且只有显式 `dw recovery reset` 会重置次数。
+
+`dw status --format json` 的 `recovery` 会一并给出 `stable_reset`、`backoff`、`last_reset_source`（`explicit` 或 `stable_window`）与 `last_reset_ms`，可直接判断当前次数是被谁清零的。
+
+### 管理器自身诊断日志的容量
+
+管理器把运行、调度、状态保存与控制连接诊断写入部署目录的 `manager.log`。该文件有界，达到上限时由管理器自己轮转，只保留最近内容：
+
+```yaml
+limits:
+  manager_log_bytes: 8388608   # 单文件上限，默认 8 MiB
+  manager_log_keep: 1          # 保留的历史份数，默认 1
+  max_parallel_starts: 8       # 同一批调度内并发执行的启动命令数，缺省不限制
+```
+
+轮转会在文件中留下含时间、原因与被丢弃范围的标记行，客户端读取时按轮转处理，不会显示为断流或管理器故障。查询、重开界面、反复重连与服务启停都不会触发截断。路径不可写、磁盘满或改名失败时保留现有文件、只标注诊断受限并按分钟级退避重试，管理与服务控制不受影响。
 
 ### 三字段脚本响应
 
@@ -177,6 +242,65 @@ dw 根据 PID 读取 UID、进程名和 OS 出生身份，生成内部实例 ID�
 
 已有 `response: dw-script-v1` 和退出码启停脚本继续可用；exec 检查未写 response 时保留默认 v1，新接入请显式声明 `response: dw-script-v2`。完整规则见[脚本协议](SCRIPT-PROTOCOL.md)。
 
+### 命令级前后置步骤
+
+前后置步骤写在具体命令内部，不设服务级集合（旧的服务级 `hooks` 已删除，配置中出现该字段会被当作未知字段拒绝）。
+
+```yaml
+daemon:
+  start:
+    argv: [/opt/app/admin.sh, start]
+    response: exit_code
+    alive_overrides_command: strict     # strict（默认）/ lax / error
+    before:
+      - {argv: [/opt/app/prepare.sh], timeout: 30s}
+    after_success:
+      - {argv: [/opt/app/notify.sh, ok]}
+    after_failure:
+      - {argv: [/opt/app/notify.sh, fail]}
+    cleanup:
+      - {argv: [/opt/app/release.sh], timeout: 5s}
+```
+
+| 字段 | 时机 | 失败影响 |
+| --- | --- | --- |
+| `before` | 主命令之前 | 主命令不执行，该目标判失败；`cleanup` 仍执行 |
+| `after_success` | 主命令成功且后置条件满足后 | 记入结果，不改写主命令结论 |
+| `after_failure` | 主命令失败、超时或取消后 | 同上 |
+| `cleanup` | 无论成败，最后执行 | 标记收尾未完成，不掩盖原始失败 |
+
+步骤只跟随所声明的命令。声明了 `daemon.restart` 时，重启只跑该命令的步骤，不跑 `stop`/`start` 的步骤。`daemon.inspect` 与 `checks.hang.exec` 是只读观测命令，声明前后置步骤会按配置错误拒绝。
+
+`alive_overrides_command` 决定"命令失败但实例已存活"如何归类：`strict` 判失败并阻塞依赖（默认），`lax` 判成功并继续依赖，`error` 判失败但放行下游。三种取值都要求实例已经过身份核实为存活且非僵尸，也都保留原始退出码。
+
+### 维护动作指定运行时目标
+
+静态目标写在 YAML 里；需要在调用时指定目标时声明 `targets_from: runtime`：
+
+```yaml
+actions:
+  cleartsm:
+    targets_from: runtime
+    pause_recovery: true
+    continue_on_failure: false
+    steps:
+      - argv: [/opt/app/admin.sh, cleartsm]
+```
+
+```sh
+dw task run cleartsm -s @database,@cache --yes --wait
+```
+
+执行时按目标顺序逐个运行全部步骤与收尾步骤，每次以当前目标作为目标标识。某个目标失败后其余目标标记为未执行，除非声明 `continue_on_failure: true`。`targets_from: runtime` 时不能再声明静态 `targets`，调用时也必须给出目标，两者都按错误拒绝而不是退化为全部服务。
+
+目标展开保留声明顺序与传入顺序，重复项按首次出现去重；依赖调度仍按 `depends_on` 决定，顺序不替代依赖。
+
+### 卡死检查的写法要求
+
+卡死检查只做判定、告警与诊断采集，**不要在检查脚本里杀进程**。dw 在收到结果后会用捕获的身份重新核验实例；进程已被脚本杀掉时会变成"无法确认"，反而不会触发处置。正确做法是返回 `ret_code=1` 与当前业务 PID，由 dw 执行停止与重启。
+
+启动期是否跳过判定由检查脚本自行决定（可读进程启动时刻或业务自身的时间标记），跳过时返回 `ret_code=0` 而不是 2。目标正被手动操作占用时 dw 不会派发检查。
+
 ## 日常操作
 
 以下沿用正在运行的仓库示例。在准备 demo 的终端执行 `cd "$DEMO_DIR/project"` 和 `export DW_ROOT="$DEMO_DIR/deploy"`，确认 `dw status` 首行是 `project demo`。
@@ -194,6 +318,15 @@ dw 根据 PID 读取 UID、进程名和 OS 出生身份，生成内部实例 ID�
 | 打开交互工具 | `dw tool start shell --attach`。依次按 Ctrl-A、Esc 可离开并保留工具。`dw tool list` 显示任务 ID，可用于 `dw tool attach <任务ID>` 或 `dw tool stop <任务ID>`。 |
 
 在脚本里要根据操作结果决定下一步时，加 `--wait`。异步命令不加它时，退出码 0 只表示管理器已受理。用 `dw operation list` 找到操作 ID，再用 `dw operation get <操作ID> --wait` 查看最终结果和各目标的失败原因。`dw status --format json` 适合自动读取状态。
+
+### TUI、会话与维护清理
+
+- `q` 只退出客户端，保留仍有效的前端会话；`dw session list` 查询 ID，`dw tui --session <ID>` 恢复该会话的选择和显示上下文。`Q` 经确认结束前端会话，业务与已受理任务继续。
+- `m` 打开可浏览的操作菜单，显示不可用原因；维护动作表单接受声明参数和运行时目标，提交前显示实际展开目标及影响。CLI 的高影响任务使用 `--yes` 明确确认，非交互调用不会停下来等待输入。
+- `t` 选择声明工具，`T` 选择已有工具重连，`E` 选择并结束工具。工具焦点内的控制键属于工具；Ctrl-A 后按 Esc 返回列表，Ctrl-A 连按两次输入该字符本身。
+- `cleanup=incomplete` 表示必要清理未完成，目标继续受限，不能因执行器退出就解除。修复清理原因后执行 `dw recovery retry-cleanup -s <目标>`，只重试失败的已冻结清理命令，不重放成功的主命令。原操作结果保持历史事实，可通过操作 ID 查询重试阶段和清理结果。
+- 进程组或旧工具身份无法确认的限制先使用 `dw recovery reverify -s <目标>` 核实；该命令不会把应用清理脚本的失败当成已完成。
+- 正常退出管理器也必须完成必要清理。清理失败时管理器保持可连接，处理后显式重试退出。
 
 ### 退出码
 
@@ -229,5 +362,5 @@ dw status
 | --- | --- |
 | `dw: command not found` 或无法连接管理器 | 前者先确认 `target/release/dw --version` 能在仓库根目录运行，再设置 `PATH`。连不上时运行 `dw deployment show` 和 `dw instances list`，核对 `DW_ROOT`、项目与进程。后台启动握手失败可看部署目录中的 `manager.log`。 |
 | 校验通过，启动或等待仍失败 | 校验不会运行业务命令。核对配置中的解释器、命令的 `cwd`、文件权限及依赖状态。先看 `dw operation list`，再查该操作和 `dw events --tail 30`。demo 的 `db` 适配器日志可用 `dw logs --service db --source actions` 查看。 |
-| `LIVE` 显示 `unknown` 或服务没有自动拉起 | 对照 `dw status --format json` 中的观测原因、恢复预算及阻塞项，再看 `dw suppression list`。先修复定位、脚本或业务故障。恢复预算耗尽后可用 `dw recovery reset -s <服务ID>` 重置次数。人工停服用 `service start` 恢复。 |
+| `LIVE` 显示 `unknown` 或服务没有自动拉起 | 对照 `dw status --format json` 中的观测原因、恢复预算及阻塞项，再看 `dw suppression list`。先修复定位、脚本或业务故障。恢复预算耗尽后可用 `dw recovery reset -s <服务ID>` 重置次数；若该服务声明了 `recovery.stable_reset`，持续存活达到窗口也会自动重置，`last_reset_source` 区分是 `explicit` 还是 `stable_window`。人工停服用 `service start` 恢复。 |
 | 需要保留现场或检查磁盘状态 | 管理器在线时运行 `dw diag bundle -o ./dw-diag`，默认收集管理器诊断信息并排除业务日志。管理器已退出后，运行 `dw state check --project demo` 校验该项目的持久状态并列出备份。 |

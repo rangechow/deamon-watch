@@ -12,6 +12,12 @@ use crate::util::Millis;
 use std::collections::BTreeMap;
 use std::path::Path;
 
+/// Drop repeated entries, keeping the first occurrence (declaration order is meaningful).
+fn dedup(items: Vec<String>) -> Vec<String> {
+    let mut seen = std::collections::BTreeSet::new();
+    items.into_iter().filter(|x| seen.insert(x.clone())).collect()
+}
+
 pub(super) fn decode_project(
     cx: &mut Ctx,
     root: &Node,
@@ -88,6 +94,7 @@ pub(super) fn decode_project(
     }
 
     let mut services = BTreeMap::new();
+    let mut service_order = Vec::new();
     for (sid, kl, snode) in o.map_entries(cx, "services") {
         if !valid_id(&sid) {
             cx.err(
@@ -104,6 +111,7 @@ pub(super) fn decode_project(
             apply_defaults(o.get("defaults"), snode)
         };
         if let Some(s) = decode_service(cx, &sid, &snode, &root_dir, &penv, &res, sources) {
+            service_order.push(sid.clone());
             services.insert(sid, s);
         }
     }
@@ -113,14 +121,36 @@ pub(super) fn decode_project(
         if !valid_id(&g) {
             cx.err("invalid_value", Some(kl), &path, "invalid group name");
         }
-        let members = match &gn.kind {
-            NodeKind::Seq(v) => v.iter().filter_map(|x| as_str(cx, x, &path)).collect::<Vec<_>>(),
+        // A bare list declares members only; the mapping form adds the phase order.
+        let (members, after) = match &gn.kind {
+            NodeKind::Seq(v) => (
+                v.iter()
+                    .enumerate()
+                    .filter_map(|(i, x)| as_str(cx, x, &format!("{path}[{i}]")))
+                    .collect::<Vec<_>>(),
+                vec![],
+            ),
+            NodeKind::Map(_) => match Obj::new(cx, gn, &path, &["members", "after"]) {
+                Some(go) => (go.str_list(cx, "members").unwrap_or_default(), go.str_list(cx, "after").unwrap_or_default()),
+                None => (vec![], vec![]),
+            },
             _ => {
-                cx.err("invalid_type", Some(&gn.loc), &path, "expected list of service ids");
-                vec![]
+                cx.err(
+                    "invalid_type",
+                    Some(&gn.loc),
+                    &path,
+                    "expected a list of service ids or a mapping with members/after",
+                );
+                (vec![], vec![])
             }
         };
-        groups.insert(g, members);
+        groups.insert(
+            g,
+            GroupConfig {
+                members: dedup(members),
+                after: dedup(after),
+            },
+        );
     }
     let mut tools = BTreeMap::new();
     for (tid, _, tn) in o.map_entries(cx, "tools") {
@@ -190,11 +220,14 @@ pub(super) fn decode_project(
             "operation_state_bytes",
             "request_retention",
             "operation_history",
+            "manager_log_bytes",
+            "manager_log_keep",
+            "max_parallel_starts",
         ];
         if let Some(lo) = Obj::new(cx, n, "limits", &keys) {
             for k in keys {
                 if let Some(v) = lo.int_opt(cx, k) {
-                    if v <= 0 {
+                    if v < 0 || (v == 0 && k != "manager_log_keep") {
                         cx.err("invalid_value", lo.get(k).map(|n| &n.loc), &format!("limits.{k}"), "must be positive");
                         continue;
                     }
@@ -211,6 +244,9 @@ pub(super) fn decode_project(
                         "max_state_bytes" => limits.max_state_bytes = v,
                         "operation_state_bytes" => limits.operation_state_bytes = v,
                         "request_retention" => limits.request_retention = v,
+                        "manager_log_bytes" => limits.manager_log_bytes = v,
+                        "manager_log_keep" => limits.manager_log_keep = v,
+                        "max_parallel_starts" => limits.max_parallel_starts = Some(v),
                         _ => limits.operation_history = v,
                     }
                 }
@@ -222,6 +258,7 @@ pub(super) fn decode_project(
         project_id,
         root_dir,
         services,
+        service_order,
         groups,
         tools,
         actions,
@@ -247,16 +284,25 @@ pub(super) fn decode_recovery(cx: &mut Ctx, n: Option<&Node>, path: &str) -> Rec
         enabled: true,
         max_attempts: 3,
         interval: Millis(5000),
+        stable_reset: None,
+        backoff: None,
         on_hang: OnHang::Observe,
         confirm_timeout: Millis(30_000),
     };
     let Some(n) = n else { return r };
-    let Some(o) = Obj::new(cx, n, path, &["enabled", "max_attempts", "interval", "on_hang", "confirm_timeout"]) else {
+    let Some(o) = Obj::new(
+        cx,
+        n,
+        path,
+        &["enabled", "max_attempts", "interval", "stable_reset", "backoff", "on_hang", "confirm_timeout"],
+    ) else {
         return r;
     };
     r.enabled = o.bool_or(cx, "enabled", true);
     r.max_attempts = o.pos_int_or(cx, "max_attempts", 3);
-    r.interval = o.dur_or(cx, "interval", 5000, false);
+    r.interval = o.dur_or(cx, "interval", 5000, true);
+    r.stable_reset = o.dur_opt(cx, "stable_reset", true);
+    r.backoff = decode_backoff(cx, &o, "backoff");
     r.confirm_timeout = o.dur_or(cx, "confirm_timeout", 30_000, true);
     if let Some(s) = o.str_opt(cx, "on_hang") {
         r.on_hang = match s.as_str() {
@@ -274,4 +320,33 @@ pub(super) fn decode_recovery(cx: &mut Ctx, n: Option<&Node>, path: &str) -> Rec
         };
     }
     r
+}
+
+/// Optional `backoff: {fast_attempts, fast_interval, slow_interval}` (TECHNICAL-DESIGN §5.2).
+/// Every field is required once the block is present: a partial block would silently fall
+/// back to the fixed interval and hide the operator's intent.
+fn decode_backoff(cx: &mut Ctx, o: &Obj<'_>, key: &str) -> Option<crate::config::BackoffConfig> {
+    let n = o.get(key)?;
+    let bo = Obj::new(cx, n, &o.p(key), &["fast_attempts", "fast_interval", "slow_interval"])?;
+    // All three are required: a partially specified block would silently mix declared values
+    // with built-in defaults and hide what the operator intended.
+    let _ = bo.req(cx, "fast_attempts")?;
+    let _ = bo.req(cx, "fast_interval")?;
+    let _ = bo.req(cx, "slow_interval")?;
+    let fast_attempts = bo.pos_int_or(cx, "fast_attempts", 1);
+    let fast_interval = bo.dur_or(cx, "fast_interval", 1000, true);
+    let slow_interval = bo.dur_or(cx, "slow_interval", 30_000, true);
+    if slow_interval.0 < fast_interval.0 {
+        cx.err(
+            "invalid_value",
+            bo.get("slow_interval").map(|n| &n.loc),
+            &bo.p("slow_interval"),
+            "slow_interval must not be shorter than fast_interval",
+        );
+    }
+    Some(crate::config::BackoffConfig {
+        fast_attempts,
+        fast_interval,
+        slow_interval,
+    })
 }

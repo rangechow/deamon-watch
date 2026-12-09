@@ -56,6 +56,10 @@ fn script_outcome(res: &GatedResult, spec: &CommandSpec, req: Option<&sp::Reques
 pub(super) async fn start_daemon(m: &M, op_id: &str, s: &ServiceConfig, mut it: TargetResult, fence: Fence) -> TargetResult {
     let sid = &s.id;
     let d = s.daemon.as_ref().expect("validated");
+    let Some(command) = d.start.as_ref() else {
+        it.action_result = Some("unsupported".into());
+        return fail(it, "start is not configured for this daemon service");
+    };
     let ins = inspect_daemon(m, sid, d, Some(op_id)).await;
     record_inspection(m, sid, &ins, Some(op_id)).await;
     match ins.live {
@@ -70,20 +74,20 @@ pub(super) async fn start_daemon(m: &M, op_id: &str, s: &ServiceConfig, mut it: 
         Live::Zombie => return fail(it, "instance is a zombie; it must be reaped before starting"),
         _ => return fail(it, format!("cannot start: instance state unknown ({})", ins.reason)),
     }
-    let timeout = d.start.timeout_or(30_000).dur();
+    let timeout = command.timeout_or(30_000).dur();
     let req = {
         let c = m.lock();
-        build_request(m, &c, sid, ScriptAction::Start, Some(op_id), None, None, timeout, d.start.response)
+        build_request(m, &c, sid, ScriptAction::Start, Some(op_id), None, None, timeout, command.response)
     };
-    let req_opt = d.start.response.is_structured().then_some(&req);
-    let g = run_gated(m, op_id, Some(sid), "start", &d.start, req_opt, Some(fence), timeout, false).await;
+    let req_opt = command.response.is_structured().then_some(&req);
+    let g = run_gated(m, op_id, Some(sid), "start", command, req_opt, Some(fence), timeout, false).await;
     if !g.released {
         it.outcome = Some(Outcome::Cancelled);
         it.action_result = Some("not_executed".into());
         it.message = g.not_released_reason;
         return it;
     }
-    let (ok, desc) = script_outcome(&g, &d.start, req_opt);
+    let (ok, desc) = script_outcome(&g, command, req_opt);
     it.action_result = Some(if ok { "success".into() } else { desc.clone() });
     it.cleanup = Some(if g.res.as_ref().map(|r| r.cleaned).unwrap_or(false) {
         "confirmed".into()
@@ -98,10 +102,29 @@ pub(super) async fn start_daemon(m: &M, op_id: &str, s: &ServiceConfig, mut it: 
             let mut c = m.lock();
             c.rt(sid).started_at_ms = now_ms();
         }
-        (false, Live::Alive) => {
-            it.outcome = Some(Outcome::Failed);
-            it.message = Some(format!("start action failed ({desc}) but an instance is alive; not starting another"));
-        }
+        // A71: the command failed but the instance is verified alive and not a zombie.
+        // What that means is a per-service decision; the raw outcome is kept either way.
+        (false, Live::Alive) => match d.alive_overrides_command {
+            crate::config::AliveOverride::Strict => {
+                it.outcome = Some(Outcome::Failed);
+                it.message = Some(format!("start action failed ({desc}) but an instance is alive; not starting another"));
+            }
+            crate::config::AliveOverride::Lax => {
+                it.outcome = Some(Outcome::Success);
+                it.action_result = Some(format!("command failed ({desc}); instance alive"));
+                it.message = Some(format!(
+                    "start action failed ({desc}) but an instance is alive; accepted as success (alive_overrides_command: lax)"
+                ));
+                let mut c = m.lock();
+                c.rt(sid).started_at_ms = now_ms();
+            }
+            crate::config::AliveOverride::Error => {
+                it.outcome = Some(Outcome::Failed);
+                it.message = Some(format!(
+                    "start action failed ({desc}) but an instance is alive; not blocking downstream (alive_overrides_command: error)"
+                ));
+            }
+        },
         (_, l) => {
             it.outcome = Some(if g.res.as_ref().map(|r| r.timed_out).unwrap_or(false) {
                 Outcome::TimedOut
@@ -117,6 +140,15 @@ pub(super) async fn start_daemon(m: &M, op_id: &str, s: &ServiceConfig, mut it: 
 pub(super) async fn stop_daemon(m: &M, op_id: &str, s: &ServiceConfig, mut it: TargetResult) -> TargetResult {
     let sid = &s.id;
     let d = s.daemon.as_ref().expect("validated");
+    let Some(command) = d.stop.as_ref() else {
+        it.action_result = Some("unsupported".into());
+        return fail(it, "stop is not configured for this daemon service");
+    };
+    if let Err(e) = super::gate::run_steps(m, op_id, Some(sid), "before", &command.before, true).await {
+        it = fail(it, e);
+        super::command::finish_command(m, op_id, sid, "stop", command, &mut it).await;
+        return it;
+    }
     let ins = inspect_daemon(m, sid, d, Some(op_id)).await;
     record_inspection(m, sid, &ins, Some(op_id)).await;
     let expected = match ins.live {
@@ -125,6 +157,7 @@ pub(super) async fn stop_daemon(m: &M, op_id: &str, s: &ServiceConfig, mut it: T
             it.action_result = Some("noop".into());
             it.observed = Some("absent".into());
             it.cleanup = Some("not_needed".into());
+            super::command::finish_command(m, op_id, sid, "stop", command, &mut it).await;
             return it;
         }
         Live::Alive | Live::Zombie => ins.instance.clone(),
@@ -134,7 +167,9 @@ pub(super) async fn stop_daemon(m: &M, op_id: &str, s: &ServiceConfig, mut it: T
             // members may remain" case may fall back to the last known boundary
             // (SCRIPT-PROTOCOL §5.1).
             if ins.instance.is_some() || ins.conflict {
-                return fail(it, format!("cannot stop: the reported instance could not be verified ({})", ins.reason));
+                it = fail(it, format!("cannot stop: the reported instance could not be verified ({})", ins.reason));
+                super::command::finish_command(m, op_id, sid, "stop", command, &mut it).await;
+                return it;
             }
             // fall back to the known instance boundary (e.g. members remaining)
             let known = {
@@ -146,20 +181,22 @@ pub(super) async fn stop_daemon(m: &M, op_id: &str, s: &ServiceConfig, mut it: T
                     .map(WireInstance::from_record)
             };
             if known.is_none() {
-                return fail(it, format!("cannot stop: instance state unknown ({})", ins.reason));
+                it = fail(it, format!("cannot stop: instance state unknown ({})", ins.reason));
+                super::command::finish_command(m, op_id, sid, "stop", command, &mut it).await;
+                return it;
             }
             known
         }
     };
     mark_expected_end(m, sid, op_id).await;
-    let timeout = d.stop.timeout_or(30_000).dur();
+    let timeout = command.timeout_or(30_000).dur();
     let req = {
         let c = m.lock();
-        build_request(m, &c, sid, ScriptAction::Stop, Some(op_id), None, expected.clone(), timeout, d.stop.response)
+        build_request(m, &c, sid, ScriptAction::Stop, Some(op_id), None, expected.clone(), timeout, command.response)
     };
-    let req_opt = d.stop.response.is_structured().then_some(&req);
-    let g = run_gated(m, op_id, Some(sid), "stop", &d.stop, req_opt, None, timeout, true).await;
-    let (ok, desc) = script_outcome(&g, &d.stop, req_opt);
+    let req_opt = command.response.is_structured().then_some(&req);
+    let g = run_gated(m, op_id, Some(sid), "stop", command, req_opt, None, timeout, true).await;
+    let (ok, desc) = script_outcome(&g, command, req_opt);
     let cleaned = g.res.as_ref().map(|r| r.cleaned).unwrap_or(true);
     let indeterminate = g.res.as_ref().map(|r| r.timed_out || r.cancelled).unwrap_or(false) || desc.starts_with("Unknown");
     it.action_result = Some(if ok { "success".into() } else { desc.clone() });
@@ -176,8 +213,11 @@ pub(super) async fn stop_daemon(m: &M, op_id: &str, s: &ServiceConfig, mut it: T
             it.outcome = Some(Outcome::Failed);
             it.message = Some(format!("stopped, but stop action failed ({desc})"));
         }
+        super::command::finish_command(m, op_id, sid, "stop", command, &mut it).await;
         return it;
     }
+    it.outcome = Some(Outcome::Failed);
+    super::command::finish_command(m, op_id, sid, "stop", command, &mut it).await;
     // still present: force stop only if the original identity is still confirmable and
     // the stop executor finished its cleanup
     let still_same = after.live == Live::Alive
@@ -192,13 +232,18 @@ pub(super) async fn stop_daemon(m: &M, op_id: &str, s: &ServiceConfig, mut it: T
             format!("stop: {desc}; instance still {} and no force_stop is declared", after.live.as_str()),
         );
     };
-    if !cleaned || !(still_same || after.live == Live::Zombie) {
+    if !cleaned || it.cleanup.as_deref() == Some("incomplete") || !(still_same || after.live == Live::Zombie) {
         return fail(
             it,
             format!("stop: {desc}; instance {} ({}) – force stop not attempted", after.live.as_str(), after.reason),
         );
     }
     let ftimeout = fs.timeout_or(10_000).dur();
+    if let Err(e) = super::gate::run_steps(m, op_id, Some(sid), "before", &fs.before, true).await {
+        let mut failed = fail(it, e);
+        super::command::finish_command(m, op_id, sid, "force_stop", fs, &mut failed).await;
+        return failed;
+    }
     let freq = {
         let c = m.lock();
         build_request(m, &c, sid, ScriptAction::ForceStop, Some(op_id), None, expected.clone(), ftimeout, fs.response)
@@ -207,6 +252,15 @@ pub(super) async fn stop_daemon(m: &M, op_id: &str, s: &ServiceConfig, mut it: T
     let fg = run_gated(m, op_id, Some(sid), "force_stop", fs, freq_opt, None, ftimeout, true).await;
     let (fok, fdesc) = script_outcome(&fg, fs, freq_opt);
     it.via_force = true;
+    it.action_result = Some(format!("stop: {desc}; force_stop: {fdesc}"));
+    it.cleanup = Some(
+        if fg.res.as_ref().is_some_and(|r| !r.cleaned) {
+            "incomplete"
+        } else {
+            "confirmed"
+        }
+        .into(),
+    );
     let after2 = confirm_daemon(m, sid, d, op_id, false, None).await;
     it.observed = Some(after2.live.as_str().into());
     if fok && after2.live == Live::Absent {
@@ -216,6 +270,7 @@ pub(super) async fn stop_daemon(m: &M, op_id: &str, s: &ServiceConfig, mut it: T
         it.outcome = Some(Outcome::Failed);
         it.message = Some(format!("stop: {desc}; force_stop: {fdesc}; instance {}", after2.live.as_str()));
     }
+    super::command::finish_command(m, op_id, sid, "force_stop", fs, &mut it).await;
     it
 }
 

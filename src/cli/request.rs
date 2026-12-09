@@ -42,42 +42,14 @@ pub(super) async fn submit_op(
     };
     // Impact preview: the server decides whether confirmation is required and enforces it
     // via confirmed_plan_id; --yes only skips the interactive prompt, never the check.
-    let mut plan_id: Option<String> = None;
-    if !action.starts_with("task:") {
-        match cl.post("/v1/plans", &json!({"action": action, "targets": services})).await {
-            Ok((_, p)) => {
-                let plan = &p["plan"];
-                if plan["requires_confirmation"] == true {
-                    let names: Vec<String> = plan["targets"]
-                        .as_array()
-                        .map(|a| a.iter().filter_map(|t| t["service_id"].as_str().map(String::from)).collect())
-                        .unwrap_or_default();
-                    eprintln!("{action} will interrupt: {}", names.join(", "));
-                    if let Some(d) = plan["affected_downstream"].as_array().filter(|a| !a.is_empty()) {
-                        eprintln!(
-                            "running dependents outside the selection (not changed, may be affected): {}",
-                            d.iter().filter_map(|x| x["service"].as_str()).collect::<Vec<_>>().join(", ")
-                        );
-                    }
-                    if !yes {
-                        if !is_tty() {
-                            eprintln!("dw: confirmation required; pass --yes");
-                            return 2;
-                        }
-                        eprint!("proceed? [y/N] ");
-                        let mut s = String::new();
-                        let _ = std::io::stdin().read_line(&mut s);
-                        if !s.trim().eq_ignore_ascii_case("y") {
-                            eprintln!("aborted");
-                            return 5;
-                        }
-                    }
-                }
-                plan_id = plan["plan_id"].as_str().map(String::from);
-            }
-            Err(e) => return out.fail(&e),
-        }
-    }
+    let plan = match cl.post("/v1/plans", &json!({"action": action, "targets": services})).await {
+        Ok((_, p)) => p["plan"].clone(),
+        Err(e) => return out.fail(&e),
+    };
+    let plan_id = match confirm_plan(action, &plan, yes) {
+        Ok(id) => id,
+        Err(code) => return code,
+    };
     let rid = cl.new_request_id();
     let body = json!({"request_id": rid, "project_id": cl.hello["project_id"], "manager_run_id": cl.run_id(), "expected_config_revision": cl.hello["config_revision"], "action": action, "targets": services, "params": params, "confirmed_plan_id": plan_id});
     let v = match cl.post("/v1/operations", &body).await {
@@ -109,6 +81,34 @@ pub(super) async fn submit_op(
         eprintln!("operation {op} accepted; waiting…");
     }
     wait_op(&cl, &op, dur(wait_timeout), &out).await
+}
+
+/// Shared impact confirmation for service, maintenance and tool commands.
+pub(super) fn confirm_plan(action: &str, plan: &Value, yes: bool) -> Result<Option<String>, i32> {
+    if plan["requires_confirmation"] == true {
+        let names: Vec<&str> = plan["targets"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|t| t["service_id"].as_str())
+            .collect();
+        eprintln!("{action} affects: {}", names.join(", "));
+        eprintln!("impact: {}", plan);
+        if !yes {
+            if !is_tty() {
+                eprintln!("dw: confirmation required; pass --yes");
+                return Err(2);
+            }
+            eprint!("proceed? [y/N] ");
+            let mut answer = String::new();
+            let _ = std::io::stdin().read_line(&mut answer);
+            if !answer.trim().eq_ignore_ascii_case("y") {
+                eprintln!("aborted");
+                return Err(5);
+            }
+        }
+    }
+    Ok(plan["plan_id"].as_str().map(String::from))
 }
 
 pub(super) async fn wait_op(cl: &Client, op: &str, timeout: Duration, out: &Out) -> i32 {

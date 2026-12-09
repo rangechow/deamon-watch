@@ -1,66 +1,26 @@
 #!/usr/bin/env python3
-"""dw-script-v1 daemon adapter that reports a *member* process alongside the main one.
+"""dw-script-v1 daemon fixture with a declared member alongside the main process.
 
-State in $DEMO_STATE: `main.pid`, `member.pid`, and `member.identity` (JSON). When
-$DEMO_STATE/bogus-member exists the reported member identity is deliberately wrong, which dw
-must detect (the instance becomes unknown instead of trusted).
+When $DEMO_STATE/bogus-member exists, the adapter reports a deliberately altered
+birth identity; dw must detect the conflict without signaling that member.
 """
-import ctypes
-import ctypes.util
 import json
 import os
 import signal
-import struct
 import subprocess
 import sys
-import time
+
+sys.dont_write_bytecode = True
+from process_identity import InstanceMismatch, corrupt_birth, identity, instance, process_entry, read_pid, stop_process
 
 ST = os.environ["DEMO_STATE"]
 MAIN = os.path.join(ST, "main.pid")
 MEMBER = os.path.join(ST, "member.pid")
-MIDENT = os.path.join(ST, "member.identity")
 
 
-def ident(pid):
-    pid = int(pid)
-    libc = ctypes.CDLL(ctypes.util.find_library("c"), use_errno=True)
-    class TV(ctypes.Structure):
-        _fields_ = [("sec", ctypes.c_long), ("usec", ctypes.c_int32)]
-    tv = TV()
-    sz = ctypes.c_size_t(ctypes.sizeof(tv))
-    libc.sysctl.restype = ctypes.c_int
-    libc.sysctl((ctypes.c_int * 2)(1, 21), 2, ctypes.byref(tv), ctypes.byref(sz), None, 0)
-    libc.proc_pidinfo.restype = ctypes.c_int
-    libc.proc_pidinfo.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_int]
-    buf = ctypes.create_string_buffer(136)
-    if libc.proc_pidinfo(pid, 3, 0, buf, 136) != 136:
-        return None
-    f = struct.unpack_from("11I", buf.raw, 0)
-    s = struct.unpack_from("QQ", buf.raw, 120)
-    return f[5], {"kind": "macos", "boot_sec": str(tv.sec), "boot_usec": str(tv.usec),
-                  "start_sec": str(s[0]), "start_usec": str(s[1])}, f[1] == 5
-
-
-def read_pid(path):
-    try:
-        return int(open(path).read().strip())
-    except Exception:
-        return None
-
-
-def member_entry():
-    pid = read_pid(MEMBER)
-    if pid is None:
-        return None
-    if os.path.exists(os.path.join(ST, "bogus-member")):
-        # a wrong birth identity: dw must refuse to trust it
-        return {"pid": pid, "uid": os.getuid(),
-                "os_identity": {"kind": "macos", "boot_sec": "0", "boot_usec": "0", "start_sec": "1", "start_usec": "1"}}
-    i = ident(pid)
-    if not i:
-        return None
-    uid, osid, _ = i
-    return {"pid": pid, "uid": uid, "os_identity": osid}
+def observe(path):
+    pid = read_pid(path)
+    return pid, identity(pid) if pid is not None else None
 
 
 def reply(req, result, data=None, err=None):
@@ -73,55 +33,87 @@ def reply(req, result, data=None, err=None):
     print(json.dumps(out))
 
 
-def main():
-    req = json.load(open(os.environ["DW_REQUEST_FILE"]))
+def start_processes():
+    children = []
+    try:
+        with open(os.path.join(ST, "d.log"), "a") as log:
+            for _ in range(2):
+                children.append(subprocess.Popen(
+                    [sys.executable, "-u", "-c", "import time\nwhile True: time.sleep(0.5)"],
+                    stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, start_new_session=True))
+        main, member = children
+        observed = [identity(child.pid) for child in children]
+        if any(item is None or item[2] for item in observed):
+            raise OSError("new processes are not running")
+        for path, child in ((MEMBER, member), (MAIN, main)):
+            with open(path, "w", encoding="ascii") as f:
+                f.write(str(child.pid))
+        return instance("m", main.pid, observed[0], [process_entry(member.pid, observed[1])])
+    except (OSError, ValueError):
+        for child in children:
+            child.kill()
+        for child in children:
+            child.wait()
+        raise
+
+
+def handle(req):
     act = req["action"]
-    mpid = read_pid(MAIN)
-    mains = ident(mpid) if mpid else None
-    inst = None
-    if mains:
-        uid, osid, zombie = mains
-        members = [m for m in [member_entry()] if m is not None]
-        inst = {"instance_id": "m-%s-%s" % (mpid, osid["start_sec"]), "pid": mpid, "uid": uid,
-                "os_identity": osid, "members": members}
+    mpid, main = observe(MAIN)
+    cpid, member = observe(MEMBER)
     if act == "inspect":
-        if inst is None:
-            reply(req, "success", {"liveness": "absent", "instance": None, "reason_code": "none",
-                                   "reason": "no main process", "evidence": {"source": "pidfiles", "reference": ST}})
-        else:
-            reply(req, "success", {"liveness": "zombie" if mains[2] else "alive", "instance": inst,
-                                   "reason_code": "ok", "reason": "main and members reported",
-                                   "evidence": {"source": "pidfiles", "reference": ST}})
+        data = {"liveness": "absent", "instance": None, "reason_code": "none",
+                "reason": "no main process", "evidence": {"source": "pidfiles", "reference": ST}}
+        if main is not None:
+            members = []
+            if member is not None:
+                entry = process_entry(cpid, member)
+                if os.path.exists(os.path.join(ST, "bogus-member")):
+                    entry["os_identity"] = corrupt_birth(entry["os_identity"])
+                members.append(entry)
+            data.update(liveness="zombie" if main[2] or (member is not None and member[2]) else "alive",
+                        instance=instance("m", mpid, main, members), reason_code="ok", reason="main and members reported")
+        elif member is not None:
+            data.update(liveness="unknown", reason_code="member_remains", reason="member remains without main process")
+        reply(req, "success", data)
     elif act == "start":
-        log = open(os.path.join(ST, "d.log"), "a")
-        p = subprocess.Popen([sys.executable, "-u", "-c", "import time\nwhile True: time.sleep(0.5)"],
-                             stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
-        open(MAIN, "w").write(str(p.pid))
-        # a member that belongs to the same management scope (child of the main process)
-        member = subprocess.Popen([sys.executable, "-c", "import time\nwhile True: time.sleep(0.5)"],
-                                  stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
-        open(MEMBER, "w").write(str(member.pid))
-        time.sleep(0.3)
-        reply(req, "success", {"effect": "changed", "instance": inst})
+        if main is not None or member is not None:
+            raise InstanceMismatch("existing instance or member has not been reaped")
+        reply(req, "success", {"effect": "changed", "instance": start_processes()})
     elif act in ("stop", "force_stop"):
-        for path in (MEMBER, MAIN):
-            pid = read_pid(path)
-            if pid:
-                try:
-                    os.kill(pid, signal.SIGKILL)
-                except OSError:
-                    pass
-                for _ in range(50):
-                    if ident(pid) is None:
-                        break
-                    time.sleep(0.05)
-                try:
+        expected = req["expected_instance"]
+        if expected is None or len(expected["members"]) > 1:
+            raise InstanceMismatch("unexpected target scope")
+        expected_member = expected["members"][0] if expected["members"] else None
+        targets = [(MEMBER, cpid, member, expected_member), (MAIN, mpid, main, expected)]
+        # Preflight the entire recorded scope before mutating any of it.
+        for _, pid, observed, target in targets:
+            if pid is not None and (target is None or pid != target["pid"]):
+                raise InstanceMismatch("recorded pid does not match the request")
+            if target is not None and pid is None and identity(target["pid"]) is not None:
+                raise InstanceMismatch("target is not recorded in the pid file")
+            if observed is not None and (observed[0] != target["uid"] or observed[1] != target["os_identity"]):
+                raise InstanceMismatch("birth identity or uid does not match the request")
+        for path, pid, _, target in targets:
+            if pid is not None:
+                stop_process(pid, target, signal.SIGKILL)
+                if read_pid(path) == pid:
                     os.remove(path)
-                except OSError:
-                    pass
         reply(req, "success", {"effect": "changed", "instance": None})
     else:
         reply(req, "unsupported", err=("unsupported", act))
 
 
-main()
+def main():
+    with open(os.environ["DW_REQUEST_FILE"], encoding="utf-8") as f:
+        req = json.load(f)
+    try:
+        handle(req)
+    except InstanceMismatch as e:
+        reply(req, "precondition_failed", err=("instance_mismatch", str(e)))
+    except (OSError, ValueError) as e:
+        reply(req, "unknown", err=("observation_failed", str(e)))
+
+
+if __name__ == "__main__":
+    main()

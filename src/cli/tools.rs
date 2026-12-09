@@ -1,6 +1,6 @@
 use super::args::ToolCmd;
 use super::render::Out;
-use super::request::{connect, simple_get};
+use super::request::{confirm_plan, connect, simple_get};
 use serde_json::json;
 
 pub(super) async fn cmd_tool(t: ToolCmd) -> i32 {
@@ -28,13 +28,22 @@ pub(super) async fn cmd_tool(t: ToolCmd) -> i32 {
             })
             .await
         }
-        ToolCmd::Start { tool, attach, c } => {
+        ToolCmd::Start { tool, attach, yes, c } => {
             let out = Out::new(&c);
             let cl = match connect(&c, true).await {
                 Ok(x) => x,
                 Err(e) => return out.fail(&e),
             };
-            match cl.post("/v1/tools", &json!({"tool": tool})).await {
+            let action = format!("tool:{tool}");
+            let plan = match cl.post("/v1/plans", &json!({"action": action, "targets": []})).await {
+                Ok((_, p)) => p["plan"].clone(),
+                Err(e) => return out.fail(&e),
+            };
+            let plan_id = match confirm_plan(&action, &plan, yes) {
+                Ok(id) => id,
+                Err(code) => return code,
+            };
+            match cl.post("/v1/tools", &json!({"tool": tool, "confirmed_plan_id": plan_id})).await {
                 Ok((_, v)) => {
                     let id = v["items"][0]["task_id"].as_str().unwrap_or("").to_string();
                     if attach {

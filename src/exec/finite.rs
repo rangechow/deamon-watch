@@ -90,49 +90,12 @@ pub async fn finish_finite(
     let stdout = p.child.stdout.take();
     let stderr = p.child.stderr.take();
     let sink = std::sync::Arc::new(sink);
+    let drain_cancel = tokio_util::sync::CancellationToken::new();
+    let out_cancel = drain_cancel.clone();
+    let err_cancel = drain_cancel.clone();
     let s2 = sink.clone();
-    let out_task = tokio::spawn(async move {
-        let mut buf = Vec::new();
-        let mut overflow = false;
-        if let Some(mut so) = stdout {
-            let mut chunk = [0u8; 8192];
-            loop {
-                match so.read(&mut chunk).await {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        if capture_stdout {
-                            if buf.len() + n > crate::protocol::script::MAX_RESPONSE_BYTES {
-                                overflow = true;
-                            } else {
-                                buf.extend_from_slice(&chunk[..n]);
-                            }
-                        } else {
-                            for l in String::from_utf8_lossy(&chunk[..n]).lines() {
-                                s2(l, false);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        (buf, overflow)
-    });
-    let err_task = tokio::spawn(async move {
-        if let Some(se) = stderr {
-            let mut r = tokio::io::BufReader::new(se);
-            let mut line = Vec::new();
-            loop {
-                line.clear();
-                match tokio::io::AsyncBufReadExt::read_until(&mut r, b'\n', &mut line).await {
-                    Ok(0) | Err(_) => break,
-                    Ok(_) => {
-                        let s = String::from_utf8_lossy(&line);
-                        sink(s.trim_end_matches(['\n', '\r']), true);
-                    }
-                }
-            }
-        }
-    });
+    let mut out_task = tokio::spawn(async move { drain_stream(stdout, capture_stdout, false, s2, out_cancel).await });
+    let mut err_task = tokio::spawn(async move { drain_stream(stderr, false, true, sink, err_cancel).await });
     let mut timed_out = false;
     let mut cancelled = false;
     let status = tokio::select! {
@@ -147,12 +110,20 @@ pub async fn finish_finite(
             tokio::time::timeout(Duration::from_secs(5), p.child.wait()).await.ok().and_then(|r| r.ok())
         }
     };
-    // bounded drain of pipes (descendants may hold them open)
-    let (stdout, stdout_overflow) = match tokio::time::timeout(Duration::from_secs(2), out_task).await {
+    // Drain final output, then stop readers explicitly if descendants retain the pipes.
+    // Dropping a JoinHandle would detach it, retaining its buffers and descriptors forever.
+    let (stdout, stdout_overflow) = match tokio::time::timeout(Duration::from_secs(2), &mut out_task).await {
         Ok(Ok(v)) => v,
-        _ => (Vec::new(), false),
+        Ok(Err(_)) => (vec![], false),
+        Err(_) => {
+            drain_cancel.cancel();
+            out_task.await.unwrap_or_default()
+        }
     };
-    let _ = tokio::time::timeout(Duration::from_secs(2), err_task).await;
+    if tokio::time::timeout(Duration::from_secs(2), &mut err_task).await.is_err() {
+        drain_cancel.cancel();
+        let _ = err_task.await;
+    }
     // leftover members of the executor's own process group are temporary descendants
     let normal_exit = !timed_out && !cancelled && status.is_some();
     let mut cleaned = !platform::group_alive(pgid);
@@ -210,5 +181,97 @@ pub async fn run_readonly(spec: &CommandSpec, extra_env: &BTreeMap<String, Strin
             cleaned: true,
             began: AttemptResult::NotExecuted,
         },
+    }
+}
+
+/// Incremental decoding bounds unterminated lines and preserves split UTF-8 on both pipes.
+async fn drain_stream<R: tokio::io::AsyncRead + Unpin>(
+    reader: Option<R>,
+    capture: bool,
+    is_err: bool,
+    sink: std::sync::Arc<LineSink>,
+    cancel: tokio_util::sync::CancellationToken,
+) -> (Vec<u8>, bool) {
+    let Some(mut reader) = reader else { return (vec![], false) };
+    let mut bytes = Vec::new();
+    let mut overflow = false;
+    let mut decoder = crate::output::LineDecoder::new(64 * 1024);
+    let mut lines = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        let read = tokio::select! {
+            _ = cancel.cancelled() => break,
+            r = reader.read(&mut chunk) => r,
+        };
+        match read {
+            Ok(0) | Err(_) => break,
+            Ok(n) if capture => {
+                let available = crate::protocol::script::MAX_RESPONSE_BYTES.saturating_sub(bytes.len());
+                bytes.extend_from_slice(&chunk[..n.min(available)]);
+                overflow |= n > available;
+            }
+            Ok(n) => {
+                decoder.feed(&chunk[..n], &mut lines);
+                for line in lines.drain(..) {
+                    if line.truncated {
+                        sink("[dw] long output line split into bounded chunks", is_err);
+                    }
+                    sink(&line.text, is_err);
+                }
+            }
+        }
+    }
+    if !capture {
+        decoder.finish(&mut lines);
+        for line in lines {
+            sink(&line.text, is_err);
+        }
+    }
+    (bytes, overflow)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+    use tokio::io::AsyncWriteExt;
+
+    #[tokio::test]
+    async fn unterminated_stderr_is_streamed_in_bounded_chunks() {
+        let (mut writer, reader) = tokio::io::duplex(8192);
+        let measured = Arc::new(Mutex::new((0usize, 0usize)));
+        let measured2 = measured.clone();
+        let sink: Arc<LineSink> = Arc::new(Box::new(move |line, is_err| {
+            assert!(is_err);
+            if !line.starts_with("[dw]") {
+                let mut m = measured2.lock().unwrap();
+                m.0 += line.len();
+                m.1 = m.1.max(line.len());
+            }
+        }));
+        let task = tokio::spawn(drain_stream(Some(reader), false, true, sink, tokio_util::sync::CancellationToken::new()));
+        for _ in 0..256 {
+            writer.write_all(&[b'x'; 8192]).await.unwrap();
+        }
+        drop(writer);
+        task.await.unwrap();
+        assert_eq!(*measured.lock().unwrap(), (2 * 1024 * 1024, 64 * 1024));
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_retained_pipe_flushes_partial_utf8_and_ends_reader() {
+        let (mut writer, reader) = tokio::io::duplex(32);
+        let lines = Arc::new(Mutex::new(vec![]));
+        let lines2 = lines.clone();
+        let sink: Arc<LineSink> = Arc::new(Box::new(move |line, _| lines2.lock().unwrap().push(line.to_string())));
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let task = tokio::spawn(drain_stream(Some(reader), false, false, sink, cancel.clone()));
+        writer.write_all("你好".as_bytes()).await.unwrap();
+        tokio::task::yield_now().await;
+        cancel.cancel();
+        tokio::time::timeout(Duration::from_secs(1), task).await.unwrap().unwrap();
+        assert_eq!(*lines.lock().unwrap(), vec!["你好"]);
+        // writer is deliberately still alive: EOF was not needed to stop the reader.
+        drop(writer);
     }
 }

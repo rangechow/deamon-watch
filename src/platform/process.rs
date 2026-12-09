@@ -45,7 +45,7 @@ pub fn boot_time() -> Option<(i64, i64)> {
         if r != 0 {
             return None;
         }
-        Some((tv.tv_sec as i64, tv.tv_usec as i64))
+        Some((tv.tv_sec, i64::from(tv.tv_usec)))
     }
 }
 
@@ -59,22 +59,8 @@ pub fn proc_lookup(pid: i32) -> ProcLookup {
         let sz = std::mem::size_of::<libc::proc_bsdinfo>() as i32;
         let r = libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, &mut info as *mut _ as *mut libc::c_void, sz);
         if r != sz {
-            let e = std::io::Error::last_os_error();
-            return match e.raw_os_error() {
-                Some(libc::ESRCH) => ProcLookup::Absent,
-                // proc_pidinfo returns 0 with errno ESRCH or EPERM; zero-size with no error means gone
-                Some(libc::EPERM) => ProcLookup::Unknown("permission denied".into()),
-                _ => {
-                    // fall back to kill(0) to distinguish
-                    if libc::kill(pid, 0) == 0 {
-                        ProcLookup::Unknown(format!("proc_pidinfo failed: {e}"))
-                    } else if std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
-                        ProcLookup::Absent
-                    } else {
-                        ProcLookup::Unknown(format!("proc_pidinfo failed: {e}"))
-                    }
-                }
-            };
+            // ESRCH here does not prove absence: libproc also omits unreaped zombies.
+            return super::macos_proc::lookup(pid);
         }
         let Some((bs, bu)) = boot_time() else {
             return ProcLookup::Unknown("boot time unavailable".into());
@@ -100,64 +86,7 @@ pub fn proc_lookup(pid: i32) -> ProcLookup {
 }
 
 #[cfg(target_os = "linux")]
-pub fn proc_lookup(pid: i32) -> ProcLookup {
-    if pid <= 0 {
-        return ProcLookup::Absent;
-    }
-    let stat = match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
-        Ok(s) => s,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return ProcLookup::Absent,
-        Err(e) => return ProcLookup::Unknown(e.to_string()),
-    };
-    let Some(close) = stat.rfind(')') else {
-        return ProcLookup::Unknown("bad stat".into());
-    };
-    let comm = stat[stat.find('(').map(|i| i + 1).unwrap_or(0)..close].to_string();
-    let rest: Vec<&str> = stat[close + 2..].split_whitespace().collect();
-    // fields after comm: state(0) ppid(1) pgrp(2) ... starttime is field 22 overall → index 19
-    if rest.len() < 20 {
-        return ProcLookup::Unknown("short stat".into());
-    }
-    let zombie = rest[0] == "Z";
-    let ppid = rest[1].parse().unwrap_or(0);
-    let pgid = rest[2].parse().unwrap_or(0);
-    let start_ticks = rest[19].to_string();
-    let boot_id = match std::fs::read_to_string("/proc/sys/kernel/random/boot_id") {
-        Ok(s) if !s.trim().is_empty() => s.trim().to_string(),
-        _ => return ProcLookup::Unknown("boot identity unavailable".into()),
-    };
-    let status = match std::fs::read_to_string(format!("/proc/{pid}/status")) {
-        Ok(s) => s,
-        Err(e) => return ProcLookup::Unknown(format!("process uid: {e}")),
-    };
-    let Some(uid) = status
-        .lines()
-        .find(|l| l.starts_with("Uid:"))
-        .and_then(|l| l.split_whitespace().nth(2).and_then(|x| x.parse().ok()))
-    else {
-        return ProcLookup::Unknown("process uid unavailable".into());
-    };
-    // re-read to make sure the same process (starttime unchanged)
-    if let Ok(s2) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
-        if let Some(c2) = s2.rfind(')') {
-            let r2: Vec<&str> = s2[c2 + 2..].split_whitespace().collect();
-            if r2.get(19) != Some(&start_ticks.as_str()) {
-                return ProcLookup::Unknown("process changed during inspection".into());
-            }
-        }
-    } else {
-        return ProcLookup::Absent;
-    }
-    ProcLookup::Found(ProcInfo {
-        pid,
-        ppid,
-        pgid,
-        uid,
-        zombie,
-        identity: OsIdentity::Linux { boot_id, start_ticks },
-        comm,
-    })
-}
+pub use super::linux_proc::{list_processes, proc_lookup};
 
 /// Verify that `pid` still has the expected birth identity.
 pub fn verify(pid: i32, ident: &OsIdentity) -> ProcLookup {
@@ -168,7 +97,8 @@ pub fn verify(pid: i32, ident: &OsIdentity) -> ProcLookup {
     }
 }
 
-/// Send `sig` to a verified process; refuses if the identity no longer matches.
+/// Send `sig` only after a successful identity check. The portable numeric `kill`
+/// is not atomic with that check; this path does not require newer Linux pidfds.
 pub fn signal_verified(pid: i32, ident: &OsIdentity, sig: i32) -> Result<bool, String> {
     match verify(pid, ident) {
         ProcLookup::Found(_) => {
@@ -199,77 +129,68 @@ pub fn signal_group(pgid: i32, sig: i32) -> Result<bool, String> {
     }
 }
 
-/// True if any process in the group still exists.
+/// Conservatively test whether a group still has members (including unreaped zombies).
+/// Only ESRCH proves absence; EPERM or another unexpected error does not.
 pub fn group_alive(pgid: i32) -> bool {
     if pgid <= 1 {
         return false;
     }
     let r = unsafe { libc::kill(-pgid, 0) };
-    r == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    r == 0 || !group_probe_confirms_absence(std::io::Error::last_os_error().raw_os_error())
 }
 
-/// All live processes on the machine as `(pid, ppid, pgid, sid, zombie)`.
+fn group_probe_confirms_absence(errno: Option<i32>) -> bool {
+    errno == Some(libc::ESRCH)
+}
+
+#[cfg(test)]
+#[test]
+fn group_probe_errors_are_conservative() {
+    assert!(group_probe_confirms_absence(Some(libc::ESRCH)));
+    for error in [None, Some(libc::EPERM), Some(libc::EACCES), Some(libc::EINTR)] {
+        assert!(!group_probe_confirms_absence(error));
+    }
+}
+
+/// Best-effort list of processes as `(pid, ppid, pgid, sid, zombie)`.
 ///
 /// Used only for *detecting* descendants that escaped a managed process group. dw never
 /// signals a process found this way unless its identity was recorded and re-verified.
+#[cfg(target_os = "macos")]
 pub fn list_processes() -> Vec<(i32, i32, i32, i32, bool)> {
-    #[cfg(target_os = "linux")]
-    {
-        let mut out = vec![];
-        let Ok(rd) = std::fs::read_dir("/proc") else { return out };
-        for e in rd.flatten() {
-            let Some(pid) = e.file_name().to_str().and_then(|n| n.parse::<i32>().ok()) else {
-                continue;
-            };
-            if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat"))
-                && let Some(c) = stat.rfind(')')
-            {
-                let r: Vec<&str> = stat[c + 2..].split_whitespace().collect();
-                if r.len() > 5 {
-                    let sid = r[4].parse().unwrap_or(0);
-                    let pgid = r[2].parse().unwrap_or(0);
-                    out.push((pid, r[1].parse().unwrap_or(0), pgid, sid, r[0] == "Z"));
-                }
-            }
-        }
-        out
+    // proc_listpids + proc_pidinfo(PROC_PIDTBSDINFO) gives ppid/pgid; session id is not
+    // exposed, so sid is reported as 0 (the caller falls back to the ancestry walk).
+    let mut out = vec![];
+    let want: u32 = 1; // PROC_ALL_PIDS
+    let count = unsafe { libc::proc_listpids(want, 0, std::ptr::null_mut(), 0) };
+    if count <= 0 {
+        return out;
     }
-    #[cfg(target_os = "macos")]
-    {
-        // proc_listpids + proc_pidinfo(PROC_PIDTBSDINFO) gives ppid/pgid; session id is not
-        // exposed, so sid is reported as 0 (the caller falls back to the ancestry walk).
-        let mut out = vec![];
-        let want: u32 = 1; // PROC_ALL_PIDS
-        let count = unsafe { libc::proc_listpids(want, 0, std::ptr::null_mut(), 0) };
-        if count <= 0 {
-            return out;
-        }
-        let n = (count as usize / std::mem::size_of::<libc::c_int>()) + 32;
-        let mut pids = vec![0 as libc::c_int; n];
-        let got = unsafe {
-            libc::proc_listpids(
-                want,
-                0,
-                pids.as_mut_ptr() as *mut libc::c_void,
-                (pids.len() * std::mem::size_of::<libc::c_int>()) as libc::c_int,
-            )
-        };
-        if got <= 0 {
-            return out;
-        }
-        let used = got as usize / std::mem::size_of::<libc::c_int>();
-        for &pid in &pids[..used.min(pids.len())] {
-            if pid <= 0 {
-                continue;
-            }
-            let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
-            let sz = std::mem::size_of::<libc::proc_bsdinfo>() as i32;
-            if unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, &mut info as *mut _ as *mut libc::c_void, sz) } == sz {
-                out.push((pid, info.pbi_ppid as i32, info.pbi_pgid as i32, 0, info.pbi_status == 5));
-            }
-        }
-        out
+    let n = (count as usize / std::mem::size_of::<libc::c_int>()) + 32;
+    let mut pids = vec![0 as libc::c_int; n];
+    let got = unsafe {
+        libc::proc_listpids(
+            want,
+            0,
+            pids.as_mut_ptr() as *mut libc::c_void,
+            (pids.len() * std::mem::size_of::<libc::c_int>()) as libc::c_int,
+        )
+    };
+    if got <= 0 {
+        return out;
     }
+    let used = got as usize / std::mem::size_of::<libc::c_int>();
+    for &pid in &pids[..used.min(pids.len())] {
+        if pid <= 0 {
+            continue;
+        }
+        let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+        let sz = std::mem::size_of::<libc::proc_bsdinfo>() as i32;
+        if unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, &mut info as *mut _ as *mut libc::c_void, sz) } == sz {
+            out.push((pid, info.pbi_ppid as i32, info.pbi_pgid as i32, 0, info.pbi_status == 5));
+        }
+    }
+    out
 }
 
 /// Descendants of `roots` that are *not* in `own_groups`.
@@ -304,12 +225,9 @@ pub fn escaped_descendants(roots: &[i32], own_groups: &[i32], session_ids: &[i32
         let in_own_group = own_groups.contains(pgid);
         let in_own_session = *sid != 0 && session_ids.contains(sid);
         let by_ancestry = seen.contains(pid);
-        // An escape is either: a descendant that left every managed group and session, or a
-        // process of a managed session that created its own group. A process merely in a
-        // managed session+group is inside the scope and is handled by the group kill.
-        // Only a real descendant can escape: `by_ancestry` is required. A process that merely
-        // shares the session id (macOS does not expose it, so sid is 0 there and this branch is
-        // inert) or an unrelated process must never be reported.
+        // Only an observed descendant outside both managed boundaries is an escape.
+        // macOS has no session information here, so it falls back to checking the group.
+        // Session membership alone does not establish ancestry.
         let escaped = by_ancestry && !in_own_group && !in_own_session;
         if escaped {
             out.push(*pid);
@@ -328,4 +246,16 @@ pub fn self_identity() -> Option<OsIdentity> {
 
 pub fn current_uid() -> u32 {
     unsafe { libc::geteuid() }
+}
+
+/// The boot this process namespace belongs to, in the same terms [`OsIdentity`] records.
+///
+/// Used to decide whether a birth-identity token captured by an external file is still
+/// comparable: after a reboot (or container recreation) the same numbers mean something
+/// different, so a mismatch proves nothing (TECHNICAL-DESIGN §7.3).
+pub fn boot_generation() -> Option<String> {
+    match self_identity()? {
+        OsIdentity::Linux { boot_id, .. } => Some(boot_id),
+        OsIdentity::Macos { boot_sec, boot_usec, .. } => Some(format!("{boot_sec}.{boot_usec}")),
+    }
 }

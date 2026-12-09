@@ -3,7 +3,6 @@ use crate::terminal::TermClientFrame;
 use crate::tui::background::Cmd;
 use crate::tui::screen::key_bytes;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use serde_json::Value;
 
 impl Ui {
     pub(super) fn on_key(&mut self, k: KeyEvent, cmd: &tokio::sync::mpsc::UnboundedSender<Cmd>) -> Option<i32> {
@@ -41,44 +40,39 @@ impl Ui {
                 }
                 None
             }
-            Focus::ToolPicker => {
+            Focus::ServiceFilter => {
                 match k.code {
-                    KeyCode::Esc | KeyCode::Char('q') => self.focus = Focus::List,
-                    KeyCode::Down | KeyCode::Char('j') => {
-                        if !self.tool_candidates.is_empty() {
-                            self.tool_picker_idx = (self.tool_picker_idx + 1) % self.tool_candidates.len();
-                        }
+                    KeyCode::Esc => {
+                        self.service_query.clear();
+                        self.focus = Focus::List;
                     }
-                    KeyCode::Up | KeyCode::Char('k') => {
-                        if !self.tool_candidates.is_empty() {
-                            self.tool_picker_idx = (self.tool_picker_idx + self.tool_candidates.len() - 1) % self.tool_candidates.len();
-                        }
+                    KeyCode::Enter => self.focus = Focus::List,
+                    KeyCode::Backspace => {
+                        self.service_query.pop();
                     }
-                    KeyCode::Enter => {
-                        if let Some((id, _, _)) = self.tool_candidates.get(self.tool_picker_idx).cloned() {
-                            self.term_generation += 1;
-                            self.term = None;
-                            self.term_status = "connecting…".into();
-                            self.term_task = Some(id.clone());
-                            let _ = cmd.send(Cmd::Attach {
-                                generation: self.term_generation,
-                                task_id: id,
-                                read_only: self.read_only,
-                            });
-                            self.focus = Focus::Tool;
-                        } else {
-                            self.focus = Focus::List;
-                        }
-                    }
+                    KeyCode::Char(c) if !c.is_control() => self.service_query.push(c),
                     _ => {}
                 }
+                self.filter_selection();
+                None
+            }
+            Focus::Menu => {
+                self.menu_key(k, cmd);
+                None
+            }
+            Focus::TaskForm => {
+                self.form_key(k, cmd);
                 None
             }
             Focus::Confirm => {
-                if let (KeyCode::Char('y'), Some((a, t, p))) = (k.code, self.confirm.take()) {
+                if let (KeyCode::Char('y'), Some((a, t, params, p))) = (k.code, self.confirm.take()) {
+                    if a == "end-session" {
+                        return Some(10);
+                    }
                     let _ = cmd.send(Cmd::Submit {
                         action: a,
                         targets: t,
+                        params,
                         plan_id: p["plan_id"].as_str().map(String::from),
                     });
                 } else {
@@ -178,29 +172,22 @@ impl Ui {
                         }
                     }
                     KeyCode::Char(c @ ('s' | 'x' | 'r' | 'L')) => {
-                        if self.read_only {
-                            self.notice("read-only connection: control actions are disabled".into());
+                        let action = match c {
+                            's' => "start",
+                            'x' => "stop",
+                            'r' => "restart",
+                            _ => "reload",
+                        };
+                        if let Some(reason) = self.action_reason(action) {
+                            self.notice(reason);
                         } else {
-                            let action = match c {
-                                's' => "start",
-                                'x' => "stop",
-                                'r' => "restart",
-                                _ => "reload",
-                            };
-                            let t = self.targets();
-                            if t.is_empty() {
-                                self.notice("no target selected".into());
-                            } else {
-                                // ask the manager for the authoritative impact first
-                                let _ = cmd.send(Cmd::Plan {
-                                    action: action.into(),
-                                    targets: t,
-                                });
-                            }
+                            self.preview(action.into(), self.targets(), Default::default(), cmd);
                         }
                     }
                     KeyCode::Char(c @ ('p' | 'P' | 'B')) => {
-                        if !self.read_only {
+                        if let Some(reason) = self.action_reason("recovery") {
+                            self.notice(reason);
+                        } else {
                             let verb = match c {
                                 'p' => "pause",
                                 'P' => "resume",
@@ -213,52 +200,33 @@ impl Ui {
                         }
                     }
                     KeyCode::Char('X') => {
+                        if self.read_only {
+                            self.notice("read-only connection".into());
+                            return None;
+                        }
+                        if let Some(tool) = self.selected_svc().filter(|s| s["operation"]["kind"] == "tool") {
+                            let id = tool["operation"]["task_id"].as_str().unwrap_or_default();
+                            self.confirm = Some((
+                                format!("end-tool:{id}"),
+                                vec![],
+                                Default::default(),
+                                serde_json::json!({"description":"End the tool owning this target and complete its cleanup. Business changes already made are not rolled back."}),
+                            ));
+                            self.focus = Focus::Confirm;
+                            return None;
+                        }
                         if let Some(op) = self.selected_svc().and_then(|s| s["operation"]["operation_id"].as_str().map(String::from)) {
                             let _ = cmd.send(Cmd::Cancel { op });
                         }
                     }
-                    KeyCode::Char('t') => {
-                        if self.read_only {
-                            self.notice("read-only connection cannot start tools".into());
-                        } else if let Some(t) = self.snap["tools_declared"].as_array().and_then(|a| a.first()).and_then(|x| x.as_str()) {
-                            let _ = cmd.send(Cmd::StartTool { tool: t.to_string() });
-                        } else {
-                            self.notice("no tools declared".into());
-                        }
-                    }
-                    KeyCode::Char('T') => {
-                        // attach the most recent running tool task (listed by the manager)
-                        let notice_tx = cmd.clone();
-                        let _ = notice_tx;
-                        self.term_generation += 1;
-                        self.term = None;
-                        self.term_status = "connecting…".into();
-                        self.term_task = None;
-                        let tasks = std::process::Command::new(std::env::current_exe().unwrap_or_default())
-                            .args(["tool", "list", "--format", "json"])
-                            .output()
-                            .ok()
-                            .and_then(|o| serde_json::from_slice::<Value>(&o.stdout).ok());
-                        let running = tasks.and_then(|v| {
-                            v["items"].as_array().and_then(|a| {
-                                a.iter()
-                                    .find(|t| t["status"]["state"] == "running")
-                                    .and_then(|t| t["task_id"].as_str().map(String::from))
-                            })
-                        });
-                        match running {
-                            Some(id) => {
-                                self.term_task = Some(id.clone());
-                                let _ = cmd.send(Cmd::Attach {
-                                    generation: self.term_generation,
-                                    task_id: id,
-                                    read_only: self.read_only,
-                                });
-                                self.focus = Focus::Tool;
-                            }
-                            None => self.notice("no running tool task (press t to start one)".into()),
-                        }
-                    }
+                    KeyCode::Char('g') => self.focus = Focus::ServiceFilter,
+                    KeyCode::Char('S') => self.service_sort = (self.service_sort + 1) % 3,
+                    KeyCode::Char('m') => self.open_menu("operations"),
+                    KeyCode::Char('a') => self.open_menu("tasks"),
+                    KeyCode::Char('t') => self.open_menu("start tools"),
+                    KeyCode::Char('T') => self.open_menu("attach tools"),
+                    KeyCode::Char('E') => self.open_menu("end tools"),
+                    KeyCode::Char('Q') => self.confirm_end_session(),
                     _ => {}
                 }
                 None

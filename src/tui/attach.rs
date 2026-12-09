@@ -18,11 +18,13 @@ pub async fn attach_cli(client: &Client, task_id: &str, read_only: bool) -> i32 
     let session = if read_only {
         None
     } else {
-        client
-            .post("/v1/frontend-sessions", &json!({}))
-            .await
-            .ok()
-            .and_then(|(_, v)| v["items"][0]["session_id"].as_str().map(String::from))
+        match client.post("/v1/frontend-sessions", &json!({})).await {
+            Ok((_, v)) => v["items"][0]["session_id"].as_str().map(String::from),
+            Err(e) => {
+                eprintln!("dw: cannot establish frontend session: {e}");
+                return e.exit_code();
+            }
+        }
     };
     let path = format!(
         "/v1/tools/{task_id}/attach{}",
@@ -63,6 +65,7 @@ pub async fn attach_cli(client: &Client, task_id: &str, read_only: bool) -> i32 
     let mut ctrl_a = false;
     let mut seq = 0u64;
     let mut code = 0;
+    let mut completed = false;
     loop {
         let _ = terminal.draw(|f| {
             let a = f.area();
@@ -91,21 +94,32 @@ pub async fn attach_cli(client: &Client, task_id: &str, read_only: bool) -> i32 
                             let ok = snap.as_ref().map(|s| s.revision == delta.base_revision).unwrap_or(false);
                             if ok {
                                 let s = snap.as_mut().unwrap();
-                                if delta.rows != s.rows { s.lines.resize(delta.rows as usize, vec![]); s.rows = delta.rows; s.cols = delta.cols; }
+                                if delta.rows != s.rows || delta.cols != s.cols { s.lines.resize(delta.rows as usize, vec![]); s.rows = delta.rows; s.cols = delta.cols; }
                                 for (row, cells) in delta.changed { if let Some(l) = s.lines.get_mut(row as usize) { *l = cells; } }
-                                s.cursor = delta.cursor; s.cursor_visible = delta.cursor_visible; s.revision = delta.revision;
+                                s.cursor = delta.cursor; s.cursor_visible = delta.cursor_visible; s.alternate = delta.alternate; s.revision = delta.revision;
                             } else {
                                 let _ = w.send(tokio_tungstenite::tungstenite::Message::Text(serde_json::to_string(&TermClientFrame::Resync).unwrap().into())).await;
                             }
                         }
-                        Ok(TermFrame::Status { status: s, code: c }) => { status = format!("{s} {}", c.map(|c| format!("code {c}")).unwrap_or_default()); }
-                        Ok(TermFrame::Lease { granted, owner, .. }) => { lease = granted; if !granted { status = format!("input held by {}", owner.unwrap_or_default()); } }
+                        Ok(TermFrame::Status { status: s, code: c }) => {
+                            completed = s != "running";
+                            code = if c == Some(0) { 0 } else { 1 };
+                            status = format!("{s} {}", c.map(|c| format!("code {c}")).unwrap_or_default());
+                        }
+                        Ok(TermFrame::Lease { granted, owner, .. }) => {
+                            lease = granted;
+                            if granted {
+                                seq = 0;
+                                let (cols, rows) = ratatui::crossterm::terminal::size().unwrap_or((80, 24));
+                                let _ = w.send(tokio_tungstenite::tungstenite::Message::Text(serde_json::to_string(&TermClientFrame::Resize { cols, rows:rows.saturating_sub(1) }).unwrap().into())).await;
+                            } else { status = format!("input held by {}", owner.unwrap_or_default()); }
+                        }
                         Ok(TermFrame::Error { message }) => status = message,
                         Err(_) => {}
                     }
                 }
                 Some(Ok(_)) => {}
-                _ => { status = "connection closed".into(); code = 0; break; }
+                _ => { if !completed { status = "connection lost; tool result unknown".into(); code = 6; } break; }
             },
             e = krx.recv() => {
                 let Some(e) = e else { break };
@@ -141,9 +155,9 @@ pub async fn attach_cli(client: &Client, task_id: &str, read_only: bool) -> i32 
     let _ = reader.join();
     ratatui::restore();
     if let Some(s) = session {
-        let _ = client.delete(&format!("/v1/frontend-sessions/{s}")).await;
+        eprintln!("frontend session {s} retained; reconnect with: dw tui --session {s}");
     }
-    eprintln!("detached from {task_id} ({status}); the tool keeps running");
+    eprintln!("detached from {task_id} ({status}); detaching does not stop the tool");
     let _ = ClientError::Connect(String::new());
     code
 }

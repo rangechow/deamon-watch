@@ -21,9 +21,9 @@ pub struct DeploymentRoot {
 
 /// Root selection precedence: `--root` (exported as `DW_ROOT` by the CLI) → `DW_ROOT` →
 /// executable-local `deployment-root` → install-level `/etc/deamon-watch/deployment-root` → the
-/// platform default. Any directory may be used; uniqueness of the resident manager is
-/// enforced by `manager.lock` *inside* the chosen root (one manager per root). Clients must
-/// use the same root as the manager. Executable-local relative paths are resolved against
+/// platform default. Any directory may be used for state; the fixed machine/container lease
+/// prevents another resident manager even with a different root. Clients discover its root
+/// from that lease. Executable-local relative paths are resolved against
 /// the executable's directory; other relative paths are made absolute against the cwd.
 /// Missing, unreadable or empty pointer files are ignored.
 pub fn deployment_root() -> DeploymentRoot {

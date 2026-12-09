@@ -22,7 +22,7 @@ fn boot_and_serve(opts: BootOpts) -> i32 {
     }
 }
 
-/// Controlled exec handoff for a foreground manager: keep PID, pass only the two lock fds.
+/// Controlled exec handoff: keep PID and all three manager lease descriptors.
 fn exec_successor(argv: Vec<String>, keep_fds: Vec<i32>) -> i32 {
     use std::ffi::CString;
     for fd in &keep_fds {
@@ -46,14 +46,8 @@ fn exec_successor(argv: Vec<String>, keep_fds: Vec<i32>) -> i32 {
 }
 
 pub(super) fn cmd_run(a: StartArgs) -> i32 {
-    // An existing manager is always a conflict for `run`.
-    if let Ok(d) = crate::client::discover() {
-        eprintln!(
-            "dw: a manager already runs in this deployment (project '{}', run {}, pid {}, mode {:?}); 'dw run' refuses to become a client",
-            d.project_id, d.manager_run_id, d.pid, d.launch_mode
-        );
-        return 8;
-    }
+    // The deployment lease (in serve) is authoritative. A stale discovery file
+    // after a crash must not block foreground startup, e.g. on systemd restart.
     let opts = BootOpts {
         expected_project: a.c.project.clone(),
         files: a.files.clone(),
@@ -77,7 +71,7 @@ pub(super) fn cmd_internal_serve(a: InternalServe, successor: bool) -> i32 {
         nonce: a.nonce.clone().unwrap_or_default(),
         lock_fds: a.lock_fds.as_ref().and_then(|s| {
             let v: Vec<i32> = s.split(',').filter_map(|x| x.parse().ok()).collect();
-            (v.len() == 2).then(|| (v[0], v[1]))
+            (v.len() == 3).then(|| (v[0], v[1], v[2]))
         }),
     });
     let mode = match a.launch_mode.as_deref() {

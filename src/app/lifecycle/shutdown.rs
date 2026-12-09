@@ -13,30 +13,76 @@ use std::time::Duration;
 
 // Exit
 
+/// Expand the requested exit scope into an explicit set of background service ids.
+///
+/// `--stop-daemons` accepts stable ids and `@group` names; `--all-daemons` means every
+/// included background service. The two are mutually exclusive. Errors are returned as
+/// `(code, message)` so the caller rejects the exit instead of degrading it to "stop all".
+fn resolve_exit_scope(cfg: &crate::config::ProjectConfig, requested: &[String], all: bool) -> Result<Vec<String>, (String, String)> {
+    if all && !requested.is_empty() {
+        return Err(("invalid_request".into(), "--stop-daemons and --all-daemons are mutually exclusive".into()));
+    }
+    if all {
+        return Ok(cfg
+            .services
+            .iter()
+            .filter(|(_, s)| s.mode == Mode::Daemon)
+            .map(|(sid, _)| sid.clone())
+            .collect());
+    }
+    if requested.is_empty() {
+        return Ok(vec![]);
+    }
+    let mut out = std::collections::BTreeSet::new();
+    for n in requested {
+        if n.trim().is_empty() {
+            return Err(("invalid_request".into(), "empty entry in --stop-daemons".into()));
+        }
+        let group = n.strip_prefix('@').or_else(|| n.strip_prefix("group:"));
+        if let Some(g) = group {
+            match cfg.groups.get(g) {
+                Some(gr) if !gr.members.is_empty() => {
+                    for m in &gr.members {
+                        out.insert(m.clone());
+                    }
+                }
+                Some(_) => return Err(("invalid_request".into(), format!("group '{g}' is empty"))),
+                None => return Err(("invalid_request".into(), format!("unknown group '{g}'"))),
+            }
+        } else if cfg.services.contains_key(n) {
+            out.insert(n.clone());
+        } else if cfg.groups.contains_key(n) {
+            let members = &cfg.groups[n].members;
+            if members.is_empty() {
+                return Err(("invalid_request".into(), format!("group '{n}' is empty")));
+            }
+            for m in members {
+                out.insert(m.clone());
+            }
+        } else {
+            return Err(("invalid_request".into(), format!("unknown service or group '{n}'")));
+        }
+    }
+    Ok(out.into_iter().collect())
+}
+
 /// Begin a normal manager exit (optionally as part of a config apply).
-pub async fn begin_exit(m: &M, stop_daemons: Vec<String>, apply: Option<serde_json::Value>, request_id: Option<String>) -> Admission {
+pub async fn begin_exit(m: &M, stop_daemons: Vec<String>, all_daemons: bool, apply: Option<serde_json::Value>, request_id: Option<String>) -> Admission {
     let cfg = m.cfg();
-    let (targets, keep) = {
-        let c = m.lock();
-        if let Some(e) = &c.exiting {
-            return Admission::Existing { operation_id: e.clone() };
+    // Resolve the requested scope *here*, once, before anything is committed: the request may
+    // name stable ids, `@group` names or ask for every included background service. A bad
+    // scope is rejected rather than silently widened to "all daemons" (PRD F10 / A69).
+    let requested = match resolve_exit_scope(&cfg, &stop_daemons, all_daemons) {
+        Ok(v) => v,
+        Err((code, message)) => {
+            return Admission::Rejected {
+                code,
+                message,
+                blocking_operation: None,
+            };
         }
-        let mut t = vec![];
-        let mut keep = vec![];
-        for (sid, r) in &c.state.services {
-            if !r.included {
-                continue;
-            }
-            let is_fg = cfg.services.get(sid).map(|s| s.mode == Mode::Foreground).unwrap_or(r.mode == Mode::Foreground);
-            if is_fg || stop_daemons.contains(sid) {
-                t.push(sid.clone());
-            } else {
-                keep.push(sid.clone());
-            }
-        }
-        (t, keep)
     };
-    for d in &stop_daemons {
+    for d in &requested {
         if !cfg.services.contains_key(d) {
             return Admission::Rejected {
                 code: "invalid_request".into(),
@@ -45,10 +91,49 @@ pub async fn begin_exit(m: &M, stop_daemons: Vec<String>, apply: Option<serde_js
             };
         }
     }
+    let (targets, keep, stop_list) = {
+        let c = m.lock();
+        if let Some(e) = &c.exiting {
+            return Admission::Existing { operation_id: e.clone() };
+        }
+        let mut t = vec![];
+        let mut keep = vec![];
+        let mut stop_list = vec![];
+        for (sid, r) in &c.state.services {
+            if !r.included {
+                continue;
+            }
+            let is_fg = cfg.services.get(sid).map(|s| s.mode == Mode::Foreground).unwrap_or(r.mode == Mode::Foreground);
+            if is_fg {
+                t.push(sid.clone());
+            } else if requested.iter().any(|d| d == sid) {
+                t.push(sid.clone());
+                stop_list.push(sid.clone());
+            } else {
+                keep.push(sid.clone());
+            }
+        }
+        // A requested id that is not an included background service cannot be honoured; the
+        // expansion must match the current scope exactly rather than quietly stop something
+        // else (or nothing).
+        for d in &requested {
+            let ok = cfg.services.get(d).map(|s| s.mode == Mode::Daemon).unwrap_or(false) && c.state.services.get(d).map(|r| r.included).unwrap_or(false);
+            if !ok {
+                return Admission::Rejected {
+                    code: "invalid_request".into(),
+                    message: format!("'{d}' is not an included background service"),
+                    blocking_operation: None,
+                };
+            }
+        }
+        (t, keep, stop_list)
+    };
     let action = if apply.is_some() { Action::Apply } else { Action::Exit };
+    // Freeze the *expanded* per-service list into the operation snapshot: anything newly
+    // included after this point is not part of this exit.
     let extra = serde_json::json!({
-        "stop_foreground": targets.iter().filter(|t| !stop_daemons.contains(t)).collect::<Vec<_>>(),
-        "stop_daemons": stop_daemons,
+        "stop_foreground": targets.iter().filter(|t| !stop_list.contains(t)).collect::<Vec<_>>(),
+        "stop_daemons": stop_list,
         "keep_daemons": keep,
         "stage": "exit_preparing",
         "apply": apply,
@@ -149,7 +234,7 @@ async fn exit_flow(m: &M, op: &Operation) {
     for o in &others {
         let _ = crate::app::ops::cancel(m, o).await;
     }
-    let drain_deadline = now_ms() + 15_000;
+    let drain_deadline = op.deadline_ms.min(now_ms() + 15_000);
     loop {
         let pending = {
             m.lock()
@@ -180,25 +265,75 @@ async fn exit_flow(m: &M, op: &Operation) {
         }
         finish_tool_record(m, t.task_id(), &format!("{st:?}")).await;
     }
-    // 4. stop targets (claims already owned by this op)
+    // A finished executor is not proof that required application cleanup completed.
+    // Old-run tools can be absent from the live map while their durable claim remains.
+    let mut blocked = std::collections::BTreeSet::new();
+    {
+        let c = m.lock();
+        if !c.state.pending_cleanups.is_empty() || c.state.tasks.iter().any(|t| t.ended_ms.is_none() || t.status.contains("CleanupIncomplete")) || still_pending
+        {
+            tools_ok = false;
+        }
+        for target in &targets {
+            let uid = c.state.services.get(target).map(|s| s.uid.as_str());
+            let unfinished_tool = c
+                .state
+                .tasks
+                .iter()
+                .any(|t| (t.ended_ms.is_none() || t.status.contains("CleanupIncomplete")) && t.targets.contains(target));
+            let unfinished_op = c
+                .state
+                .operations
+                .iter()
+                .any(|o| o.id != op_id && !o.is_terminal() && o.targets.iter().any(|t| &t.service_id == target));
+            let unresolved = c
+                .state
+                .safety_blocks
+                .iter()
+                .any(|b| Some(b.service_uid.as_str()) == uid && b.kind != BlockKind::OrphanForeground);
+            if unfinished_tool || unfinished_op || unresolved {
+                blocked.insert(target.clone());
+            }
+        }
+    }
+    // A blocked member aborts the selected strong group, while independent groups continue.
+    for group in crate::app::ops::strong_groups(&m.cfg(), &targets) {
+        if group.iter().any(|s| blocked.contains(s)) {
+            blocked.extend(group);
+        }
+    }
+    let eligible: Vec<String> = targets.iter().filter(|t| !blocked.contains(*t)).cloned().collect();
+    // 4. Stop only targets whose previous owners and required cleanup have ended.
     set_stage(m, &op_id, "exit_stopping").await;
     {
         let mut c = m.lock();
-        for t in &targets {
+        for t in &eligible {
             c.rt(t).claim = Some(op_id.clone());
         }
+        if let Some(exit) = c.state.op_mut(&op_id) {
+            for item in exit.items.iter_mut().filter(|i| blocked.contains(&i.service_id)) {
+                item.phase = Some(Phase::Terminal);
+                item.outcome = Some(Outcome::Skipped);
+                item.cleanup = Some("incomplete".into());
+                item.message = Some("previous operation/tool or required cleanup is unresolved; complete or re-verify it before retrying exit".into());
+            }
+        }
     }
-    let results = stop_for_exit(m, op, &targets).await;
+    let mut results = stop_for_exit(m, op, &eligible).await;
+    results.extend(blocked.into_iter().map(|s| (s, false)));
     let failed: Vec<String> = results.iter().filter(|(_, ok)| !ok).map(|(s, _)| s.clone()).collect();
+    // Stopping a service can itself introduce a failed declared cleanup.
+    tools_ok &= m.lock().state.pending_cleanups.is_empty();
     if failed.is_empty() && tools_ok {
         set_stage(m, &op_id, "exit_committing").await;
         let is_apply = op.action == Action::Apply;
         let fg_handoff = is_apply && m.ident.launch_mode == LaunchMode::Foreground;
-        let _ = m
+        let commit = m
             .persist(|c| {
                 if let Some(o) = c.state.op_mut(&op_id) {
                     o.extra["stage"] = serde_json::json!(if is_apply { "awaiting_handoff" } else { "terminating" });
                     if !is_apply {
+                        o.result_pending = true;
                         o.phase = Phase::Terminal;
                         o.outcome = Some(Outcome::Success);
                         o.ended_ms = Some(now_ms());
@@ -220,6 +355,14 @@ async fn exit_flow(m: &M, op: &Operation) {
                 }
             })
             .await;
+        if let Err(e) = commit {
+            m.event("exit", &format!("exit state could not be saved: {e}; staying connected"));
+            let mut c = m.lock();
+            fail_exit(&mut c, &op_id, "exit state was not durably saved");
+            m.touch(&mut c);
+            return;
+        }
+        m.hooks().point("exit_result_before_receipt").await;
         let receipt_kind = if fg_handoff { "exec_handoff_prepared" } else { "exit" };
         let receipt = serde_json::json!({
             "kind": receipt_kind,
@@ -245,6 +388,13 @@ async fn exit_flow(m: &M, op: &Operation) {
             m.event("exit", &format!("receipt publication failed: {e}; staying up"));
             let _ = m.persist(|c| fail_exit(c, &op_id, "receipt publication failed")).await;
             return;
+        }
+        {
+            let mut c = m.lock();
+            if let Some(o) = c.state.op_mut(&op_id) {
+                o.result_pending = false;
+            }
+            m.touch(&mut c);
         }
         m.event(
             "exit",
@@ -275,7 +425,7 @@ async fn exit_flow(m: &M, op: &Operation) {
                     "--nonce".into(),
                     nonce,
                     "--lock-fds".into(),
-                    format!("{},{}", fds[0], fds[1]),
+                    fds.iter().map(|fd| fd.to_string()).collect::<Vec<_>>().join(","),
                     "--launch-mode".into(),
                     "foreground".into(),
                 ];
@@ -313,7 +463,13 @@ fn fail_exit(c: &mut Core, op_id: &str, msg: &str) {
     // Exit-rooted suppressions stay in place after a failure: nothing restarts until the user
     // either retries `manager shutdown` or explicitly recovers with `manager recover`.
     c.exiting = None;
+    let run_id = c.state.op(op_id).map(|o| o.run_id.clone());
+    for run in c.state.runs.iter_mut().filter(|r| Some(&r.run_id) == run_id.as_ref()) {
+        run.ended_ms = None;
+        run.end_reason = None;
+    }
     if let Some(o) = c.state.op_mut(op_id) {
+        o.result_pending = false;
         o.phase = Phase::Terminal;
         o.outcome = Some(Outcome::Failed);
         o.ended_ms = Some(now_ms());
@@ -434,6 +590,10 @@ async fn stop_for_exit(m: &M, op: &Operation, targets: &[String]) -> Vec<(String
                 .collect();
             let mut aborted = None;
             loop {
+                if now_ms() >= op2.deadline_ms {
+                    aborted = Some("manager exit deadline reached while waiting for dependencies".into());
+                    break;
+                }
                 let n = nt.notified();
                 let d = done2.lock().unwrap().clone();
                 if deps.iter().all(|(x, _)| d.contains_key(x)) {
@@ -495,4 +655,82 @@ async fn stop_for_exit(m: &M, op: &Operation, targets: &[String]) -> Vec<(String
     }
     let r = done.lock().unwrap().clone();
     r.into_iter().collect()
+}
+
+#[cfg(test)]
+mod scope_tests {
+    use super::resolve_exit_scope;
+    use crate::config::{FrozenCandidate, LoadOptions, load};
+    use std::collections::BTreeMap;
+    use std::io::Write;
+
+    fn cfg_of(yaml: &str) -> crate::config::ProjectConfig {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("p.yaml");
+        std::fs::File::create(&path).unwrap().write_all(yaml.as_bytes()).unwrap();
+        let env: BTreeMap<String, String> = [("PATH".to_string(), "/usr/bin:/bin".to_string())].into_iter().collect();
+        let FrozenCandidate { config, .. } = load(&LoadOptions {
+            files: vec![path],
+            base_env: env,
+        })
+        .unwrap();
+        config
+    }
+
+    const YAML: &str = r#"
+schema_version: 1
+project_id: demo
+groups:
+  backend: [db, cache]
+  empty: []
+  mixed: [db, api]
+services:
+  db:
+    mode: daemon
+    daemon:
+      pid_file: {path: run/db.pid}
+      start: {argv: [/bin/true], response: exit_code}
+      stop: {argv: [/bin/true], response: exit_code}
+  cache:
+    mode: daemon
+    daemon:
+      pid_file: {path: run/cache.pid}
+      start: {argv: [/bin/true], response: exit_code}
+      stop: {argv: [/bin/true], response: exit_code}
+  api:
+    mode: foreground
+    foreground: {run: {argv: [/bin/true]}}
+"#;
+
+    #[test]
+    fn expands_groups_ids_and_all() {
+        let cfg = cfg_of(YAML);
+        // Explicit ids and @group union, deduplicated and sorted.
+        let v = resolve_exit_scope(&cfg, &["db".into(), "@backend".into()], false).unwrap();
+        assert_eq!(v, vec!["cache".to_string(), "db".to_string()]);
+        // `group:` spelling is accepted too.
+        let v = resolve_exit_scope(&cfg, &["group:backend".into()], false).unwrap();
+        assert_eq!(v, vec!["cache".to_string(), "db".to_string()]);
+        // --all-daemons means every daemon, never a foreground service.
+        let v = resolve_exit_scope(&cfg, &[], true).unwrap();
+        assert_eq!(v, vec!["cache".to_string(), "db".to_string()]);
+        // Neither flag: nothing extra is stopped.
+        assert!(resolve_exit_scope(&cfg, &[], false).unwrap().is_empty());
+        // The two forms are mutually exclusive.
+        assert!(resolve_exit_scope(&cfg, &["db".into()], true).is_err());
+    }
+
+    #[test]
+    fn bad_scopes_are_rejected_not_degraded() {
+        let cfg = cfg_of(YAML);
+        // Unknown group, unknown service, empty group: all explicit errors.
+        assert!(resolve_exit_scope(&cfg, &["@nope".into()], false).is_err());
+        assert!(resolve_exit_scope(&cfg, &["nope".into()], false).is_err());
+        assert!(resolve_exit_scope(&cfg, &["@empty".into()], false).is_err());
+        assert!(resolve_exit_scope(&cfg, &["".into()], false).is_err());
+        // A group may name a foreground service; expansion still returns it, and the caller
+        // rejects it because it is not an included background service (no silent widening).
+        let v = resolve_exit_scope(&cfg, &["@mixed".into()], false).unwrap();
+        assert!(v.contains(&"api".to_string()));
+    }
 }

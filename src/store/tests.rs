@@ -9,6 +9,7 @@ fn init_commit_load_and_corruption() {
     state.id_seq = 42;
     let ack = st.commit(&state, 1).unwrap();
     assert_eq!(ack.revision, 2);
+    assert_eq!(ack.payload_bytes, serde_json::to_vec(&state).unwrap().len() as u64);
     match Store::load(&dir, "p") {
         LoadResult::Loaded { state: s, revision, .. } => {
             assert_eq!(revision, 2);

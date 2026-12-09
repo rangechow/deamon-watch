@@ -2,7 +2,7 @@ use super::execution::{group_of, put_item, set_phase, wait_view};
 use super::plan::{components, strong_groups};
 use crate::app::svc::{self, bump_fence, fence_of};
 use crate::app::{Live, M};
-use crate::config::Coupling;
+use crate::config::{ActionKind, CommandSpec, Coupling};
 use crate::protocol::script::ScriptAction;
 use crate::store::model::*;
 use crate::util::now_ms;
@@ -20,26 +20,31 @@ pub(super) enum Dir {
 pub(super) enum Done {
     Ok,
     Failed,
+    /// A71 `alive_overrides_command: error`: the target's own action failed, but downstream
+    /// starts are not blocked by it. It never counts as success in the summary.
+    FailedOpen,
 }
 
 /// Execute start (forward: after in-scope dependencies) or stop (reverse: after in-scope
 /// dependents) for each target, honouring strong-group abort semantics.
+/// Every target expands the steps of the command its action runs. A composite restart uses the
+/// same entry for each phase, so the stop phase runs the stop command's steps and the start
+/// phase runs the start command's steps.
+///
+/// Concurrency is decided by three independent things: `depends_on` edges (with `order`/`strong`
+/// gating), group phases (ordering only, §A78), and `limits.max_parallel_starts` (a per-pass cap
+/// on running start commands; stops are never held back so they stay preemptive).
 pub(super) async fn run_dag(m: &M, op: &Operation, targets: &[String], dir: Dir) -> HashMap<String, Done> {
-    run_dag_mode(m, op, targets, dir, HookMode::Full).await
-}
-
-/// `mode` selects whether each target runs the root-level outer hooks (`Full`) or only the
-/// action itself (`None`, used by the two phases of a restart).
-async fn run_dag_mode(m: &M, op: &Operation, targets: &[String], dir: Dir, mode: HookMode) -> HashMap<String, Done> {
     let cfg = m.cfg();
     let groups = strong_groups(&cfg, targets);
     let state: Arc<Mutex<HashMap<String, Done>>> = Arc::new(Mutex::new(HashMap::new()));
     let failed_groups: Arc<Mutex<BTreeSet<usize>>> = Arc::new(Mutex::new(BTreeSet::new()));
     let notify = Arc::new(tokio::sync::Notify::new());
+    // `None` keeps the historical unbounded behaviour; stops never take a slot.
+    let slots: Option<Arc<tokio::sync::Semaphore>> = cfg.limits.max_parallel_starts.map(|n| Arc::new(tokio::sync::Semaphore::new(n.max(1) as usize)));
     let mut hs = vec![];
     for t in targets {
-        let mode2 = mode;
-        let (m2, op2, t2, st, fg, nt, cfg2, groups2, targets2) = (
+        let (m2, op2, t2, st, fg, nt, cfg2, groups2, targets2, slots2) = (
             m.clone(),
             op.clone(),
             t.clone(),
@@ -49,6 +54,7 @@ async fn run_dag_mode(m: &M, op: &Operation, targets: &[String], dir: Dir, mode:
             cfg.clone(),
             groups.clone(),
             targets.to_vec(),
+            slots.clone(),
         );
         hs.push(tokio::spawn(async move {
             let my_group = group_of(&groups2, &t2);
@@ -67,13 +73,21 @@ async fn run_dag_mode(m: &M, op: &Operation, targets: &[String], dir: Dir, mode:
                     .map(|(s, sc)| (s.clone(), sc.depends_on[&t2]))
                     .collect(),
             };
+            // Group phases constrain the same order as dependencies, but never gate on a
+            // result: the peers only have to finish their attempt.
+            let peers = phase_peers(&cfg2, &t2, &targets2, dir);
             let uid = svc::uid_of(&m2, &t2);
             let mut it = TargetResult {
                 service_id: t2.clone(),
                 uid,
                 ..Default::default()
             };
-            if !preds.is_empty() {
+            let external_preconditions = dir == Dir::Forward
+                && cfg2.services[&t2]
+                    .depends_on
+                    .iter()
+                    .any(|(d, coupling)| !targets2.contains(d) && *coupling != Coupling::After);
+            if !preds.is_empty() || !peers.is_empty() || external_preconditions {
                 set_phase(&m2, &op2.id, Some(&t2), Phase::WaitingDependencies).await;
             }
             // wait for predecessors
@@ -85,12 +99,14 @@ async fn run_dag_mode(m: &M, op: &Operation, targets: &[String], dir: Dir, mode:
                     break Some("strong group failed; step not executed".into());
                 }
                 let snap = st.lock().unwrap().clone();
-                let mut pending = false;
+                let mut pending = peers.iter().any(|p| !snap.contains_key(p));
                 let mut fail = None;
                 for (p, c) in &preds {
                     match snap.get(p) {
                         None => pending = true,
-                        Some(Done::Failed) if dir == Dir::Forward => fail = Some(format!("dependency '{p}' failed to start")),
+                        // A77: `after` is an ordering-only edge, so a failed predecessor that
+                        // already finished must not block this target.
+                        Some(Done::Failed) if dir == Dir::Forward && *c != Coupling::After => fail = Some(format!("dependency '{p}' failed to start")),
                         Some(Done::Failed) if *c == Coupling::Strong => fail = Some(format!("strong dependent '{p}' failed to stop")),
                         _ => {}
                     }
@@ -112,10 +128,14 @@ async fn run_dag_mode(m: &M, op: &Operation, targets: &[String], dir: Dir, mode:
                 it.message = Some(b);
                 done = Done::Failed;
             } else {
-                // out-of-scope dependencies must be alive (forward only)
+                // out-of-scope dependencies must be alive (forward only). `after` edges are
+                // excluded: an ordering hint says nothing about a service outside this pass.
                 let mut pre_fail = None;
                 if dir == Dir::Forward {
-                    for d in cfg2.services[&t2].depends_on.keys().filter(|d| !targets2.contains(d)) {
+                    for (d, c) in cfg2.services[&t2].depends_on.iter().filter(|(d, _)| !targets2.contains(*d)) {
+                        if *c == Coupling::After {
+                            continue;
+                        }
                         if let Err(e) = wait_alive(&m2, d, op2.deadline_ms, &op2.id).await {
                             pre_fail = Some(e);
                             break;
@@ -128,11 +148,22 @@ async fn run_dag_mode(m: &M, op: &Operation, targets: &[String], dir: Dir, mode:
                     done = Done::Failed;
                 } else {
                     set_phase(&m2, &op2.id, Some(&t2), Phase::Executing).await;
-                    it = match mode2 {
-                        HookMode::Full => exec_target(&m2, &op2, &t2, dir).await,
-                        HookMode::None => run_action(&m2, &op2, &t2, dir).await,
+                    // A77 capacity: at most `limits.max_parallel_starts` start commands run at
+                    // once within this pass. Held across the command and its confirmation.
+                    let _slot = match (slots2.as_ref(), dir) {
+                        (Some(sem), Dir::Forward) => sem.acquire().await.ok(),
+                        _ => None,
                     };
-                    done = if it.outcome == Some(Outcome::Success) { Done::Ok } else { Done::Failed };
+                    it = exec_target(&m2, &op2, &t2, dir).await;
+                    // A71 `error`: the action failed but the instance is alive, so downstream
+                    // may start. It is still reported as a failure, never as success.
+                    // `message` is preserved by `finish_target`, unlike `action_result`.
+                    let failed_open = it.message.as_deref().map(|m| m.contains("alive_overrides_command: error")).unwrap_or(false);
+                    done = match it.outcome {
+                        Some(Outcome::Success) => Done::Ok,
+                        _ if failed_open => Done::FailedOpen,
+                        _ => Done::Failed,
+                    };
                 }
             }
             if done == Done::Failed
@@ -194,6 +225,46 @@ async fn run_dag_mode(m: &M, op: &Operation, targets: &[String], dir: Dir, mode:
     state.lock().unwrap().clone()
 }
 
+/// Peers contributed by group phases: services that must finish their attempt first.
+///
+/// Forward (`start`) a target waits for the members of the groups its own group is declared
+/// `after`; reverse (`stop`) it waits for the members of the groups declared `after` its own,
+/// which reverses the phase order. Only targets of the current pass are considered, so a group
+/// phase never reaches outside the operation. Results never gate — see [`Coupling::After`].
+fn phase_peers(cfg: &crate::config::ProjectConfig, sid: &str, targets: &[String], dir: Dir) -> Vec<String> {
+    let mut out = BTreeSet::new();
+    for (g, gr) in &cfg.groups {
+        if !gr.members.iter().any(|m| m == sid) {
+            continue;
+        }
+        match dir {
+            Dir::Forward => {
+                for a in &gr.after {
+                    let Some(ag) = cfg.groups.get(a) else { continue };
+                    for m in &ag.members {
+                        if m != sid && targets.contains(m) {
+                            out.insert(m.clone());
+                        }
+                    }
+                }
+            }
+            Dir::Reverse => {
+                for hr in cfg.groups.values() {
+                    if !hr.after.iter().any(|x| x == g) {
+                        continue;
+                    }
+                    for m in &hr.members {
+                        if m != sid && targets.contains(m) {
+                            out.insert(m.clone());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out.into_iter().collect()
+}
+
 /// Wait for an out-of-scope dependency to be alive (read-only; never starts it).
 async fn wait_alive(m: &M, dep: &str, deadline: i64, op_id: &str) -> Result<(), String> {
     loop {
@@ -219,55 +290,41 @@ async fn wait_alive(m: &M, dep: &str, deadline: i64, op_id: &str) -> Result<(), 
 }
 
 /// Which hooks a phase runs.
+/// Run the `before` steps of one command. A failure there means the command itself must not
+/// run; the caller still has to run [`finish_target`] so `cleanup` executes.
+pub(super) async fn run_before(m: &M, op_id: &str, sid: &str, cmd: Option<&CommandSpec>, cancellable: bool) -> Result<(), String> {
+    let Some(cmd) = cmd else { return Ok(()) };
+    svc::run_steps(m, op_id, Some(sid), "before", &cmd.before, cancellable).await
+}
+
+/// Run the closing steps of one command: `after_success` or `after_failure` according to the
+/// outcome, then `cleanup`, which always runs and records its own result.
 ///
-/// The design (TECHNICAL-DESIGN §5.2) requires that every declared step of a root operation
-/// is expanded once per target: `prepare` / `after_success` / `on_failure` / `cleanup` belong
-/// to the *root* operation, so a restart — which internally has a stop and a start phase —
-/// must run them once around both phases, not once per phase.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum HookMode {
-    /// Run the outer hooks around this action (start / stop / reload / dedicated restart).
-    Full,
-    /// Only run the action; the caller owns the outer hooks (restart phases).
-    None,
-}
-
-/// Run the root-level `prepare` hooks. On failure the caller must call [`finish_target`].
-pub(super) async fn run_prepare(m: &M, op_id: &str, sid: &str, hooks: &crate::config::Hooks, cancellable: bool) -> Result<(), String> {
-    svc::run_hooks(m, op_id, Some(sid), "prepare", &hooks.prepare, cancellable).await
-}
-
-/// Run the root-level closing hooks (`after_success`/`on_failure` then `cleanup`) once and
-/// fold their results into `it`.
-pub(super) async fn finish_target(m: &M, op_id: &str, sid: &str, hooks: &crate::config::Hooks, it: &mut TargetResult, prepared_ok: bool) {
-    if prepared_ok {
-        let ok = it.outcome == Some(Outcome::Success);
-        let r = if ok {
-            svc::run_hooks(m, op_id, Some(sid), "after_success", &hooks.after_success, true).await
-        } else {
-            svc::run_hooks(m, op_id, Some(sid), "on_failure", &hooks.on_failure, true).await
-        };
-        if let Err(e) = r {
-            it.message = Some(format!("{}; hook: {e}", it.message.clone().unwrap_or_default()));
-        }
-    } else {
-        let _ = svc::run_hooks(m, op_id, Some(sid), "on_failure", &hooks.on_failure, true).await;
-    }
-    // cleanup always runs (also after a failed prepare) and records its own result
-    if let Err(e) = svc::run_hooks(m, op_id, Some(sid), "cleanup", &hooks.cleanup, true).await {
-        it.cleanup = Some("incomplete".into());
-        it.message = Some(format!("{}; cleanup: {e}", it.message.clone().unwrap_or_default()));
+/// A75: which lists apply is decided by the command this action ran, never by the service.
+pub(super) async fn finish_target(m: &M, op_id: &str, sid: &str, cmd: Option<&CommandSpec>, it: &mut TargetResult, before_ok: bool) {
+    if let Some(cmd) = cmd {
+        svc::finish_command(m, op_id, sid, "command", cmd, it).await;
+    } else if !before_ok {
+        // Nothing to close: the target failed before any command was chosen.
     }
 }
 
-/// Execute one target with the outer hooks expanded exactly once.
+/// Execute one target with its command's steps expanded exactly once.
 async fn exec_target(m: &M, op: &Operation, sid: &str, dir: Dir) -> TargetResult {
-    let cfg = m.cfg();
-    let hooks = cfg.services[sid].hooks.clone();
+    // Stops own their command steps below the DAG boundary, including manager exit callers.
+    // Daemon stop closes the normal command before expanding a distinct force_stop command.
+    if dir == Dir::Reverse {
+        return svc::stop_service(m, &op.id, sid).await;
+    }
+    let kind = match dir {
+        Dir::Forward => ActionKind::Start,
+        Dir::Reverse => ActionKind::Stop,
+    };
+    let cmd = m.cfg().services[sid].action_command(kind).cloned();
     let uid = svc::uid_of(m, sid);
-    let prepared = run_prepare(m, &op.id, sid, &hooks, dir == Dir::Reverse).await;
-    let prepared_ok = prepared.is_ok();
-    let mut it = match prepared {
+    let before = run_before(m, &op.id, sid, cmd.as_ref(), dir == Dir::Reverse).await;
+    let before_ok = before.is_ok();
+    let mut it = match before {
         Ok(()) => run_action(m, op, sid, dir).await,
         Err(e) => TargetResult {
             service_id: sid.into(),
@@ -277,11 +334,11 @@ async fn exec_target(m: &M, op: &Operation, sid: &str, dir: Dir) -> TargetResult
             ..Default::default()
         },
     };
-    finish_target(m, &op.id, sid, &hooks, &mut it, prepared_ok).await;
+    finish_target(m, &op.id, sid, cmd.as_ref(), &mut it, before_ok).await;
     it
 }
 
-/// Start or stop one target without the outer hooks.
+/// Run the action itself; the caller already expanded the command's steps.
 async fn run_action(m: &M, op: &Operation, sid: &str, dir: Dir) -> TargetResult {
     let fence = fence_of(m, sid);
     match dir {
@@ -299,10 +356,13 @@ pub(super) async fn run_restart(m: &M, op: &Operation, targets: &[String]) {
         let t = &targets[0];
         let s = &cfg.services[t];
         if s.daemon.as_ref().map(|d| d.restart.is_some()).unwrap_or(false) {
-            // a declared restart is one step: outer hooks expand once around it
+            // A declared restart is one step. A75: only *this* command's steps run -- the stop
+            // and start commands' steps are not expanded, because neither command is invoked.
             let uid = svc::uid_of(m, t);
-            let hooks = s.hooks.clone();
-            let mut it = match run_prepare(m, &op.id, t, &hooks, false).await {
+            let cmd = s.action_command(ActionKind::Restart).cloned();
+            let before = run_before(m, &op.id, t, cmd.as_ref(), false).await;
+            let before_ok = before.is_ok();
+            let mut it = match before {
                 Ok(()) => {
                     let f = fence_of(m, t);
                     svc::daemon_simple_action(m, &op.id, t, ScriptAction::Restart, f).await
@@ -315,7 +375,7 @@ pub(super) async fn run_restart(m: &M, op: &Operation, targets: &[String]) {
                     ..Default::default()
                 },
             };
-            finish_target(m, &op.id, t, &hooks, &mut it, true).await;
+            finish_target(m, &op.id, t, cmd.as_ref(), &mut it, before_ok).await;
             put_item(m, &op.id, it).await;
             return;
         }
@@ -325,33 +385,11 @@ pub(super) async fn run_restart(m: &M, op: &Operation, targets: &[String]) {
     for comp in comps {
         let (m2, op2, cfg2) = (m.clone(), op.clone(), cfg.clone());
         hs.push(tokio::spawn(async move {
-            // Outer hooks (`prepare`/`after_success`/`on_failure`/`cleanup`) belong to the root
-            // operation: run them once per target around the whole stop+start restart, not
-            // once per phase.
-            let mut hooks_ok: std::collections::BTreeMap<String, bool> = Default::default();
-            for t in &comp {
-                let hooks = m2.cfg().services.get(t).map(|s| s.hooks.clone()).unwrap_or_default();
-                match run_prepare(&m2, &op2.id, t, &hooks, false).await {
-                    Ok(()) => {
-                        hooks_ok.insert(t.clone(), true);
-                    }
-                    Err(e) => {
-                        let uid = svc::uid_of(&m2, t);
-                        let mut it = TargetResult {
-                            service_id: t.clone(),
-                            uid,
-                            outcome: Some(Outcome::Failed),
-                            message: Some(e),
-                            ..Default::default()
-                        };
-                        finish_target(&m2, &op2.id, t, &hooks, &mut it, false).await;
-                        put_item(&m2, &op2.id, it).await;
-                        hooks_ok.insert(t.clone(), false);
-                    }
-                }
-            }
-            let runnable: Vec<String> = comp.iter().filter(|t| hooks_ok.get(*t).copied().unwrap_or(false)).cloned().collect();
-            let stops = run_dag_mode(&m2, &op2, &runnable, Dir::Reverse, HookMode::None).await;
+            // A75: a composite restart runs the stop command's steps in the stop phase and the
+            // start command's steps in the start phase. There is no outer step set any more,
+            // so each phase expands exactly its own command.
+            let runnable: Vec<String> = comp.clone();
+            let stops = run_dag(&m2, &op2, &runnable, Dir::Reverse).await;
             let groups = strong_groups(&cfg2, &runnable);
             let mut startable = vec![];
             for t in &runnable {
@@ -395,34 +433,7 @@ pub(super) async fn run_restart(m: &M, op: &Operation, targets: &[String]) {
                         }
                     }
                 }
-                run_dag_mode(&m2, &op2, &startable, Dir::Forward, HookMode::None).await;
-            }
-            // closing hooks once per target (success or failure of the whole restart)
-            for t in &runnable {
-                let hooks = m2.cfg().services.get(t).map(|s| s.hooks.clone()).unwrap_or_default();
-                let mut it = {
-                    let c = m2.lock();
-                    // NB: compute the fallback outside the guard — uid_of() takes the lock again.
-                    match c.state.op(&op2.id).and_then(|o| o.items.iter().find(|i| &i.service_id == t).cloned()) {
-                        Some(x) => x,
-                        None => {
-                            drop(c);
-                            TargetResult {
-                                service_id: t.clone(),
-                                uid: svc::uid_of(&m2, t),
-                                ..Default::default()
-                            }
-                        }
-                    }
-                };
-                finish_target(&m2, &op2.id, t, &hooks, &mut it, true).await;
-                let mut c = m2.lock();
-                if let Some(o) = c.state.op_mut(&op2.id)
-                    && let Some(x) = o.items.iter_mut().find(|x| &x.service_id == t)
-                {
-                    x.message = it.message;
-                    x.cleanup = it.cleanup;
-                }
+                run_dag(&m2, &op2, &startable, Dir::Forward).await;
             }
             // group-failure suppression for stop-barrier failures
             let failed_members: Vec<String> = groups

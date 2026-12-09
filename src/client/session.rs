@@ -1,5 +1,5 @@
 use super::error::ClientError;
-use super::http::raw;
+use super::http::{raw_verified, verify_peer};
 use crate::app::lifecycle::{Discovery, Paths, read_discovery};
 use crate::platform;
 use http_body_util::{BodyExt, Full};
@@ -15,13 +15,56 @@ pub struct Client {
     pub read_only: bool,
     pub discovery: Discovery,
     pub hello: Value,
+    manager_peer: Option<platform::PeerIdentity>,
 }
 
 pub fn discover() -> Result<Discovery, ClientError> {
-    let root = platform::deployment_root();
-    let paths = Paths::new(&root.path);
+    discover_verified().map(|(discovery, _)| discovery)
+}
+
+fn discover_verified() -> Result<(Discovery, Option<platform::PeerIdentity>), ClientError> {
+    let (root, peer) = match platform::domain_owner().map_err(|e| ClientError::Connect(format!("cannot inspect machine/container manager lease: {e}")))? {
+        platform::DomainOwner::Busy(Some(record)) => (
+            record.root,
+            Some(platform::PeerIdentity {
+                pid: record.pid,
+                uid: record.uid,
+            }),
+        ),
+        platform::DomainOwner::Busy(None) => {
+            return Err(ClientError::Connect(
+                "machine/container manager lease is held but its deployment is not published (starting or unavailable)".into(),
+            ));
+        }
+        // Retain local discovery for diagnosing stale records and upgrades from older versions.
+        platform::DomainOwner::Idle => (platform::deployment_root().path, None),
+    };
+    let paths = Paths::new(&root);
     match read_discovery(&paths) {
-        Some(d) => Ok(d),
+        Some(d) => {
+            if peer.is_some_and(|p| p.pid != d.pid) {
+                return Err(ClientError::Connect(
+                    "deployment discovery PID does not match the authenticated domain manager".into(),
+                ));
+            }
+            // Older managers may lack the new domain endpoint; retain local upgrade
+            // diagnostics, but still authenticate the process reached over their socket.
+            let peer = match peer {
+                Some(peer) => peer,
+                None => match platform::proc_lookup(d.pid) {
+                    platform::ProcLookup::Found(p) if d.process_identity.as_ref().is_none_or(|identity| identity == &p.identity) => {
+                        platform::PeerIdentity { pid: d.pid, uid: p.uid }
+                    }
+                    platform::ProcLookup::Found(_) | platform::ProcLookup::Absent => {
+                        return Err(ClientError::NotRunning(format!("stale discovery record (pid {} gone or replaced)", d.pid)));
+                    }
+                    platform::ProcLookup::Unknown(reason) => {
+                        return Err(ClientError::Connect(format!("cannot authenticate legacy manager pid {}: {reason}", d.pid)));
+                    }
+                },
+            };
+            Ok((d, Some(peer)))
+        }
         None => {
             let lock = paths.manager_lock();
             let held = platform::lock_held(&lock).unwrap_or(false);
@@ -31,7 +74,7 @@ pub fn discover() -> Result<Discovery, ClientError> {
                     lock.display()
                 )))
             } else {
-                Err(ClientError::NotRunning(format!("no manager in deployment {}", root.path.display())))
+                Err(ClientError::NotRunning(format!("no manager in deployment {}", root.display())))
             }
         }
     }
@@ -40,9 +83,9 @@ pub fn discover() -> Result<Discovery, ClientError> {
 impl Client {
     /// Discover and handshake. `expected_project` is verified, never used to pick a manager.
     pub async fn connect(expected_project: Option<&str>, control: bool) -> Result<Client, ClientError> {
-        let d = discover()?;
+        let (d, manager_peer) = discover_verified()?;
         let socket = if control { d.control_socket.clone() } else { d.read_socket.clone() };
-        let (_, hello) = raw(&socket, "GET", "/v1/hello", None, !control, Duration::from_secs(10))
+        let (_, hello) = raw_verified(&socket, "GET", "/v1/hello", None, !control, Duration::from_secs(10), manager_peer)
             .await
             .map_err(|e| match e {
                 ClientError::Connect(m) => {
@@ -93,21 +136,31 @@ impl Client {
             read_only: !control,
             discovery: d,
             hello,
+            manager_peer,
         })
     }
 
     pub async fn get(&self, path: &str) -> Result<Value, ClientError> {
-        raw(&self.socket, "GET", path, None, self.read_only, Duration::from_secs(330))
+        raw_verified(&self.socket, "GET", path, None, self.read_only, Duration::from_secs(330), self.manager_peer)
             .await
             .map(|x| x.1)
     }
 
     pub async fn post(&self, path: &str, body: &Value) -> Result<(u16, Value), ClientError> {
-        raw(&self.socket, "POST", path, Some(body), self.read_only, Duration::from_secs(60)).await
+        raw_verified(
+            &self.socket,
+            "POST",
+            path,
+            Some(body),
+            self.read_only,
+            Duration::from_secs(60),
+            self.manager_peer,
+        )
+        .await
     }
 
     pub async fn delete(&self, path: &str) -> Result<Value, ClientError> {
-        raw(&self.socket, "DELETE", path, None, self.read_only, Duration::from_secs(30))
+        raw_verified(&self.socket, "DELETE", path, None, self.read_only, Duration::from_secs(30), self.manager_peer)
             .await
             .map(|x| x.1)
     }
@@ -125,6 +178,7 @@ impl Client {
         let stream = tokio::net::UnixStream::connect(&self.socket)
             .await
             .map_err(|e| ClientError::Connect(e.to_string()))?;
+        verify_peer(&stream, self.manager_peer)?;
         let io = hyper_util::rt::TokioIo::new(stream);
         let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
             .await
@@ -175,6 +229,7 @@ impl Client {
         let stream = tokio::net::UnixStream::connect(&self.socket)
             .await
             .map_err(|e| ClientError::Connect(e.to_string()))?;
+        verify_peer(&stream, self.manager_peer)?;
         let mut req = tokio_tungstenite::tungstenite::client::IntoClientRequest::into_client_request(format!("ws://dw{path}"))
             .map_err(|e| ClientError::Connect(e.to_string()))?;
         if self.read_only {

@@ -10,4 +10,4 @@ mod screen;
 mod ui;
 
 pub use attach::attach_cli;
-pub use ui::run;
+pub use ui::{run, run_with_session};

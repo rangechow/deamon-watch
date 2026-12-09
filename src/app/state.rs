@@ -132,6 +132,8 @@ pub struct SvcRt {
 }
 
 pub struct Core {
+    /// Recovery starts only after first-inclusion operations hold durable claims.
+    pub bootstrapping: bool,
     pub cfg: Arc<ProjectConfig>,
     pub candidate: Arc<FrozenCandidate>,
     pub state: State,
@@ -149,6 +151,18 @@ pub struct Core {
 }
 
 impl Core {
+    /// Claims cover operations and PTY tasks, including unresolved cleanup. Unknown
+    /// owners remain blocking until explicitly reconciled rather than silently stolen.
+    pub fn claim_active(&self, owner: &str) -> bool {
+        if let Some(op) = self.state.op(owner) {
+            return !op.is_terminal();
+        }
+        if let Some(task) = self.state.tasks.iter().find(|t| t.task_id == owner) {
+            return task.ended_ms.is_none() || task.status.contains("CleanupIncomplete");
+        }
+        true
+    }
+
     pub fn svc(&self, sid: &str) -> Option<&ServiceRecord> {
         self.state.services.get(sid)
     }

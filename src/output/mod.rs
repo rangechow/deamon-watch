@@ -11,12 +11,14 @@
 //!   rotation and truncation.
 
 mod decode;
+pub mod diag;
 pub mod disk;
 mod reader;
 mod record;
 mod source;
 
 pub use decode::{DecodedLine, LineDecoder};
+pub use diag::{DiagLimits, DiagState, rotate_if_needed};
 pub use reader::{PipeReadResult, spawn_file_tailer, spawn_pipe_reader};
 pub use record::{LogFrame, LogRecord, StreamKind};
 pub(crate) use record::{RECORD_OVERHEAD, now_ms};

@@ -46,7 +46,7 @@ pub fn main(args: Vec<String>) -> i32 {
             clap_complete::generate(shell, &mut cmd, "dw", &mut std::io::stdout());
             0
         }
-        Cmd::Tui(a) => crate::tui::run(a.c.project.clone(), a.read_only),
+        Cmd::Tui(a) => crate::tui::run_with_session(a.c.project.clone(), a.read_only, a.session),
         other => rt().block_on(dispatch(other)),
     }
 }

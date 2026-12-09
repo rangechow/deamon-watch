@@ -271,6 +271,8 @@ pub enum RecoveryCmd {
     Reset(TargetArgs),
     /// Re-verify safety blocks (executors/orphans) and clear those proven resolved
     Reverify(TargetArgs),
+    /// Retry declared cleanup for an interrupted or incomplete maintenance task
+    RetryCleanup(TargetArgs),
 }
 
 #[derive(Subcommand, Debug)]
@@ -317,6 +319,12 @@ pub struct LogsArgs {
 pub enum TaskCmd {
     Run {
         name: String,
+        /// Confirm the manager's impact preview without prompting
+        #[arg(long, short = 'y')]
+        yes: bool,
+        /// Targets for a task declared with `targets_from: runtime`.
+        #[arg(short = 's', long = "services", value_delimiter = ',')]
+        services: Vec<String>,
         #[arg(long = "param", value_parser = parse_kv)]
         params: Vec<(String, String)>,
         #[arg(long = "params-file")]
@@ -341,6 +349,9 @@ pub enum ToolCmd {
     List(CommonOnly),
     Start {
         tool: String,
+        /// Confirm the manager's impact preview without prompting
+        #[arg(long, short = 'y')]
+        yes: bool,
         /// Attach after starting
         #[arg(long)]
         attach: bool,
@@ -379,8 +390,12 @@ pub enum SessionCmd {
 #[derive(Subcommand, Debug)]
 pub enum ManagerCmd {
     Shutdown {
-        #[arg(long = "stop-daemons", value_delimiter = ',')]
+        /// Stop these background services too: stable ids and/or `@group` names
+        #[arg(long = "stop-daemons", value_delimiter = ',', conflicts_with = "all_daemons")]
         stop_daemons: Vec<String>,
+        /// Stop every included background service as well (not combinable with --stop-daemons)
+        #[arg(long)]
+        all_daemons: bool,
         #[arg(long)]
         wait: bool,
         #[arg(long, default_value = "300s")]
@@ -470,4 +485,7 @@ pub struct TuiArgs {
     pub c: Common,
     #[arg(long)]
     pub read_only: bool,
+    /// Reconnect an existing frontend session of this manager
+    #[arg(long)]
+    pub session: Option<String>,
 }

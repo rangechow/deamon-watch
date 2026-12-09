@@ -1,11 +1,11 @@
 # deamon-watch 技术设计 v0.2 整体审阅
 
-日期：2026-12-04  
-需求基线：[PRD 1.2 冻结快照](/Users/zhouyuan/Develop/github/deamon-watch/docs/archive/PRD-v1.2.md)  
-审阅对象：[技术设计 v0.2 冻结快照](/Users/zhouyuan/Develop/github/deamon-watch/docs/archive/TECHNICAL-DESIGN-v0.2.md)  
-修订结果：[技术设计 v0.3 冻结快照](/Users/zhouyuan/Develop/github/deamon-watch/docs/archive/TECHNICAL-DESIGN-v0.3.md)
+日期：2026-12-04<br>
+需求基线：[PRD 1.2 冻结快照](archive/PRD-v1.2.md)<br>
+审阅对象：[技术设计 v0.2 冻结快照](archive/TECHNICAL-DESIGN-v0.2.md)<br>
+修订结果：[技术设计 v0.3 冻结快照](archive/TECHNICAL-DESIGN-v0.3.md)
 
-本文件保留当次审阅结论。后续 v0.4 已改用本地状态文件并补齐业务脚本协议，v0.5 按 PRD 1.3 补齐机器/容器单实例与 start/run。当前方案见 [技术设计](/Users/zhouyuan/Develop/github/deamon-watch/docs/TECHNICAL-DESIGN.md) 与 [脚本协议](/Users/zhouyuan/Develop/github/deamon-watch/docs/SCRIPT-PROTOCOL.md)；以下存储选型只反映 v0.3 历史状态。
+本文件保留当次审阅结论。后续 v0.4 已改用本地状态文件并补齐业务脚本协议，v0.5 按 PRD 1.3 补齐机器/容器单实例与 start/run。当前方案见 [技术设计](TECHNICAL-DESIGN.md) 与 [脚本协议](SCRIPT-PROTOCOL.md)；以下存储选型只反映 v0.3 历史状态。
 
 ## 审阅结论
 
@@ -17,13 +17,13 @@ v0.2 已覆盖 14 个功能域和 A01—A60，没有发现需要增加首版功�
 
 | 编号 | 优先级与问题 | v0.2 场景与证据 | v0.3 修订与验收关联 |
 |---|---|---|---|
-| R01 | P1：停止优先在异步提交窗口不完整 | start 写入在途，stop 已到协调器但未落盘；旧 CommitAck 可能重新发布旧候选并启动。[原 §3.2](/Users/zhouyuan/Develop/github/deamon-watch/docs/archive/TECHNICAL-DESIGN-v0.2.md:104)、[§6.2](/Users/zhouyuan/Develop/github/deamon-watch/docs/archive/TECHNICAL-DESIGN-v0.2.md:299) | mutation_seq/预期版本、即时执行栅栏、回执不覆盖新意图，gate 再校验；保存失败保留阻断并报告未持久受理。见 §6.2；A04、A11、A24、A40、A59。 |
-| R02 | P1：项目权威锁位置矛盾 | §6.1 放在运行目录，§10.1 放在稳定状态目录；运行目录清理可能破坏唯一管理权。[原 §6.1](/Users/zhouyuan/Develop/github/deamon-watch/docs/archive/TECHNICAL-DESIGN-v0.2.md:287)、[§10.1](/Users/zhouyuan/Develop/github/deamon-watch/docs/archive/TECHNICAL-DESIGN-v0.2.md:469) | 统一 state/project.lock，inode 稳定且不得随入口清理；发现记录只用于定位。见 §6.1、§10.1；A15、A42、A47。 |
-| R03 | P1：配置应用缺少跨旧管理器退出的执行所有者 | CLI 断线后谁启动后继、是否重读已变化的配置文件均未明确；旧 manager 结束后无法继续本身任务。[原 §5.3](/Users/zhouyuan/Develop/github/deamon-watch/docs/archive/TECHNICAL-DESIGN-v0.2.md:244) | 持久 ConfigApplyOperation、冻结候选、有限 detached 交接执行器及运行身份回执；旧退出失败不启动后继，不引入第二个长期管理器。见 §4、§5.3；A12、A39、A51。 |
-| R04 | P2：退出派生的强组抑制来源不明确 | ExitOperation 内部组失败若留下独立 group_failure，新运行即使放弃退出也可能无法计划启动。[原 §8.2](/Users/zhouyuan/Develop/github/deamon-watch/docs/archive/TECHNICAL-DESIGN-v0.2.md:406)、[§10.4](/Users/zhouyuan/Develop/github/deamon-watch/docs/archive/TECHNICAL-DESIGN-v0.2.md:495) | 控制抑制绑定 root_operation_id，放弃退出解除同根派生控制；其他用户操作来源及实际 SafetyBlock 保留。见 §4、§8.3、§10.3—10.4；A54、A56、A59、A60。 |
-| R05 | P2：统一准入可能把暂停恢复扩大为禁止人工操作 | 统一检查“抑制/预算”未明确按人工、自动和计划来源分流。[原 §8.3](/Users/zhouyuan/Develop/github/deamon-watch/docs/archive/TECHNICAL-DESIGN-v0.2.md:425) | 明确准入矩阵：暂停/恢复关闭/预算耗尽不阻止人工启停；observe、身份未知及实际冲突仍限制相应操作。见 §8.3；A06、A08、A55、A57。 |
-| R06 | P2：restart 与 hooks 缺少防重复展开规则 | 拆成公开 stop+start 会重复外层准备/清理；专用 restart 可能被再次包 stop。[原步骤声明](/Users/zhouyuan/Develop/github/deamon-watch/docs/archive/TECHNICAL-DESIGN-v0.2.md:242)、[后台适配器](/Users/zhouyuan/Develop/github/deamon-watch/docs/archive/TECHNICAL-DESIGN-v0.2.md:370) | 根操作按目标分配唯一声明步骤，内部阶段不递归公开操作；取消只保留必要清理，未知不重放。见 §5.2；F05、A10、A20、A27、A56。 |
-| R15 | P2：服务移除后重用 ID 的状态归属需明确 | 原来只规定 stable service_id，未把一次服务登记与同名重建分开。[原对象表](/Users/zhouyuan/Develop/github/deamon-watch/docs/archive/TECHNICAL-DESIGN-v0.2.md:122) | 增加 service_uid，显示更名保留，解除后同名重建不自动继承旧暂停/预算；不同业务替换使用新身份。见 §4、§5.2；A18、A39。 |
+| R01 | P1：停止优先在异步提交窗口不完整 | start 写入在途，stop 已到协调器但未落盘；旧 CommitAck 可能重新发布旧候选并启动。[原 §3.2](archive/TECHNICAL-DESIGN-v0.2.md:104)、[§6.2](archive/TECHNICAL-DESIGN-v0.2.md:299) | mutation_seq/预期版本、即时执行栅栏、回执不覆盖新意图，gate 再校验；保存失败保留阻断并报告未持久受理。见 §6.2；A04、A11、A24、A40、A59。 |
+| R02 | P1：项目权威锁位置矛盾 | §6.1 放在运行目录，§10.1 放在稳定状态目录；运行目录清理可能破坏唯一管理权。[原 §6.1](archive/TECHNICAL-DESIGN-v0.2.md:287)、[§10.1](archive/TECHNICAL-DESIGN-v0.2.md:469) | 统一 state/project.lock，inode 稳定且不得随入口清理；发现记录只用于定位。见 §6.1、§10.1；A15、A42、A47。 |
+| R03 | P1：配置应用缺少跨旧管理器退出的执行所有者 | CLI 断线后谁启动后继、是否重读已变化的配置文件均未明确；旧 manager 结束后无法继续本身任务。[原 §5.3](archive/TECHNICAL-DESIGN-v0.2.md:244) | 持久 ConfigApplyOperation、冻结候选、有限 detached 交接执行器及运行身份回执；旧退出失败不启动后继，不引入第二个长期管理器。见 §4、§5.3；A12、A39、A51。 |
+| R04 | P2：退出派生的强组抑制来源不明确 | ExitOperation 内部组失败若留下独立 group_failure，新运行即使放弃退出也可能无法计划启动。[原 §8.2](archive/TECHNICAL-DESIGN-v0.2.md:406)、[§10.4](archive/TECHNICAL-DESIGN-v0.2.md:495) | 控制抑制绑定 root_operation_id，放弃退出解除同根派生控制；其他用户操作来源及实际 SafetyBlock 保留。见 §4、§8.3、§10.3—10.4；A54、A56、A59、A60。 |
+| R05 | P2：统一准入可能把暂停恢复扩大为禁止人工操作 | 统一检查“抑制/预算”未明确按人工、自动和计划来源分流。[原 §8.3](archive/TECHNICAL-DESIGN-v0.2.md:425) | 明确准入矩阵：暂停/恢复关闭/预算耗尽不阻止人工启停；observe、身份未知及实际冲突仍限制相应操作。见 §8.3；A06、A08、A55、A57。 |
+| R06 | P2：restart 与 hooks 缺少防重复展开规则 | 拆成公开 stop+start 会重复外层准备/清理；专用 restart 可能被再次包 stop。[原步骤声明](archive/TECHNICAL-DESIGN-v0.2.md:242)、[后台适配器](archive/TECHNICAL-DESIGN-v0.2.md:370) | 根操作按目标分配唯一声明步骤，内部阶段不递归公开操作；取消只保留必要清理，未知不重放。见 §5.2；F05、A10、A20、A27、A56。 |
+| R15 | P2：服务移除后重用 ID 的状态归属需明确 | 原来只规定 stable service_id，未把一次服务登记与同名重建分开。[原对象表](archive/TECHNICAL-DESIGN-v0.2.md:122) | 增加 service_uid，显示更名保留，解除后同名重建不自动继承旧暂停/预算；不同业务替换使用新身份。见 §4、§5.2；A18、A39。 |
 
 其余已确认语义继续保留：前后台混合管理、首次接入立即启动、有限恢复、业务卡死默认观察、无 ready 条件、不扩大依赖范围、强组只约束当前联合操作、前端结束不取消已受理任务、正常退出保留后台、A60 新运行仅放弃旧退出及其自身限制。没有为 Rust 调整这些产品规则。
 
@@ -31,9 +31,9 @@ v0.2 已覆盖 14 个功能域和 A01—A60，没有发现需要增加首版功�
 
 | 编号 | 优先级与问题 | v0.2 场景与证据 | v0.3 修订与验证 |
 |---|---|---|---|
-| R07 | P2：模块职责存在，但依赖与类型边界不足 | 只列模块及 Tokio 单写任务，仍可能照搬 PC 共享控制对象。[原 §3.1](/Users/zhouyuan/Develop/github/deamon-watch/docs/archive/TECHNICAL-DESIGN-v0.2.md:85) | 单 Cargo package 内分 domain/application/ports/adapters/protocol/client/UI；领域不依赖 IO 框架，固定 Driver 用 enum，ID/许可用 newtype，trait 只用于窄边界。见 §3.1。 |
-| R08 | P1：任务失效与关键消息没有完整监督规则 | coordinator/store/executor panic 或通道关闭后，可能继续提供旧快照、丢失完成事件或提前释放占用。[原 §3.3](/Users/zhouyuan/Develop/github/deamon-watch/docs/archive/TECHNICAL-DESIGN-v0.2.md:114) | supervisor 持有任务登记及退出结果；区分可靠完成、一次等待、最新快照和可丢输出通道；关键失效停止派发，取消域分离，部分 IO 进度持久留在所属任务。见 §3.4；A15、A24、A40、A46、A51、A56。 |
-| R09 | P2：runner 与 Child 的物理所有权未明确 | runner 再 spawn 会让“manager 唯一等待者”与真实父进程不一致。[原 §6.3](/Users/zhouyuan/Develop/github/deamon-watch/docs/archive/TECHNICAL-DESIGN-v0.2.md:309) | 最小同步 gate runner 获准后 exec 替换自身，manager 保持直接 Child/PTY Child 所有权；FD/CLOEXEC 和 exec 失败握手明确，放行不等于执行成功。见 §6.3；A11、A27、A48、A52。 |
+| R07 | P2：模块职责存在，但依赖与类型边界不足 | 只列模块及 Tokio 单写任务，仍可能照搬 PC 共享控制对象。[原 §3.1](archive/TECHNICAL-DESIGN-v0.2.md:85) | 单 Cargo package 内分 domain/application/ports/adapters/protocol/client/UI；领域不依赖 IO 框架，固定 Driver 用 enum，ID/许可用 newtype，trait 只用于窄边界。见 §3.1。 |
+| R08 | P1：任务失效与关键消息没有完整监督规则 | coordinator/store/executor panic 或通道关闭后，可能继续提供旧快照、丢失完成事件或提前释放占用。[原 §3.3](archive/TECHNICAL-DESIGN-v0.2.md:114) | supervisor 持有任务登记及退出结果；区分可靠完成、一次等待、最新快照和可丢输出通道；关键失效停止派发，取消域分离，部分 IO 进度持久留在所属任务。见 §3.4；A15、A24、A40、A46、A51、A56。 |
+| R09 | P2：runner 与 Child 的物理所有权未明确 | runner 再 spawn 会让“manager 唯一等待者”与真实父进程不一致。[原 §6.3](archive/TECHNICAL-DESIGN-v0.2.md:309) | 最小同步 gate runner 获准后 exec 替换自身，manager 保持直接 Child/PTY Child 所有权；FD/CLOEXEC 和 exec 失败握手明确，放行不等于执行成功。见 §6.3；A11、A27、A48、A52。 |
 
 PC 本地基线仍为 `190d0262d156e3727206cbacce38c03adf409450`。其 [ProjectRunner](/Users/zhouyuan/Develop/github/process-compose/src/app/project_runner.go:45) 提供行为参考，但共享映射及局部锁不原样转成 Rust 全局互斥对象。
 
@@ -45,11 +45,11 @@ Rust 机制依据：资源专属任务与有界消息参照 [Tokio channels](htt
 
 | 编号 | 优先级与问题 | v0.2 场景与证据 | v0.3 修订与验收关联 |
 |---|---|---|---|
-| R10 | P2：正常退出可能只给等待方留下 EOF | 终态提交后关闭入口，CLI 尚未来得及查询就断线。[原 §10.3](/Users/zhouyuan/Develop/github/deamon-watch/docs/archive/TECHNICAL-DESIGN-v0.2.md:485)、[§11.3](/Users/zhouyuan/Develop/github/deamon-watch/docs/archive/TECHNICAL-DESIGN-v0.2.md:579) | 预登记等待、持久脱敏 ExitReceipt、有界排空；回执与旧进程结束分别核实，断线不当成功，不要求客户端打开私有数据库。见 §10.3、§11.3；A16、A38、A43、A51。 |
-| R11 | P1：PTY 解析前丢弃会使权威屏幕失真 | 原始 ANSI 字节若套用普通日志队列丢弃，完整快照也无法修复；敏感重连还缺少来源追踪。[原 §12.2—12.3](/Users/zhouyuan/Develop/github/deamon-watch/docs/archive/TECHNICAL-DESIGN-v0.2.md:606)、[§13.2](/Users/zhouyuan/Develop/github/deamon-watch/docs/archive/TECHNICAL-DESIGN-v0.2.md:646) | 先连续解析再淘汰历史/增量；原始流损坏明确终端失步；快照与订阅原子衔接，敏感订阅按连接起点与内容来源投影，旧屏幕不借刷新泄漏。见 §12.2—12.3、§13.2；A13、A14、A30、A32、A33、F08。 |
-| R12 | P2：输入撤销与阻塞写入存在时间差 | 旧输入已经通过检查并在系统调用中阻塞，撤销租约后仍可能继续写入。[原 §12.3](/Users/zhouyuan/Develop/github/deamon-watch/docs/archive/TECHNICAL-DESIGN-v0.2.md:616) | 唯一 PtyWriter、分段偏移、撤销屏障及完成确认；逻辑撤销后拒绝新输入，在途未清理不交接租约、不释放任务影响。见 §12.3；A14、A33、A53、A56。 |
-| R13 | P2：只限单队列不能限制全部连接与历史副本 | 多个慢历史读取固定/复制大量页；Gap 若放入满数据队列也会丢失。[原 §13.1—13.3](/Users/zhouyuan/Develop/github/deamon-watch/docs/archive/TECHNICAL-DESIGN-v0.2.md:638) | 全局连接、握手、订阅、页引用和字节额度；历史采用受限游标，Gap 独立累计并预留控制位置。见 §13.1、§13.3；A13、A30、A46。 |
-| R14 | P2：会话恢复及连接池可能绕过主动只读 | session 仅持 ID，未保存创建者；只读可能复用控制池或从旧控制上下文恢复能力。[原会话对象](/Users/zhouyuan/Develop/github/deamon-watch/docs/archive/TECHNICAL-DESIGN-v0.2.md:136)、[§14](/Users/zhouyuan/Develop/github/deamon-watch/docs/archive/TECHNICAL-DESIGN-v0.2.md:665) | principal/project/run 校验，当前连接与原会话能力取交集，SDK 按项目/运行/入口/能力隔离连接池。见 §4、§14；A36、A37、F09/F12。 |
+| R10 | P2：正常退出可能只给等待方留下 EOF | 终态提交后关闭入口，CLI 尚未来得及查询就断线。[原 §10.3](archive/TECHNICAL-DESIGN-v0.2.md:485)、[§11.3](archive/TECHNICAL-DESIGN-v0.2.md:579) | 预登记等待、持久脱敏 ExitReceipt、有界排空；回执与旧进程结束分别核实，断线不当成功，不要求客户端打开私有数据库。见 §10.3、§11.3；A16、A38、A43、A51。 |
+| R11 | P1：PTY 解析前丢弃会使权威屏幕失真 | 原始 ANSI 字节若套用普通日志队列丢弃，完整快照也无法修复；敏感重连还缺少来源追踪。[原 §12.2—12.3](archive/TECHNICAL-DESIGN-v0.2.md:606)、[§13.2](archive/TECHNICAL-DESIGN-v0.2.md:646) | 先连续解析再淘汰历史/增量；原始流损坏明确终端失步；快照与订阅原子衔接，敏感订阅按连接起点与内容来源投影，旧屏幕不借刷新泄漏。见 §12.2—12.3、§13.2；A13、A14、A30、A32、A33、F08。 |
+| R12 | P2：输入撤销与阻塞写入存在时间差 | 旧输入已经通过检查并在系统调用中阻塞，撤销租约后仍可能继续写入。[原 §12.3](archive/TECHNICAL-DESIGN-v0.2.md:616) | 唯一 PtyWriter、分段偏移、撤销屏障及完成确认；逻辑撤销后拒绝新输入，在途未清理不交接租约、不释放任务影响。见 §12.3；A14、A33、A53、A56。 |
+| R13 | P2：只限单队列不能限制全部连接与历史副本 | 多个慢历史读取固定/复制大量页；Gap 若放入满数据队列也会丢失。[原 §13.1—13.3](archive/TECHNICAL-DESIGN-v0.2.md:638) | 全局连接、握手、订阅、页引用和字节额度；历史采用受限游标，Gap 独立累计并预留控制位置。见 §13.1、§13.3；A13、A30、A46。 |
+| R14 | P2：会话恢复及连接池可能绕过主动只读 | session 仅持 ID，未保存创建者；只读可能复用控制池或从旧控制上下文恢复能力。[原会话对象](archive/TECHNICAL-DESIGN-v0.2.md:136)、[§14](archive/TECHNICAL-DESIGN-v0.2.md:665) | principal/project/run 校验，当前连接与原会话能力取交集，SDK 按项目/运行/入口/能力隔离连接池。见 §4、§14；A36、A37、F09/F12。 |
 
 ## 需要确认与实施前验证
 

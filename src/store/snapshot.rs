@@ -386,7 +386,7 @@ impl Store {
         Ok(CommitAck {
             revision,
             commit_id,
-            payload_bytes: 0,
+            payload_bytes: raw.get().len() as u64,
         })
     }
 

@@ -1,5 +1,5 @@
 use super::completion::finalize;
-use super::dag::{Dir, finish_target, run_dag, run_prepare, run_restart};
+use super::dag::{Dir, finish_target, run_before, run_dag, run_restart};
 use super::tasks::run_task;
 use crate::app::M;
 use crate::app::svc::{self, fence_of};
@@ -58,7 +58,7 @@ async fn acquire_claims(m: &M, op_id: &str, targets: &[String], deadline: i64) -
                     if cl == op_id {
                         return None;
                     }
-                    c.state.op(&cl).filter(|o| !o.is_terminal()).map(|o| o.id.clone())
+                    c.claim_active(&cl).then_some(cl)
                 })
                 .collect();
             if busy.is_empty() {
@@ -106,14 +106,22 @@ pub async fn run_op(m: M, op_id: String) {
             None
         }
         Action::Reload => {
-            // reload is a read-mostly single step per target; outer hooks expand once each
+            // reload is a single step per target; its own steps expand once each
             let mut hs = vec![];
             for t in &targets {
                 let (m2, id, t2) = (m.clone(), op_id.clone(), t.clone());
                 hs.push(tokio::spawn(async move {
-                    let hooks = m2.cfg().services.get(&t2).map(|s| s.hooks.clone()).unwrap_or_default();
+                    // A75: reload runs the reload command's own steps, nothing else.
+                    let cmd = m2
+                        .cfg()
+                        .services
+                        .get(&t2)
+                        .and_then(|s| s.action_command(crate::config::ActionKind::Reload))
+                        .cloned();
                     let uid = svc::uid_of(&m2, &t2);
-                    let mut it = match run_prepare(&m2, &id, &t2, &hooks, false).await {
+                    let before = run_before(&m2, &id, &t2, cmd.as_ref(), false).await;
+                    let before_ok = before.is_ok();
+                    let mut it = match before {
                         Ok(()) => {
                             let f = fence_of(&m2, &t2);
                             svc::daemon_simple_action(&m2, &id, &t2, ScriptAction::Reload, f).await
@@ -126,7 +134,7 @@ pub async fn run_op(m: M, op_id: String) {
                             ..Default::default()
                         },
                     };
-                    finish_target(&m2, &id, &t2, &hooks, &mut it, true).await;
+                    finish_target(&m2, &id, &t2, cmd.as_ref(), &mut it, before_ok).await;
                     put_item(&m2, &id, it).await;
                 }));
             }
@@ -203,6 +211,9 @@ pub async fn run_op(m: M, op_id: String) {
         }
         Action::Tool(_) => None,
     };
+    if op.source == Source::Recovery && op.extra.get("trigger").and_then(|v| v.as_str()) == Some("hang") {
+        crate::app::observe::confirm_hang_recovery(&m, &op_id, &targets).await;
+    }
     let (o, e) = res
         .map(|(o, e)| (Some(o), if o == Outcome::Success { None } else { Some(e) }))
         .unwrap_or((None, None));

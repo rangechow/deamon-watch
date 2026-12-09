@@ -31,9 +31,15 @@ impl LoadOptions {
     pub fn from_process_env(files: Vec<PathBuf>) -> Self {
         LoadOptions {
             files,
-            base_env: std::env::vars().collect(),
+            base_env: inherited_environment(std::env::vars()),
         }
     }
+}
+
+/// DW_ROOT routes the client/manager; it is not an implicit business configuration value.
+/// A service that intentionally needs a value with this name can declare it in YAML/env_files.
+fn inherited_environment(vars: impl IntoIterator<Item = (String, String)>) -> BTreeMap<String, String> {
+    vars.into_iter().filter(|(key, _)| key != "DW_ROOT").collect()
 }
 
 pub fn load(opts: &LoadOptions) -> Result<FrozenCandidate, ConfigErrors> {
@@ -125,4 +131,21 @@ pub fn load(opts: &LoadOptions) -> Result<FrozenCandidate, ConfigErrors> {
     }
     let cfg = cfg.expect("no errors implies config");
     Ok(FrozenCandidate::new(cfg, sources))
+}
+
+#[cfg(test)]
+mod environment_tests {
+    #[test]
+    fn deployment_routing_does_not_change_business_environment() {
+        let env = |root: &str| {
+            super::inherited_environment([
+                ("DW_ROOT".into(), root.into()),
+                ("PATH".into(), "/usr/bin:/bin".into()),
+                ("BUSINESS".into(), "literal".into()),
+            ])
+        };
+        assert_eq!(env("/one"), env("/two"));
+        assert!(!env("/one").contains_key("DW_ROOT"));
+        assert_eq!(env("/one")["BUSINESS"], "literal");
+    }
 }

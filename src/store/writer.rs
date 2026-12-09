@@ -32,11 +32,13 @@ pub fn spawn_writer(mut store: Store) -> (std::sync::mpsc::SyncSender<CommitRequ
                     && let Ok(rev) = store.resolve_unknown()
                 {
                     // verify the on-disk revision is ours
-                    r = Ok(CommitAck {
-                        revision: rev,
-                        commit_id: String::new(),
-                        payload_bytes: 0,
-                    });
+                    if rev == req.expected_revision + 1 {
+                        r = Ok(CommitAck {
+                            revision: rev,
+                            commit_id: String::new(),
+                            payload_bytes: serde_json::to_vec(&req.state).map(|b| b.len() as u64).unwrap_or(0),
+                        });
+                    }
                 }
                 let _ = req.reply.send(r);
             }

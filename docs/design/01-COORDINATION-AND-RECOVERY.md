@@ -1,11 +1,11 @@
 # dw 操作协调与自动恢复模块设计
 
-文档版本：0.2  
-日期：2026-12-04  
-状态：详细设计草案，不包含实现代码  
-需求基线：[PRD 1.3](/Users/zhouyuan/Develop/github/deamon-watch/docs/PRD.md)  
-架构基线：[技术设计 v0.5](/Users/zhouyuan/Develop/github/deamon-watch/docs/TECHNICAL-DESIGN.md)  
-脚本契约：[dw-script-v1](/Users/zhouyuan/Develop/github/deamon-watch/docs/SCRIPT-PROTOCOL.md)
+文档版本：0.3<br>
+日期：2026-12-08<br>
+状态：详细设计草案，不包含实现代码<br>
+需求基线：[PRD 1.6](../PRD.md)<br>
+架构基线：[技术设计 v0.8](../TECHNICAL-DESIGN.md)<br>
+脚本契约：[dw-script-v1](../SCRIPT-PROTOCOL.md)
 
 本模块决定“是否允许执行下一步”，统一人工操作、自动恢复、计划启动、维护和退出清理。它保存业务意图、占用、预算及操作进度，将进程执行、检查和文件保存交给资源所有者；没有一个执行器或检查回调可以自行触发下一次启动。
 
@@ -39,7 +39,7 @@ PC 的 [停止请求代次](/Users/zhouyuan/Develop/github/process-compose/src/a
 | `Claim` | owner_operation_id、固定目标集合、冲突类别、生命周期；等待期间仍拥有本次已登记占用 |
 | `Suppression` | source_id、root_operation_id、来源类型、目标交集、解除规则；表示控制选择 |
 | `SafetyBlock` | 实例身份未知、执行未知或清理未完成等事实及证据；不能作为普通暂停解除 |
-| `RecoveryBudget` | budget_epoch、limit、used、reserved 按 attempt_id 的记录、next_allowed_at |
+| `RecoveryBudget` | budget_epoch、limit、used、reserved 按 attempt_id 的记录、next_allowed_ms、最近一次重置的来源 |
 | `PlannedStartTicket` | service_uid、退出根操作、原实例代次、available/reserved/consumed/superseded、绑定尝试 |
 | `Observation` | service_uid、instance_generation、check_generation、config_revision、采样时段、有效期、事实及原因 |
 
@@ -117,9 +117,9 @@ sequenceDiagram
 
 有效 stop/cancel、强组失败和 manager 退出先递增其影响范围的 dispatch_epoch，再提交持久意图。CommitAck 只能确认它对应的候选，不能覆盖更新的栅栏。最终放行同时要求已提交准入、当前意图版本、有效栅栏、当前实例身份和未过期许可；门闩放行前再核对一次。
 
-执行许可校验与 gate 放行是协调器内一个可排序的短事件：coordinator 独占准备阶段移交的 GateReleaseHandle，在无 await 的事件内核对当前状态并尝试一次非阻塞单字节写入。成功写入为放行点；stop 在此前处理则旧许可失效，在其后处理则进入实际核实和清理。Deferred 只允许稍后重新核对，不把旧许可排给 executor 自动重写。平台细节见 [执行模块 §3](/Users/zhouyuan/Develop/github/deamon-watch/docs/design/02-EXECUTION-AND-ADAPTERS.md)，此窄同步端口不包含身份 IO、磁盘或等待可写，也不让 coordinator 持有业务 Child。
+执行许可校验与 gate 放行是协调器内一个可排序的短事件：coordinator 独占准备阶段移交的 GateReleaseHandle，在无 await 的事件内核对当前状态并尝试一次非阻塞单字节写入。成功写入为放行点；stop 在此前处理则旧许可失效，在其后处理则进入实际核实和清理。Deferred 只允许稍后重新核对，不把旧许可排给 executor 自动重写。平台细节见 [执行模块 §3](02-EXECUTION-AND-ADAPTERS.md)，此窄同步端口不包含身份 IO、磁盘或等待可写，也不让 coordinator 持有业务 Child。
 
-stop/cancel 保存失败时保留本运行的内存阻断，返回未持久确认，不能撤销栅栏继续旧启动。manager 此时崩溃后，由已保存未决步骤重新核实事实；不能宣称尚未保存的停服意图已经跨运行可靠存在。提交未知的具体处理交给 [本地状态模块](/Users/zhouyuan/Develop/github/deamon-watch/docs/design/03-LOCAL-STATE.md)。
+stop/cancel 保存失败时保留本运行的内存阻断，返回未持久确认，不能撤销栅栏继续旧启动。manager 此时崩溃后，由已保存未决步骤重新核实事实；不能宣称尚未保存的停服意图已经跨运行可靠存在。提交未知的具体处理交给 [本地状态模块](03-LOCAL-STATE.md)。
 
 ## 5. 准入矩阵与来源
 
@@ -139,7 +139,7 @@ stop/cancel 保存失败时保留本运行的内存阻断，返回未持久确�
 
 ## 6. 依赖计划与强组失败
 
-配置先验证完整有向图无环、引用存在和必要检查能力。操作只对固定目标生成动作图；所有范围外边保留为观测条件或停止影响提示，不进入实际目标。依赖条件仅为当前实例 alive 且非僵尸，不增加业务卡死 pass 或 ready 门槛。
+配置先验证完整有向图无环（`depends_on` 边与分组阶段边合并成一张启动顺序图判定）、引用存在和必要检查能力。操作只对固定目标生成动作图；所有范围外边保留为观测条件或停止影响提示，不进入实际目标。依赖条件仅为当前实例 alive 且非僵尸，不增加业务卡死 pass 或 ready 门槛。
 
 选中目标间 strong 边按无向连通分量形成操作组，方向继续用于启动正序/停止逆序；只有 order 边的目标各自独立。一个组的运行期异常不会建立级联停止或重启。
 
@@ -150,9 +150,11 @@ stop/cancel 保存失败时保留本运行的内存阻断，返回未持久确�
 | group starting | 当前成员所需依赖有有效存活证据 | 失败冻结该组剩余步骤，相应未运行成员保存组失败抑制 |
 | group terminal | 成员完成或被明确中止，必要清理结束 | 已运行者不回滚，独立组仍推进并分别汇总 |
 
-普通停止失败但实际 absent 仍是失败，不为获得成功码再调用强停，也不进入该目标的重启启动。普通停止失败、原实例仍可确认且执行器清理完成时，强停成功并确认整个目标 absent，可以按协议记为“经强停完成”。此规则由 [执行适配器](/Users/zhouyuan/Develop/github/deamon-watch/docs/design/02-EXECUTION-AND-ADAPTERS.md) 返回四层结果，协调器不能只读取 observed_liveness 来覆盖错误。
+普通停止失败但实际 absent 仍是失败，不为获得成功码再调用强停，也不进入该目标的重启启动。普通停止失败、原实例仍可确认且执行器清理完成时，强停成功并确认整个目标 absent，可以按协议记为“经强停完成”。此规则由 [执行适配器](02-EXECUTION-AND-ADAPTERS.md) 返回四层结果，协调器不能只读取 observed_liveness 来覆盖错误。
 
 强组失败时，已放行的并行步骤仍按真实结果收尾；立即禁止其后续新步骤，不承诺撤销已发生变化。抑制绑定失败组的 root_operation_id 和目标，已运行成员不自动停服。若成员结果暂未知，先保留 SafetyBlock，核实未运行后保存相应抑制，不在未知窗口补启动。
+
+`after` 耦合与分组阶段只排先后：前置失败不阻止本目标，范围外前置不作为启动门槛，单目标恢复也不受前置存活约束。它们仍参与环检测、仍参与重启的连通分量划分（保证停止阶段逆序），因此“只排先后”缩小的是失败传播范围，不是依赖本身。阶段顺序由 `groups.<g>.after` 给出：本组每个成员等到 `after` 各组成员（限本次目标范围）结束本次尝试，组内成员之间不额外加约束，形成“组内并行、组间串行”。阶段只在本次操作内生效，不扩为跨操作约束，单目标恢复没有阶段可比；硬门禁仍由 strong 边表达。`limits.max_parallel_starts` 另行约束同一批次内同时运行命令数，只作用于启动方向，停止与强停不排队。
 
 独立组继续调度不等于忽略依赖：它如果依赖失败组的未运行服务，仍等待或到期失败。专用不可拆分 restart 只能用于独立单服务重启；强组联合重启必须具备分别确认 stop/start 的能力。总截止时间覆盖依赖、动作、确认和清理，普通停止阶段保留强停及确认预算，不能为每个成员无限续期。
 
@@ -170,7 +172,7 @@ stop/cancel 保存失败时保留本运行的内存阻断，返回未持久确�
 
 解除 Suppression 的请求指定 source_id/root_operation_id 和选中目标交集。例如来源覆盖 A/B，只启动 A 只解除 A 对应部分。任务完成只释放该任务的暂停和 Claim，不触及用户暂停或其他任务；SafetyBlock 仅在重新核实/清理事实满足后解除。
 
-新 ManagerRun 放弃旧未完成退出时，原 ExitOperation 的未派发步骤失效，与该退出同根的派生组失败抑制一并解除；旧执行器、未知实例和其他根操作限制保留。这个行为由 [驻留生命周期模块](/Users/zhouyuan/Develop/github/deamon-watch/docs/design/04-MANAGER-LIFECYCLE.md) 发起，同一快照保存放弃及来源解除，普通客户端重连不触发它。
+新 ManagerRun 放弃旧未完成退出时，原 ExitOperation 的未派发步骤失效，与该退出同根的派生组失败抑制一并解除；旧执行器、未知实例和其他根操作限制保留。这个行为由 [驻留生命周期模块](04-MANAGER-LIFECYCLE.md) 发起，同一快照保存放弃及来源解除，普通客户端重连不触发它。
 
 ## 8. 观察与业务卡死状态机
 
@@ -206,11 +208,21 @@ stop/cancel 保存失败时保留本运行的内存阻断，返回未持久确�
 |---|---|
 | 等待依赖或排队后取消，能证明动作未开始 | 不计 used，释放已建立但确定未执行的预留 |
 | 开始事实未知或 manager 在边界崩溃 | 保留 reserved 和执行阻断，不退款、重放或假报次数 |
-| 已开始后失败/超时 | 消耗本次尝试；收尾结束后固定间隔才允许下一次 |
+| 已开始后失败/超时 | 消耗本次尝试；收尾结束后按已排定的 next_allowed_ms 才允许下一次 |
 | 人工 start/restart | 不建立恢复预留，不补充已有额度 |
 | 重置预算 | 新 budget_epoch；未决预留继续占用，其他抑制和 SafetyBlock 不变 |
 
-`next_allowed_at` 从上一次恢复任务真实结束计算，不从发起时计算。当前运行使用单调时钟计时，跨运行保存可解释的截止信息；墙钟回拨采取保守等待，不并发补发遗漏轮次。执行器清理未完成时不产生“重试间隔已到即可放行”的通道。达到上限保持观察、诊断和人工控制，manager 不退出。
+`next_allowed_ms` 从上一次恢复任务真实结束计算，不从发起时计算。当前运行使用单调时钟计时，跨运行保存可解释的截止信息；墙钟回拨采取保守等待，不并发补发遗漏轮次。执行器清理未完成时不产生“重试间隔已到即可放行”的通道。达到上限保持观察、诊断和人工控制，manager 不退出。
+
+恢复时间语义由基本间隔、可选的稳定窗口与可选退避共同决定，三者都按服务声明，未声明时保持单一固定间隔语义。
+
+| 机制 | 判定与生效时点 | 不得做的事 |
+|---|---|---|
+| 稳定窗口 | 观察侧确认实例 alive 且其真实存活时长达到声明值时，协调器清零 used 与 next_allowed_ms 并进入新的 budget epoch，记录来源为稳定窗口的重置事件 | 不按管理器运行时长、客户端连接或检查轮次计时；不从 dw 确认该实例的时刻起算 |
+| 退避 | 同一次恢复任务的终态提交中按本次 used 选择短或长间隔并写入 next_allowed_ms | 人工启动、人工重启与计划启动都不改写已排定的时刻 |
+| 上限优先 | `used + reserved >= limit` 时不再自动尝试，与间隔长短无关 | 界面重连、查询或管理器重启都不恢复额度 |
+
+稳定窗口的重置与显式重置语义相同：都清零 used、next_allowed_ms 并推进 budget epoch，仅来源不同且分别可见。重置不解除抑制、不撤销人工停服、不清 reserved、不改变计划启动资格；未达窗口即再次退出的服务仍按 used 累计，崩溃循环不因重置获得新额度。重置事件与退避排定都在协调器写入的同一持久提交中完成，失败时不报告已重置，按存储故障处理。
 
 计划启动使用退出来源票据，不建立故障恢复 used。符合条件的前台停止结果与票据在同一快照提交，不等待整个退出成功；票据绑定原实例和退出根操作。派发前 available→reserved，确认开始后 consumed；能证明未执行的取消可恢复 available，未知继续 reserved。任何合法替代启动或新实例接续使旧票据 consumed/superseded，不允许多次重启 manager 重复领取免费启动。
 
@@ -245,7 +257,7 @@ stop/cancel 保存失败时保留本运行的内存阻断，返回未持久确�
 |---|---|
 | F02、F11、F14；A03、A21—A24、A50、A59 | §4—§6 的固定目标、依赖、强组与启动诊断 |
 | F03；A09、A26、A41 | §8 的实例/检查代次、阈值、未知与时效 |
-| F04；A04—A08、A27、A49、A54 | §5、§9 的来源准入、有限预算及计划启动 |
+| F04；A04—A08、A27、A49、A54、A66—A67 | §5、§9 的来源准入、有限预算、稳定窗口与退避及计划启动 |
 | F05；A10—A11、A20、A25、A28、A55—A57 | §2—§7 的操作生命周期、结果、取消和清理 |
 | F10；A40、A51—A52、A60 | §4、§7、§9 的持久栅栏、旧退出根及未知接续 |
 | F07、F12；A36、A38、A43、A46 | §3、§5、§10 的权限、等待、快照与背压 |

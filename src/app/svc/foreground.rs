@@ -180,7 +180,8 @@ pub(super) async fn start_foreground(m: &M, op_id: &str, s: &ServiceConfig, mut 
             h.success_streak = 0;
             h.generation += 1;
             h.status = HangStatus::Checking;
-            h.confirmed_hung = None;
+            // A replacement process does not prove the business hang disappeared.
+            // Only successful checks reaching the configured threshold clear it.
         }
     }
     let mut child = prepared.child;

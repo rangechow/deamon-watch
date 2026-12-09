@@ -148,6 +148,8 @@ pub(crate) struct Shared {
     /// Current lease generation; writer drops input with other generations.
     lease_gen: AtomicU64,
     status: Mutex<TaskStatus>,
+    /// Preserve the child's actual exit result while cleanup has a separate outcome.
+    exit_result: Mutex<Option<TaskStatus>>,
     exit_tx: watch::Sender<bool>,
     reader_done_tx: watch::Sender<bool>,
     /// Set once the terminal state became unreliable (never cleared).
@@ -197,6 +199,7 @@ impl Shared {
             queue_cv: Condvar::new(),
             lease_gen: AtomicU64::new(0),
             status: Mutex::new(TaskStatus::Running),
+            exit_result: Mutex::new(None),
             exit_tx,
             reader_done_tx,
             invalid_tx,
@@ -240,6 +243,7 @@ pub struct TerminalTask {
     lease: Mutex<LeaseState>,
     terminating: AtomicBool,
     last_input_ms: AtomicI64,
+    escaped: Mutex<BTreeMap<i32, crate::platform::OsIdentity>>,
 }
 
 fn now_ms() -> i64 {
@@ -332,6 +336,7 @@ fn start(
         queue_cv: Condvar::new(),
         lease_gen: AtomicU64::new(0),
         status: Mutex::new(TaskStatus::Running),
+        exit_result: Mutex::new(None),
         exit_tx,
         reader_done_tx,
         invalid_tx,
@@ -343,6 +348,7 @@ fn start(
         .name(format!("dw-pty-wait-{task_id}"))
         .spawn(move || {
             let st = wait_child(&mut child);
+            *sh.exit_result.lock().unwrap() = Some(st.clone());
             *sh.status.lock().unwrap() = st;
             sh.exit_tx.send_replace(true);
         })
@@ -385,6 +391,7 @@ fn start(
         }),
         terminating: AtomicBool::new(false),
         last_input_ms: AtomicI64::new(now_ms()),
+        escaped: Mutex::new(BTreeMap::new()),
     }))
 }
 
@@ -491,6 +498,37 @@ impl TerminalTask {
         self.shared.reader_done_tx.subscribe()
     }
 
+    pub fn cleanup_confirmed(&self) -> bool {
+        *self.shared.exit_tx.borrow() && *self.shared.reader_done_tx.borrow() && !self.group_alive() && !self.escaped_alive()
+    }
+
+    pub fn escaped_processes(&self) -> Vec<(i32, crate::platform::OsIdentity)> {
+        self.escaped.lock().unwrap().iter().map(|(pid, birth)| (*pid, birth.clone())).collect()
+    }
+
+    fn escaped_alive(&self) -> bool {
+        self.escaped_processes()
+            .iter()
+            .any(|(pid, birth)| !matches!(crate::platform::verify(*pid, birth), crate::platform::ProcLookup::Absent))
+    }
+
+    /// A read-only OS/PTY recheck may resolve an earlier cleanup failure. It sends
+    /// no signals and preserves the original child exit code when one was observed.
+    pub fn reverify_cleanup(&self) -> Option<TaskStatus> {
+        if !self.cleanup_confirmed() {
+            return None;
+        }
+        let exit = self.shared.exit_result.lock().unwrap().clone();
+        let mut status = self.shared.status.lock().unwrap();
+        if matches!(*status, TaskStatus::CleanupIncomplete { .. }) {
+            *status = match exit {
+                Some(result @ TaskStatus::Exited { .. }) => result,
+                _ => TaskStatus::Exited { code: None, signal: None },
+            };
+        }
+        Some(status.clone())
+    }
+
     fn signal_group(&self, sig: i32) {
         #[cfg(unix)]
         if let Some(pid) = self.pid.filter(|p| *p > 0) {
@@ -507,8 +545,7 @@ impl TerminalTask {
     #[cfg(unix)]
     fn group_alive(&self) -> bool {
         match self.pid.filter(|p| *p > 0) {
-            // SAFETY: signal 0 only checks existence.
-            Some(pid) => unsafe { libc::kill(-pid, 0) == 0 },
+            Some(pid) => crate::platform::group_alive(pid),
             None => false,
         }
     }
@@ -527,6 +564,15 @@ impl TerminalTask {
         self.revoke_all_leases();
         let mut exited = *self.shared.exit_tx.borrow();
         if !exited {
+            // Capture ancestry while the leader still exists; after it exits an
+            // escaped child may be reparented and the PTY may already report EOF.
+            if let Some(pid) = self.pid {
+                for child in crate::platform::escaped_descendants(&[pid], &[pid], &[pid]) {
+                    if let crate::platform::ProcLookup::Found(process) = crate::platform::proc_lookup(child) {
+                        self.escaped.lock().unwrap().insert(child, process.identity);
+                    }
+                }
+            }
             self.signal_group(libc::SIGHUP);
             self.signal_group(libc::SIGTERM);
             exited = Self::wait_flag(self.exited(), grace).await;
@@ -543,17 +589,30 @@ impl TerminalTask {
         // Exit is confirmed independently of draining; if a descendant in
         // another group still holds the PTY the drain may time out, which
         // callers can observe via `output_drained()`.
-        let _drained = Self::wait_flag(self.output_drained(), DRAIN_DEADLINE).await;
+        let drained = Self::wait_flag(self.output_drained(), DRAIN_DEADLINE).await;
         self.shared.close_queue();
-        if !exited {
+        let group_deadline = tokio::time::Instant::now() + KILL_WAIT;
+        while exited && self.group_alive() && tokio::time::Instant::now() < group_deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        if !exited || self.group_alive() || !drained || self.escaped_alive() {
             let st = TaskStatus::CleanupIncomplete {
-                reason: "process exit not confirmed after SIGKILL".into(),
+                reason: if !exited {
+                    "process exit not confirmed after SIGKILL"
+                } else if self.group_alive() {
+                    "tool process-group members remain after SIGKILL"
+                } else if self.escaped_alive() {
+                    "observed tool descendants escaped its process group; end them and reverify"
+                } else {
+                    "tool descendants still hold the terminal output open"
+                }
+                .into(),
             };
             *self.shared.status.lock().unwrap() = st.clone();
             return st;
         }
 
-        self.status()
+        self.reverify_cleanup().unwrap_or_else(|| self.status())
     }
 }
 

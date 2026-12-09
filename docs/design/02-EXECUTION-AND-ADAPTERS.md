@@ -1,10 +1,10 @@
 # dw 进程执行与服务适配模块设计
 
-版本：0.2
+版本：0.3
 
-日期：2026-12-05
+日期：2026-12-08
 
-基线：[PRD 1.4](/Users/zhouyuan/Develop/github/deamon-watch/docs/PRD.md)、[总体技术设计 v0.6](/Users/zhouyuan/Develop/github/deamon-watch/docs/TECHNICAL-DESIGN.md)、[脚本协议 v1/v2](/Users/zhouyuan/Develop/github/deamon-watch/docs/SCRIPT-PROTOCOL.md)
+基线：[PRD 1.6](../PRD.md)、[总体技术设计 v0.8](../TECHNICAL-DESIGN.md)、[脚本协议 v1/v2](../SCRIPT-PROTOCOL.md)
 
 状态：模块设计，未进入实现
 
@@ -14,7 +14,7 @@
 
 `adapters::process` 内部使用固定的 Foreground/Daemon 枚举选择业务适配器；操作系统差异集中在窄的 Unix 平台端口。执行器不持有可直接修改的 ServiceControl，不通过 Arc<Mutex> 共享整个项目状态。协调器、文件写入器与执行器通过有界消息交互。
 
-manager 自身的 `dw start`/`dw run` 属于 bootstrap 生命周期入口，不作为服务 ExecutionSpec 执行；gate runner、有限配置交接 helper 和客户端不拥有 manager 角色。所有实际管理运行必须先取得 DeploymentLease，再取得 ProjectLease，方可装配业务执行器；具体规则见 [生命周期模块](/Users/zhouyuan/Develop/github/deamon-watch/docs/design/04-MANAGER-LIFECYCLE.md)。
+manager 自身的 `dw start`/`dw run` 属于 bootstrap 生命周期入口，不作为服务 ExecutionSpec 执行；gate runner、有限配置交接 helper 和客户端不拥有 manager 角色。所有实际管理运行必须先取得 DeploymentLease，再取得 ProjectLease，方可装配业务执行器；具体规则见 [生命周期模块](04-MANAGER-LIFECYCLE.md)。
 
 | 所有者 | 独占资源 | 向外提供 |
 |---|---|---|
@@ -27,7 +27,7 @@ manager 自身的 `dw start`/`dw run` 属于 bootstrap 生命周期入口，不�
 | DaemonAdapter | 本次脚本调用上下文及经核验的业务身份 | 动作结果和独立实例观测；不把脚本 Child 当业务实例 |
 | UnixIdentityAdapter | 平台身份读取、稳定句柄及受限信号能力 | Verify/Signal/Observe 结果，保留平台错误分类 |
 
-ChildOwner 的“唯一等待者”是 OS 子进程退出状态的唯一消费方；查询者读取其保存的结果，不各自调用 wait。PTY 子进程遵守同一约束，PTY 原始流解析与输入权交给 [输出与终端模块](/Users/zhouyuan/Develop/github/deamon-watch/docs/design/06-OUTPUT-AND-TERMINAL.md)。
+ChildOwner 的“唯一等待者”是 OS 子进程退出状态的唯一消费方；查询者读取其保存的结果，不各自调用 wait。PTY 子进程遵守同一约束，PTY 原始流解析与输入权交给 [输出与终端模块](06-OUTPUT-AND-TERMINAL.md)。
 
 每个读取端只选择一个归属：普通日志交 SourceReader，结构化 stdout 交 ScriptResponseReader，PTY 交 TerminalOwner；不把同一 FD 复制给两套 reader/decoder。执行器保留进程等待职责，汇总各读取者的完成事实；各类 stderr 仍按声明进入有界动作/业务日志。
 
@@ -55,7 +55,7 @@ ChildOwner 的“唯一等待者”是 OS 子进程退出状态的唯一消费�
 | SignalVerifiedScope | 许可 + 预期身份集合 + 信号策略 → DispatchFacts | 发信号结果不是停止完成，身份变化不改杀新实例 |
 | ExecutionEvent | run/execution/step + 单调局部序号 + 事实 | 完成额度预留；协调器按身份和序号去重，迟到事实只归原执行 |
 
-执行事实至少区分 Prepared、GateReleased、AttemptBegan、ExecFailed、ChildExited、StreamsFinished、CleanupIncomplete、ExecutionLost。报告中的磁盘提交 revision 由协调器填写或关联，执行器不自行提交新的 state.json；持久化边界见 [本地状态模块](/Users/zhouyuan/Develop/github/deamon-watch/docs/design/03-LOCAL-STATE.md)。
+执行事实至少区分 Prepared、GateReleased、AttemptBegan、ExecFailed、ChildExited、StreamsFinished、CleanupIncomplete、ExecutionLost。报告中的磁盘提交 revision 由协调器填写或关联，执行器不自行提交新的 state.json；持久化边界见 [本地状态模块](03-LOCAL-STATE.md)。
 
 ## 3. gate runner 与业务执行边界
 
@@ -87,7 +87,7 @@ ExecutorPrepared 将 gate 的唯一写端移给 coordinator，executor 不保留
 
 EAGAIN/EINTR 等明确未写入时返回 Deferred，退出本轮，不自旋；可写通知只能请求 coordinator 重新核对全部条件。EPIPE 明确 gate 失效并推进准备进程清理，平台适配须处理 SIGPIPE；无法确认的异常结果保留 Unknown，不退款或重放。关闭未放行句柄使 runner 收到 EOF，不执行业务。Linux 非阻塞小管道写入语义可作为实现依据，macOS 同样需验证。[Linux pipe](https://man7.org/linux/man-pages/man7/pipe.7.html)、[Linux write](https://man7.org/linux/man-pages/man2/write.2.html)
 
-这只是执行准入的短同步边界，不把文件提交与 OS 放行变成原子操作。写入后、结果持久化前崩溃仍依据此前登记的执行者核实，不能凭缺少 GateReleased 记录认定未执行。关联停止顺序见 [协调模块](/Users/zhouyuan/Develop/github/deamon-watch/docs/design/01-COORDINATION-AND-RECOVERY.md)。
+这只是执行准入的短同步边界，不把文件提交与 OS 放行变成原子操作。写入后、结果持久化前崩溃仍依据此前登记的执行者核实，不能凭缺少 GateReleased 记录认定未执行。关联停止顺序见 [协调模块](01-COORDINATION-AND-RECOVERY.md)。
 
 | 执行阶段 | 可证明的事实 | 取消/崩溃后处理 |
 |---|---|---|
@@ -101,9 +101,11 @@ EAGAIN/EINTR 等明确未写入时返回 Deferred，退出本轮，不自旋；�
 
 runner 获准后用 exec 替换自身，不再创建长期代理进程。直接 Child 的 PID/出生身份仍由 manager 跟踪，可执行文件归属按 runner 阶段与业务阶段分别核验。exec 错误通过独立通道报告；错误通道 EOF、gate 放行或进程消失中的任意单项都不能单独证明命令成功开始。
 
-stdio、会话/进程组、信号状态、控制 FD 与 CLOEXEC 在 exec 前明确准备；exec 成功不会执行 Rust 析构。pre_exec 中不获取普通 Rust 锁、分配业务对象或运行异步逻辑；DeploymentLease、ProjectLease、状态文件写入句柄和监听 FD 不得泄漏给业务。所有管理锁默认 CLOEXEC；fork 的临时副本在子进程进入 gate 准备/等待之前关闭，不能使业务或未放行 runner 延长 manager 唯一权。仅 §8 的同进程受控替换允许传递两把锁，不能将该例外用于任何业务 exec 或 helper。[Rust Unix CommandExt](https://doc.rust-lang.org/std/os/unix/process/trait.CommandExt.html)
+stdio、会话/进程组、信号状态、控制 FD 与 CLOEXEC 在 exec 前明确准备；exec 成功不会执行 Rust 析构。pre_exec 中不获取普通 Rust 锁、分配业务对象或运行异步逻辑；DeploymentLease、ProjectLease、状态文件写入句柄和监听 FD 不得泄漏给业务。所有管理锁默认 CLOEXEC；fork 的临时副本在子进程进入 gate 准备/等待之前关闭，不能使业务或未放行 runner 延长 manager 唯一权。仅 §8 的同进程受控替换允许传递三把锁，不能将该例外用于任何业务 exec 或 helper。[Rust Unix CommandExt](https://doc.rust-lang.org/std/os/unix/process/trait.CommandExt.html)
 
 首动作预算以已确认 AttemptBegan/等价执行证据推进，无法确定时保留 reserved；不把 exec 失败后的业务失败、重启内部 stop/start 和钩子分别重复记成多次恢复。具体预算归约由协调模块负责。
+
+受控命令除协议变量外，还由 dw 注入本次操作来源、本次已用恢复次数与恢复上限；这些值取自同一份准入快照，只在执行环境与 v2 请求 params 中可见，不写入业务日志、业务进程环境或状态文件。缺失时脚本必须显式区分，不能默认按人工操作处理；注入值不改变准入、预算或目标范围。准备动作失败时该目标不进入后续变更步骤，独立目标或组继续。
 
 ## 4. 三类命令的生命周期
 
@@ -129,7 +131,7 @@ stdout/stderr 在 spawn 后一次移交给输出模块的 SourceReader 并发读
 
 结构化调用先生成私有不可变请求文件，再按配置 argv 执行；协议由配置显式选择。v2 解析器校验 ret_code/message/pid 三字段及唯一对象、大小、类型和枚举，调用关联由独立执行器维护；v1 继续核对全部回显身份。`response: exit_code` 只按明确成功码解释动作结果，不解析 stdout 为协议，不在结构化解析失败后降级。exec check 的 pass/fail/unknown 交给检查调度器归约，不直接触发处置。
 
-动作、协议和 OS 观察之间的完整组合规则以 [脚本协议 §4—§8](/Users/zhouyuan/Develop/github/deamon-watch/docs/SCRIPT-PROTOCOL.md) 为唯一契约来源；本模块只负责执行与事实，不复制另一套成功规则。
+动作、协议和 OS 观察之间的完整组合规则以 [脚本协议 §4—§8](../SCRIPT-PROTOCOL.md) 为唯一契约来源；本模块只负责执行与事实，不复制另一套成功规则。
 
 ### 4.3 daemon 移交
 
@@ -151,6 +153,11 @@ UnixIdentityAdapter 的读取结果为 Verified、Absent 或 Uncertain，并携�
 | 主进程已结束，旧成员仍在 | 保留原代次边界；仅 stop/force_stop 可清理逐项核实的旧成员 |
 | 已知成员从新响应中消失 | 仍逐项核实旧成员，不能把“未列出”等同已结束 |
 | 组内包含未知/独立业务成员 | 不使用整个组广播扩大目标，保持受限并报告原因 |
+| PID 文件仅含基础定位信息，目标存在 | 按既有规则给出 alive 或 zombie，不引入附加证据也能工作 |
+| PID 文件含附加身份证据且与当前进程出生身份一致 | 按既有规则给出 alive 或 zombie；证据一致不改变卡死判据 |
+| PID 文件含附加身份证据但与当前进程不一致 | confirmed absent，标注定位信息已被其他进程复用，允许后续准入启动 |
+| 附加证据不可解析，或进程出生身份不可读 | unknown，不判 absent，不放开新启动 |
+| 记录的操作系统启动代际与当前不同 | 证据不具可比性，按不可核实处理，不据此判 absent |
 
 管理器能回收自己的直接子进程；对其他父进程的僵尸不能承诺通过 SIGKILL 清除。旧前台 orphan 无法重建原父子 wait 和标准流，仅显示真实身份/限制并提供针对已验证范围的清理；不能把它静默转换为正常 foreground Owner。
 
@@ -197,15 +204,15 @@ manager 的 `launch_mode=detached|foreground` 与业务 `service.mode=daemon|for
 | 入口/阶段 | 进程行为 | 所有权和完成事实 |
 |---|---|---|
 | `dw start` | 有限父命令派生同一 run 核心，子进程分离会话及终端、使用独立标准流 | 子进程自行取得部署锁和项目锁；父命令核对有界启动握手，返回后不再拥有 manager 生命周期 |
-| `dw run` | 当前进程直接运行管理核心，不 fork/daemonize，不隐含 nohup | 当前进程持有两把锁，保留宿主 stdio/监督关系；任意已有 manager 时非零失败 |
+| `dw run` | 当前进程直接运行管理核心，不 fork/daemonize，不隐含 nohup | 当前进程持有三把锁，保留宿主 stdio/监督关系；任意已有 manager 时非零失败 |
 | detached 配置 apply | 旧 manager 正常退出后，有限 helper 启动 detached 后继 | helper 不继承锁，也不控制业务；后继按正常锁顺序取得唯一权 |
-| foreground 配置 apply | 旧运行完成全部必要清理与持久提交后，原进程受控 exec | 仅同一 manager 的两把锁跨替换保留；新逻辑 run 保持旧 PID/宿主关系，不产生第二管理者 |
+| foreground 配置 apply | 旧运行完成全部必要清理与持久提交后，原进程受控 exec | 仅同一 manager 的三把锁跨替换保留；新逻辑 run 保持旧 PID/宿主关系，不产生第二管理者 |
 
 这些入口不使用业务恢复预算或 GateReleaseHandle；不能把 manager 本身作为一项可重试业务命令，让执行器在未知启动结果下重复 spawn。`start` 超时和 helper 未收到结果均先依据原启动身份/操作查证，不自动重派；`run` 返回“已有实例”不能算托管成功。
 
 受控 exec 由收尾后的同步 bootstrap 独占执行，普通执行器只提供已确认的清理、唯一 wait、输出收尾及 FD 释放事实。不能在 Tokio worker 内直接 exec，依赖系统销毁其他线程来代替已登记工作收尾；状态写入器、阻塞线程和日志线程均需显式停止/join。保持运行的 daemon 按保存的真实身份留待后继核实，不为满足线程收尾而结束业务。
 
-平台替换端口预先冻结同一已核验 dw 二进制、argv/env、原操作/候选及一次凭据。两把锁的 FD 所有权从旧 bootstrap 移交同进程后继，先核验固定 inode/部署域/项目/出生身份，再立即设回 CLOEXEC，随后才能创建子进程；原业务 FD、PTY、监听端、状态写入句柄不得混入继承白名单。标准输入输出沿用 `run` 宿主约定，不以配置应用改变用户、会话或工作目录。新运行必须创建新 run_id，不能把相同 OS ProcessIdentity 当作旧逻辑运行未结束。
+平台替换端口预先冻结同一已核验 dw 二进制、argv/env、原操作/候选及一次凭据。三把锁的 FD 所有权从旧 bootstrap 移交同进程后继，先核验固定 inode/部署域/项目/出生身份，再立即设回 CLOEXEC，随后才能创建子进程；原业务 FD、PTY、监听端、状态写入句柄不得混入继承白名单。标准输入输出沿用 `run` 宿主约定，不以配置应用改变用户、会话或工作目录。新运行必须创建新 run_id，不能把相同 OS ProcessIdentity 当作旧逻辑运行未结束。
 
 替换调用返回错误时报告明确 ExecHandoffFailed，恢复锁的 CLOEXEC 并交还 bootstrap 受限诊断流程；不重放已停业务、不退款恢复预留、不伪造 applied。受控替换、业务 runner exec 及普通 spawn 的错误是不同事实，使用不同上下文归属；不可恢复的 OS 替换中断按异常 manager 结束接续。完整交接阶段、回执和恢复规则以生命周期模块为准。
 
@@ -217,12 +224,12 @@ PC 固定源码中的 [Unix Stop](/Users/zhouyuan/Develop/github/process-compose
 |---|---|---|
 | 每个 gate/commit/exec 边界中断、迟到取消 | 无未授权动作，未知不重放，reserved 不错误退款 | A04、A11、A24、A27、A40 |
 | 前台极快退出、退出码 0、末尾输出 | 不假报持续运行，退出事实可查，日志尾部被处理 | A45、A48、A49 |
-| PID 复用、僵尸、旧主退出而成员残留 | 不误杀新实例，范围未清理不启动副本 | A02、A09、A41、A52 |
+| PID 复用、僵尸、旧主退出而成员残留，含带/不带附加证据及跨启动代际 | 证据矛盾才判 confirmed absent 并放开启动；证据缺失或不可读保持 unknown；不误杀新实例，范围未清理不启动副本 | A02、A09、A41、A52、A65 |
 | Python/shell、协议错误、start/stop 与实际状态交叉 | 按脚本协议 S01—S15 分类，兼容模式不绕过核验 | A17—A20、A27、A50 |
-| timeout/cancel 后脚本后代仍活、daemon 管道未脱离 | 保留限制，既不泄漏未知执行者，也不误杀已移交业务 | A10、A20、A51、A55、A56 |
+| timeout/cancel 后脚本后代仍活、daemon 管道未脱离；自动恢复、人工与计划启动分别触发前置动作 | 保留限制，既不泄漏未知执行者，也不误杀已移交业务；动作取得真实来源与已用次数，缺失时显式区分 | A10、A20、A51、A55、A56、A68 |
 | 无客户端大输出、慢命令、执行资源满 | 有界读取、明确拒绝；无关目标反馈满足容量验收 | A12、A13、A30、A46 |
 | start/run 并发、父命令退出、run 收到 SIGINT/SIGTERM | 至多一个 manager；后台握手与前台宿主关系清晰，执行器不得重复派生管理者 | A61—A63 |
 | 业务、gate runner、PTY、有限 helper 继承 FD 审计 | 不持有部署/项目管理锁或私有控制 FD，manager 消失后不被业务残留占锁 | A61、A64 |
-| foreground apply 的线程未收尾、同 PID 新 run、exec 错误 | 无未完成 IO 被替换截断；两把锁连续持有且不泄漏，失败不假报应用完成 | A40、A51、A54、A64 |
+| foreground apply 的线程未收尾、同 PID 新 run、exec 错误 | 无未完成 IO 被替换截断；三把锁连续持有且不泄漏，失败不假报应用完成 | A40、A51、A54、A64 |
 
 对应功能域为 F02、F03、F04、F05、F08、F10。进入实现前需先验证 macOS/Linux 的身份连续性、唯一等待者、进程组边界、FD 不泄漏及阻塞读写收尾；上述为验收要求，不是已运行测试的结论。

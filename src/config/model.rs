@@ -21,10 +21,22 @@ pub enum Management {
     Observe,
 }
 
+/// How a `depends_on` edge constrains the two directions of an operation.
+///
+/// | coupling | start: predecessor failed | stop: dependent failed | out-of-scope predecessor |
+/// |---|---|---|---|
+/// | `order` (default) | blocks | continues | must be alive |
+/// | `after` | continues (ordering only) | continues | not consulted |
+/// | `strong` | blocks | blocks | must be alive |
+///
+/// `after` is for callers that only need a phase boundary: the predecessor's attempt must
+/// finish, but its result says nothing about whether the next service may start. Use it for
+/// script-driven cold starts where one broken service must not stop the rest (A77).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Coupling {
     Order,
+    After,
     Strong,
 }
 
@@ -66,6 +78,10 @@ pub enum Concurrency {
 }
 
 /// A fully resolved command: argv, cwd and the final per-action environment.
+///
+/// A4/A75: steps belong to the command that declares them, not to the service. They are not
+/// nested (`CommandSpec` inside `CommandSpec` has no steps of its own), so expansion is one
+/// level deep by construction.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CommandSpec {
     pub argv: Vec<String>,
@@ -74,6 +90,18 @@ pub struct CommandSpec {
     pub response: ResponseKind,
     pub success_exit_codes: Vec<i32>,
     pub timeout: Option<Millis>,
+    /// Run before the command; a failure there skips the command and fails the target.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub before: Vec<CommandSpec>,
+    /// Run after the command succeeded and its post-condition held.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub after_success: Vec<CommandSpec>,
+    /// Run after the command failed, timed out or was cancelled.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub after_failure: Vec<CommandSpec>,
+    /// Always run last, whatever the command outcome.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cleanup: Vec<CommandSpec>,
 }
 
 impl CommandSpec {
@@ -108,8 +136,12 @@ pub enum Inspector {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DaemonConfig {
     pub inspect: Inspector,
-    pub start: CommandSpec,
-    pub stop: CommandSpec,
+    /// A71: how a non-success start command is reconciled with an instance that is in fact
+    /// alive. `Strict` (default) keeps the historical behaviour: command failure is failure.
+    pub alive_overrides_command: AliveOverride,
+    /// Mutation capabilities are optional only for an explicitly observe-only service.
+    pub start: Option<CommandSpec>,
+    pub stop: Option<CommandSpec>,
     pub force_stop: Option<CommandSpec>,
     pub restart: Option<CommandSpec>,
     pub reload: Option<CommandSpec>,
@@ -141,27 +173,53 @@ pub struct HangCheck {
     pub startup_grace: Millis,
 }
 
+/// Optional progressive retry spacing (TECHNICAL-DESIGN §6.4).
+///
+/// The first `fast_attempts` attempts (1-based, so a value of 3 covers attempts 1-3) are
+/// spaced by `fast_interval`; every later attempt uses `slow_interval`. The interval is
+/// chosen from the attempt count already used when the retry is scheduled, so it never
+/// depends on wall-clock state or on what a client observes.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BackoffConfig {
+    pub fast_attempts: u32,
+    pub fast_interval: Millis,
+    pub slow_interval: Millis,
+}
+
+impl BackoffConfig {
+    /// Interval to use after `used` attempts have been consumed.
+    pub fn interval_for(&self, used: u32) -> Millis {
+        if used <= self.fast_attempts { self.fast_interval } else { self.slow_interval }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RecoveryConfig {
     pub enabled: bool,
     pub max_attempts: u32,
+    /// Base retry spacing. Used when neither `backoff` nor `stable_reset` narrows it.
     pub interval: Millis,
+    /// A service that stays alive this long is considered stably recovered: the used-attempt
+    /// count and the next-allowed time are cleared and a source-tagged reset is recorded
+    /// (PRD F04). `None` keeps the explicit-reset-only semantics.
+    pub stable_reset: Option<Millis>,
+    /// Optional fast/slow spacing. `None` keeps a single fixed interval.
+    pub backoff: Option<BackoffConfig>,
     pub on_hang: OnHang,
     pub confirm_timeout: Millis,
+}
+
+impl RecoveryConfig {
+    /// Interval that applies once `used` attempts have been consumed.
+    pub fn next_interval(&self, used: u32) -> Millis {
+        self.backoff.as_ref().map(|b| b.interval_for(used)).unwrap_or(self.interval)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LogSourceConfig {
     pub id: String,
     pub path: PathBuf,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
-pub struct Hooks {
-    pub prepare: Vec<CommandSpec>,
-    pub after_success: Vec<CommandSpec>,
-    pub on_failure: Vec<CommandSpec>,
-    pub cleanup: Vec<CommandSpec>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -178,13 +236,56 @@ pub struct ServiceConfig {
     pub hang_check: Option<HangCheck>,
     pub recovery: RecoveryConfig,
     pub logs: Vec<LogSourceConfig>,
-    pub hooks: Hooks,
 }
 
 impl ServiceConfig {
     pub fn can_reload(&self) -> bool {
         self.daemon.as_ref().map(|d| d.reload.is_some()).unwrap_or(false)
     }
+
+    /// The command a given root action runs for this service.
+    ///
+    /// A75: steps are declared per command, so the executor must know which command it is
+    /// about to run before it can expand them. `None` means the action has no single
+    /// command (a foreground restart, or a stop that falls back to the default signal).
+    pub fn action_command(&self, action: ActionKind) -> Option<&CommandSpec> {
+        match action {
+            ActionKind::Start => match (self.mode, &self.foreground) {
+                (Mode::Foreground, Some(f)) => Some(&f.run),
+                _ => self.daemon.as_ref().and_then(|d| d.start.as_ref()),
+            },
+            ActionKind::Stop => match (self.mode, &self.foreground) {
+                (Mode::Foreground, Some(f)) => f.stop.as_ref(),
+                _ => self.daemon.as_ref().and_then(|d| d.stop.as_ref()),
+            },
+            ActionKind::ForceStop => self.daemon.as_ref().and_then(|d| d.force_stop.as_ref()),
+            ActionKind::Restart => self.daemon.as_ref().and_then(|d| d.restart.as_ref()),
+            ActionKind::Reload => self.daemon.as_ref().and_then(|d| d.reload.as_ref()),
+        }
+    }
+}
+
+/// The root action whose declared command owns a set of steps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActionKind {
+    Start,
+    Stop,
+    ForceStop,
+    Restart,
+    Reload,
+}
+
+/// A named set of services plus its place in the phase order.
+///
+/// Members start in parallel with each other; a group declared `after: [other]` starts only
+/// once every member of `other` (that is part of the same operation) has finished its attempt.
+/// Group phases are *ordering only*: a failure inside `other` does not stop this group, matching
+/// `Coupling::After`. Hard gating stays on `depends_on` (`order`/`strong`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct GroupConfig {
+    pub members: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub after: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -224,11 +325,44 @@ pub struct ActionConfig {
     pub id: String,
     pub steps: Vec<CommandSpec>,
     pub cleanup: Vec<CommandSpec>,
+    /// Static targets, used when `targets_from` is `Config`.
     pub targets: Vec<String>,
+    /// A74: where the target list comes from.
+    pub targets_from: TargetsFrom,
+    /// A74: keep going after a target failed (default: stop and mark the rest skipped).
+    pub continue_on_failure: bool,
     pub concurrency: Concurrency,
     pub pause_recovery: bool,
     pub params: BTreeMap<String, ParamSpec>,
     pub timeout: Millis,
+}
+
+/// How to reconcile "the start command failed" with "the instance is alive anyway" (A71).
+///
+/// Only meaningful when the instance was verified alive and not a zombie; a zombie, a missing
+/// instance or an unverifiable identity is always a failure regardless of this setting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AliveOverride {
+    /// The command decides. A failure stays a failure and blocks downstream starts.
+    #[default]
+    Strict,
+    /// An alive instance wins: the action is a success and downstream starts proceed. The raw
+    /// exit code and failure reason are still recorded.
+    Lax,
+    /// The action still fails, but downstream is not blocked; the event notes the difference.
+    Error,
+}
+
+/// Where a maintenance command takes its targets from (A74).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TargetsFrom {
+    /// The statically declared `targets` list.
+    #[default]
+    Config,
+    /// The targets supplied by the caller; declaring `targets` as well is an error.
+    Runtime,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -265,6 +399,16 @@ pub struct Limits {
     pub operation_state_bytes: u64,
     pub request_retention: u64,
     pub operation_history: u64,
+    /// Capacity of the manager's own diagnostic log (`manager.log`) before rotation
+    /// (TECHNICAL-DESIGN §13.4). Rotated by the writer side only.
+    pub manager_log_bytes: u64,
+    /// Rotated copies to keep (`manager.log.1`, ...). Zero keeps none.
+    pub manager_log_keep: u64,
+    /// Upper bound on service commands executed concurrently by one scheduling pass (a start,
+    /// a stop or one phase of a restart). `None` keeps the historical unbounded behaviour.
+    /// Declaring it is an overload guard for hosts that start dozens of services at once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_parallel_starts: Option<u64>,
 }
 
 impl Default for Limits {
@@ -282,6 +426,9 @@ impl Default for Limits {
             operation_state_bytes: 64 * 1024,
             request_retention: 5000,
             operation_history: 500,
+            manager_log_bytes: 8 * 1024 * 1024,
+            manager_log_keep: 1,
+            max_parallel_starts: None,
         }
     }
 }
@@ -292,7 +439,11 @@ pub struct ProjectConfig {
     pub project_id: String,
     pub root_dir: PathBuf,
     pub services: BTreeMap<String, ServiceConfig>,
-    pub groups: BTreeMap<String, Vec<String>>,
+    /// Declaration order is observable in status and initial operation target lists.
+    /// Omit an absent legacy order so old frozen candidates retain their digest.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub service_order: Vec<String>,
+    pub groups: BTreeMap<String, GroupConfig>,
     pub tools: BTreeMap<String, ToolConfig>,
     pub actions: BTreeMap<String, ActionConfig>,
     pub frontend_sessions: SessionLimits,
@@ -301,38 +452,61 @@ pub struct ProjectConfig {
 }
 
 impl ProjectConfig {
+    pub fn ordered_services(&self) -> impl Iterator<Item = &ServiceConfig> {
+        self.service_order.iter().filter_map(|id| self.services.get(id)).chain(
+            self.services
+                .iter()
+                .filter(|(id, _)| !self.service_order.contains(id))
+                .map(|(_, service)| service),
+        )
+    }
+
     /// Effective-behaviour digest (independent of the source file manifest).
     pub fn revision(&self) -> String {
         let bytes = serde_json::to_vec(self).expect("config serializes");
         format!("cfg-{}", &crate::util::sha256_hex(&bytes)[..16])
     }
 
-    /// Resolve a selection of services and groups to a sorted, de-duplicated set.
-    /// Unknown names and empty matches are errors; an empty selection is never "all".
+    /// Resolve a selection of services and groups, preserving declared and call-site order.
+    /// Duplicates are dropped on first occurrence. Unknown names and empty matches are errors;
+    /// an empty selection is never "all".
     pub fn resolve_selection(&self, names: &[String]) -> Result<Vec<String>, String> {
         if names.is_empty() {
             return Err("empty selection".into());
         }
-        let mut out = std::collections::BTreeSet::new();
+        let mut out: Vec<String> = Vec::new();
+        let mut seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
         for n in names {
             if let Some(g) = n.strip_prefix('@').or_else(|| n.strip_prefix("group:")) {
                 match self.groups.get(g) {
-                    Some(m) if !m.is_empty() => out.extend(m.iter().cloned()),
+                    Some(gr) if !gr.members.is_empty() => {
+                        for id in &gr.members {
+                            if seen.insert(id.clone()) {
+                                out.push(id.clone());
+                            }
+                        }
+                    }
                     Some(_) => return Err(format!("group '{g}' is empty")),
                     None => return Err(format!("unknown group '{g}'")),
                 }
             } else if self.services.contains_key(n) {
-                out.insert(n.clone());
-            } else if let Some(m) = self.groups.get(n) {
-                if m.is_empty() {
+                if seen.insert(n.clone()) {
+                    out.push(n.clone());
+                }
+            } else if let Some(gr) = self.groups.get(n) {
+                if gr.members.is_empty() {
                     return Err(format!("group '{n}' is empty"));
                 }
-                out.extend(m.iter().cloned());
+                for id in &gr.members {
+                    if seen.insert(id.clone()) {
+                        out.push(id.clone());
+                    }
+                }
             } else {
                 return Err(format!("unknown service or group '{n}'"));
             }
         }
-        Ok(out.into_iter().collect())
+        Ok(out)
     }
 }
 

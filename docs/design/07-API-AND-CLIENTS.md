@@ -1,11 +1,11 @@
 # dw 本地 API 与客户端模块设计
 
-文档版本：0.2  
-日期：2026-12-05  
-状态：模块设计草案，接口与验证约束，不含实现  
-需求基线：[PRD 1.4](/Users/zhouyuan/Develop/github/deamon-watch/docs/PRD.md)  
-总体方案：[技术设计 v0.5](/Users/zhouyuan/Develop/github/deamon-watch/docs/TECHNICAL-DESIGN.md)  
-相关模块：[协调与恢复](/Users/zhouyuan/Develop/github/deamon-watch/docs/design/01-COORDINATION-AND-RECOVERY.md)、[输出与终端](/Users/zhouyuan/Develop/github/deamon-watch/docs/design/06-OUTPUT-AND-TERMINAL.md)
+文档版本：0.3<br>
+日期：2026-12-08<br>
+状态：模块设计草案，接口与验证约束，不含实现<br>
+需求基线：[PRD 1.6](../PRD.md)<br>
+总体方案：[技术设计 v0.8](../TECHNICAL-DESIGN.md)<br>
+相关模块：[协调与恢复](01-COORDINATION-AND-RECOVERY.md)、[输出与终端](06-OUTPUT-AND-TERMINAL.md)
 
 本模块为 CLI、TUI 和本地自动化提供同一套读取与控制语义。服务端承担目标解析、能力检查、操作受理和结果解释；客户端只处理输入、传输、等待与展示，不在本地调用业务脚本，也不以缓存状态决定业务恢复。
 
@@ -22,7 +22,7 @@
 
 Rust 模块依赖为 cli/tui → client/protocol；api → application/ports/domain。网络 Future 的取消只取消该次等待，不释放 coordinator 中已受理操作的占用。API 与输出发送任务分别监督；一个慢日志连接不持有控制处理资源。
 
-同一部署域仅有一个驻留 manager，可同时连接多个 CLI/TUI。客户端不取得 manager 唯一权锁；业务 runner、有限交接 helper 也不是第二个 manager，不能承担常驻调度或绕过 manager 准入。`start` 与 `run` 的启动准入均由 [管理器生命周期](/Users/zhouyuan/Develop/github/deamon-watch/docs/design/04-MANAGER-LIFECYCLE.md) 的同一部署域锁约束。
+同一部署域仅有一个驻留 manager，可同时连接多个 CLI/TUI。客户端不取得 manager 唯一权锁；业务 runner、有限交接 helper 也不是第二个 manager，不能承担常驻调度或绕过 manager 准入。`start` 与 `run` 的启动准入均由 [管理器生命周期](04-MANAGER-LIFECYCLE.md) 的同一部署域锁约束。
 
 ## 2. 入口、身份和握手
 
@@ -117,7 +117,7 @@ error 包含 code、message、retry_disposition、details 和关联 request_id�
 | hello 显示新 run | 重新握手，查询原操作/请求历史；旧前端、流和输入租约失效 |
 | 旧请求 expired 或历史不可查询 | 展示结果无法确认及当前观测，不以新 ID 自动补做 |
 
-query_original 不等于“查询失败就重新执行”。查询未受理的原请求需要明确服务端结论；操作结果未知也不能只凭当前 absent 决定启动。API 不宣称脚本副作用 exactly-once，执行窗口按 [执行与适配器](/Users/zhouyuan/Develop/github/deamon-watch/docs/design/02-EXECUTION-AND-ADAPTERS.md) 处理。
+query_original 不等于“查询失败就重新执行”。查询未受理的原请求需要明确服务端结论；操作结果未知也不能只凭当前 absent 决定启动。API 不宣称脚本副作用 exactly-once，执行窗口按 [执行与适配器](02-EXECUTION-AND-ADAPTERS.md) 处理。
 
 ## 6. 查询、分页与两类等待
 
@@ -153,7 +153,7 @@ SDK 维护单一总等待截止时间，重连和每次短等待都不延长它�
 
 日志使用独立 HTTP NDJSON 连接，工具屏幕/输入使用已授权 UDS 上的 WebSocket。升级前和流生命周期内均核对能力，限制帧长度、握手/空闲时限、订阅和总字节。连接池按能力隔离，日志发送不会占用控制请求的执行队列。
 
-日志 record/gap/end/error 及终端 snapshot/delta/resync_required 等帧由 [输出模块](/Users/zhouyuan/Develop/github/deamon-watch/docs/design/06-OUTPUT-AND-TERMINAL.md) 定义。SDK 不把任意 ANSI 字节直接交给本地终端，不重放键入；输入租约绑定具体连接，普通 HTTP 请求不能仅凭 task_id 代写。
+日志 record/gap/end/error 及终端 snapshot/delta/resync_required 等帧由 [输出模块](06-OUTPUT-AND-TERMINAL.md) 定义。SDK 不把任意 ANSI 字节直接交给本地终端，不重放键入；输入租约绑定具体连接，普通 HTTP 请求不能仅凭 task_id 代写。
 
 工具创建是有 operation_id 的受理结果，task_id 表示独立任务；attach 不会再次创建工具。只读可观察授权输出，不能输入或 resize。退出工具视图只关闭该订阅并撤销其连接输入权，工具任务继续；主动结束工具才提交取消/清理动作。
 
@@ -183,8 +183,10 @@ JSON 模式 stdout 恰好一个有限结果对象，日志跟随则明确使用�
 dw start --project example-local -f base.yaml --services db,api
 dw run --project example-local -f base.yaml --services db,api
 dw tui --project example-local
-dw manager shutdown --project example-local --wait
+dw manager shutdown --project example-local [--stop-daemons db,@backend] [--all-daemons] --wait
 ```
+
+`--stop-daemons` 接受稳定 ID、已配置分组与逗号分隔组合，`--all-daemons` 表示全部已纳入的后台服务，两者互斥。解析在选择展开处完成：未知 ID、未知分组、空分组与当前纳入范围不一致一律拒绝受理并指出具体项，不降级为全部后台，也不从运行进程反推成员；展开后的逐服务清单冻结进 ExitOperation，受理后新增纳入不进入本次退出。
 
 `start` 完成后台启动握手后返回，返回结果包含 deployment_id、project_id、manager_run_id、实际 launch_mode 和 outcome。新 manager 可查询时 outcome=started；这只证明管理器启动成功，不证明全部业务已启动或恢复成功。启动超时、失败或结果未知均非零返回，不能在缺少握手时宣称成功，也不能盲目重启另一个实例。
 
@@ -236,6 +238,7 @@ CLI/TUI 是独立客户端，退出、断线或取消本地等待不会使 manag
 | 相同 ID 重复/不同正文、提交确认丢失、过期世代及新 run | 一个受理记录，未知只查询，不自动重发 | F05/F07，A11、A24、A40 |
 | 操作首次绘制前完成、等待断线重连、仅取消等待 | 已有终态不丢，总截止时间不延长，业务任务不被取消 | F07，A35、A38、A43、A55 |
 | shutdown 先于结果读取，旧 manager 仍活或回执不匹配 | 不以 EOF/单个文件存在报告成功，不读私有控制状态 | F10，A16、A51、A60 |
+| 退出时以分组、全部后台或错误范围表达一并停止后台服务 | 提交前展开为逐服务清单；空分组、未知分组与展开结果不一致报错，不退化为全部；未选中的后台保留 | F10，A69 |
 | 排序/筛选/移除重建时批量选择、慢日志、窄窗口 | 目标稳定、焦点正确、控制保持响应，旧流不串面板 | F06/F08/F11，A21、A29、A30、A34、A46 |
 | 非 TTY、不可写偏好、USER 缺失、有限日志正常结束 | CLI 可查询且输出/返回码一致，不启动业务或伪报连接失败 | F07，A35、A43、A44、A45 |
 | 前端与工具/业务分别结束，未知/僵尸条件等待 | 生命周期分离，等待不把无效状态当满足 | F09/F14，A38、A53、A58 |

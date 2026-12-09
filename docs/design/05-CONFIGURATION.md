@@ -1,9 +1,9 @@
 # dw 配置加载与生效详细设计
 
-版本：0.2  
-日期：2026-12-05  
-状态：详细设计，尚未实现  
-基线：[PRD 1.4](/Users/zhouyuan/Develop/github/deamon-watch/docs/PRD.md)、[总体技术设计 v0.6](/Users/zhouyuan/Develop/github/deamon-watch/docs/TECHNICAL-DESIGN.md)
+版本：0.3<br>
+日期：2026-12-08<br>
+状态：详细设计，尚未实现<br>
+基线：[PRD 1.6](../PRD.md)、[总体技术设计 v0.8](../TECHNICAL-DESIGN.md)
 
 本模块将显式 YAML 和环境输入转换为可解释、不可变的 ProjectConfig。校验和预览不执行脚本，编辑磁盘文件不改变运行行为。首版通过显式重启管理器应用冻结候选，不提供热更新、字段级差异工具或 YAML 工作流语言。
 
@@ -136,15 +136,15 @@ argv 其他项是否为文件路径由业务程序决定，dw 不尝试把每个
 | daemon | 可靠 inspect/PID 定位和必需管理能力；response 显式选择 dw-script-v2、dw-script-v1 或适用的 exit_code；inspect/check 必须结构化，未声明的 exec check 仍默认 v1；前后条件依脚本协议 |
 | 可选动作 | reload/restart 仅声明后可用；不支持时拒绝，不隐式替代；强组重启另检可拆分能力 |
 | 检查 | exec 或 HTTP 类型清楚、有限超时、实例关联、正阈值及合法宽限；不接受 ready 条件 |
-| 恢复 | max_attempts 正整数、固定间隔、开关独立；on_hang 缺省 observe |
-| 依赖 | 引用存在、无环、order/strong 明确；范围外引用不能在加载时被删除 |
-| 分组/目标 | 引用配置服务；空集合不转为全部，不用运行进程反推成员 |
+| 恢复 | max_attempts 正整数、基本间隔必填、稳定窗口与退避可选且各字段有界（fast_attempts 为正整数、间隔严格递增语义清晰）、开关独立；on_hang 缺省 observe |
+| 依赖 | 引用存在、无环、order/after/strong 明确；范围外引用不能在加载时被删除；`after` 仅排先后 |
+| 分组/目标 | 引用配置服务与已声明分组；`after` 形成阶段且与依赖合并判环；重复项保留首次出现；空集合不转为全部，不用运行进程反推成员 |
 | hooks/维护/工具 | 命名动作、参数类型、目标/冲突/暂停和截止时间；无任意循环/补偿语言 |
 | 日志/终端/访问 | 来源及额度合法、保留敏感输出策略、各自超时；只读入口不能提供控制能力 |
 
 后台受管动作缺强停能力时，接入/计划必须准确标示对应限制，不能承诺可完成受控停止；若某个具体流程必须具备强停能力，则执行前拒绝。只观察服务的检查能力仍可使用，存在管理命令不等于可执行它。disabled 项允许人工已支持动作，不能因为配置 disabled 就跳过其命令结构校验。
 
-静态能力检查不能证明黑盒脚本的真实语义。PID 不存在判据、破坏性动作目标核对、专用 restart 的内部顺序及管道移交需完成 [脚本协议接入验收](/Users/zhouyuan/Develop/github/deamon-watch/docs/SCRIPT-PROTOCOL.md)，而非通过一次 JSON 反序列化宣告成立。
+静态能力检查不能证明黑盒脚本的真实语义。PID 不存在判据、破坏性动作目标核对、专用 restart 的内部顺序及管道移交需完成 [脚本协议接入验收](../SCRIPT-PROTOCOL.md)，而非通过一次 JSON 反序列化宣告成立。
 
 离线 validate 可以校验任意合法项目，不取得 manager 唯一权、不意味着该项目可同时启动。启动时仍须经过部署域准入：已有 manager 的同项目/同有效配置 `start`，且未指定范围或显式范围与当前纳入范围一致时，只返回 existing，不能借文件、路径或环境变化静默应用新配置。配置不同提示显式 apply；显式范围不同时提示独立管理操作；项目不同拒绝启动。`run` 遇任何活跃 manager 都拒绝，不作为配置应用入口。
 
@@ -205,7 +205,7 @@ ConfigApplyOperation 在候选之外绑定 deployment_id、原 project_id、旧 
 
 foreground 替换仍是管理器逻辑重启，旧会话和输出游标随 run 更新失效。`config apply --wait` 以新 run 与确认候选可查询判断 applied，不要求 PID 改变；普通 `manager shutdown --wait` 则仍要求被关闭管理器的真实 OS 进程结束。锁不能在受控 exec 边界提前释放，使竞争启动者插入。
 
-交接失败不自动重放旧脚本或回滚业务；新运行加载失败保留候选和诊断，显式恢复原应用仍复用原候选身份。具体运行状态见 [管理器生命周期](/Users/zhouyuan/Develop/github/deamon-watch/docs/design/04-MANAGER-LIFECYCLE.md)。
+交接失败不自动重放旧脚本或回滚业务；新运行加载失败保留候选和诊断，显式恢复原应用仍复用原候选身份。具体运行状态见 [管理器生命周期](04-MANAGER-LIFECYCLE.md)。
 
 ## 8. 错误与诊断
 
@@ -227,7 +227,8 @@ PC 的 [加载分阶段](/Users/zhouyuan/Develop/github/process-compose/src/load
 | 配置应用时新增纳入对象/改变旧实际范围 | 旧确认不能扩大中断范围；要求重新预览 |
 | 移除前台/后台、改变 mode、重用 service_id | 旧范围正确处置、UID 归属正确、后台不被擅停 |
 | limit 下调、恢复开关与旧暂停冲突 | 不清零 used/reserved，不覆盖人工意图或安全限制 |
+| 声明或调整稳定窗口、退避字段，及非法值（0 次、逆序间隔、窗口过短） | 未声明时保持单一固定间隔语义；非法值在加载期明确报错，不做静默截断，不把 0 解释为无限 |
 | 不同项目/文件/目录/环境发起启动或 apply | 不创建第二个 manager；同配置 start 无应用副作用；项目变化不能借 apply 偷换 |
 | detached 与 foreground 分别应用候选，等待中客户端离开 | 同一候选接续，保持原启动方式；foreground 同 PID 更新 run 且唯一权连续，无后台化或 PID 1 退出后补启 |
 
-本模块承接 F01、F02、F05、F11、F14，重点对应 A01、A17—A19、A22—A23、A39、A44、A50、A57、A61、A63—A64。技术门槛是严格解析/合并夹具、确定性候选摘要、并发修改与跨管理器候选一致性验证；不会以成功加载 YAML 代替业务脚本接入验收。
+本模块承接 F01、F02、F05、F11、F14，重点对应 A01、A17—A19、A22—A23、A39、A44、A50、A57、A61、A63—A64、A66—A67。技术门槛是严格解析/合并夹具、确定性候选摘要、并发修改与跨管理器候选一致性验证；不会以成功加载 YAML 代替业务脚本接入验收。

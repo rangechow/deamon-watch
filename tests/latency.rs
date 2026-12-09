@@ -1,38 +1,56 @@
-//! A46 measurement (ignored by default): acceptance latency and observation-to-display
-//! latency under a declared load, plus capacity rejection and resource reclamation.
+//! A46 load measurement (ignored by default): operation feedback and API snapshot latency.
+//! Real observation-to-TUI display, capacity boundaries and retention have separate tests.
 //!
 //! Run with: `cargo test --release --test latency -- --ignored --nocapture`
 
 use serde_json::{Value, json};
+mod common;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 struct Env {
     root: tempfile::TempDir,
     work: tempfile::TempDir,
+    seen: std::cell::RefCell<Vec<(i32, dw::platform::OsIdentity)>>,
 }
 
 impl Drop for Env {
     fn drop(&mut self) {
-        let _ = self.dw(&["manager", "shutdown", "--wait", "--wait-timeout", "30s"]);
-        // wait for the deployment lock to be released before the temp dir disappears
+        // Remember only instances reported by our own run before attempting cleanup. A
+        // failing storage/exit test must not leave its detached fixture behind on the host.
+        let _ = self.dw(&["status", "--project", "load", "--format", "json"]);
+        let _ = self.dw(&["manager", "shutdown", "--all-daemons", "--wait", "--wait-timeout", "10s"]);
         use std::os::fd::AsRawFd;
         let lock = self.root.path().join("manager.lock");
-        let t = Instant::now();
-        while t.elapsed() < Duration::from_secs(30) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
             let held = std::fs::File::open(&lock)
                 .map(|f| unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } != 0)
                 .unwrap_or(false);
             if !held {
-                return;
+                break;
             }
-            std::thread::sleep(Duration::from_millis(100));
+            std::thread::sleep(Duration::from_millis(50));
         }
-        if let Ok(b) = std::fs::read(self.root.path().join("run/discovery.json"))
-            && let Ok(v) = serde_json::from_slice::<Value>(&b)
-            && let Some(pid) = v["pid"].as_i64()
+        if let Some(d) = dw::app::lifecycle::read_discovery(&dw::app::lifecycle::Paths::new(self.root.path()))
+            && let Some(identity) = d.process_identity
         {
-            unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+            let _ = dw::platform::signal_verified(d.pid, &identity, libc::SIGKILL);
+        }
+        let instances = self.seen.borrow().clone();
+        for (pid, identity) in &instances {
+            let _ = dw::platform::signal_verified(*pid, identity, libc::SIGTERM);
+        }
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while Instant::now() < deadline
+            && instances
+                .iter()
+                .any(|(pid, id)| !matches!(dw::platform::verify(*pid, id), dw::platform::ProcLookup::Absent))
+        {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        for (pid, identity) in &instances {
+            let _ = dw::platform::signal_verified(*pid, identity, libc::SIGKILL);
         }
     }
 }
@@ -45,6 +63,22 @@ impl Env {
             .current_dir(self.work.path())
             .output()
             .unwrap();
+        if let Ok(value) = serde_json::from_slice::<Value>(&o.stdout)
+            && let Some(d) = dw::app::lifecycle::read_discovery(&dw::app::lifecycle::Paths::new(self.root.path()))
+            && value["manager_run_id"] == d.manager_run_id
+            && let Some(items) = value["items"].as_array()
+        {
+            for item in items {
+                if let Some(pid) = item["instance"]["pid"].as_i64()
+                    && let Ok(identity) = serde_json::from_value::<dw::platform::OsIdentity>(item["instance"]["os_identity"].clone())
+                {
+                    let instance = (pid as i32, identity);
+                    if !self.seen.borrow().contains(&instance) {
+                        self.seen.borrow_mut().push(instance);
+                    }
+                }
+            }
+        }
         (
             o.status.code().unwrap_or(-1),
             String::from_utf8_lossy(&o.stdout).into(),
@@ -55,6 +89,7 @@ impl Env {
 
 fn percentile(v: &mut [u128], p: f64) -> u128 {
     v.sort_unstable();
+    assert!(!v.is_empty(), "percentiles require at least one measured sample");
     let i = ((v.len() as f64 - 1.0) * p).round() as usize;
     v[i]
 }
@@ -80,9 +115,11 @@ async fn http(sock: &std::path::Path, method: &str, path: &str, body: Option<&Va
 #[test]
 #[ignore = "capacity/latency measurement; run explicitly with --ignored"]
 fn a46_acceptance_and_display_latency() {
+    let _serial = common::serial();
     let e = Env {
         root: tempfile::tempdir().unwrap(),
         work: tempfile::tempdir().unwrap(),
+        seen: Default::default(),
     };
     e.dw(&["deployment", "init"]);
     // 12 foreground services, 200ms checks on one of them, one noisy writer
@@ -93,26 +130,42 @@ fn a46_acceptance_and_display_latency() {
     }
     let pids = e.work.path().join("pids");
     std::fs::create_dir_all(&pids).unwrap();
-    let check = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/check_pass.py");
+    let adapter = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/daemon_pidfile.py");
     cfg.push_str(&format!(
-        "  slow:\n    mode: daemon\n    daemon:\n      pid_file: {{path: {pid}, missing_means_absent: true}}\n      start: {{argv: [/bin/sh, -c, 'sleep 3600 & echo $! > {pid}'], response: exit_code, timeout: 5s}}\n      stop: {{argv: [/bin/sh, -c, 'kill $(cat {pid}) 2>/dev/null; rm -f {pid}'], response: exit_code, timeout: 5s}}\n      confirmation: {{interval: 100ms, timeout: 3s}}\n      watch_interval: 1s\n    checks:\n      hang:\n        exec: {{argv: [/usr/bin/python3, {check}]}}\n        interval: 200ms\n        timeout: 2s\n        failure_threshold: 100\n        success_threshold: 1\n",
-        pid = pids.join("slow.pid").display(),
-        check = check.display()
+        "  slow:\n    mode: daemon\n    env: {{DEMO_STATE: '{}'}}\n    daemon:\n      inspect: {{argv: [/usr/bin/python3, '{}', inspect], response: dw-script-v1, timeout: 5s}}\n      start: {{argv: [/usr/bin/python3, '{}', start], response: dw-script-v1, timeout: 5s}}\n      stop: {{argv: [/usr/bin/python3, '{}', stop], response: dw-script-v1, timeout: 5s}}\n      force_stop: {{argv: [/usr/bin/python3, '{}', force_stop], response: dw-script-v1, timeout: 5s}}\n      confirmation: {{interval: 100ms, timeout: 3s}}\n      watch_interval: 1s\n    checks:\n      hang:\n        exec: {{argv: [/usr/bin/python3, '{}', check], response: dw-script-v1}}\n        interval: 200ms\n        timeout: 2s\n        failure_threshold: 100\n        success_threshold: 1\n",
+        pids.display(), adapter.display(), adapter.display(), adapter.display(), adapter.display(), adapter.display()
     ));
     let cfgp = e.work.path().join("load.yaml");
     std::fs::write(&cfgp, cfg).unwrap();
     let (code, out, err) = e.dw(&["start", "-f", cfgp.to_str().unwrap()]);
     assert_eq!(code, 0, "{out}{err}");
-    // wait for everything to settle
-    for _ in 0..100 {
-        let (_, s, _) = e.dw(&["status", "--format", "json"]);
-        if let Ok(v) = serde_json::from_str::<Value>(&s)
-            && v["items"].as_array().map(|a| a.iter().all(|x| x["operation"].is_null())).unwrap_or(false)
-        {
+    // Manager startup confirms its API, not completion of Initial. Measure only once every
+    // declared service is alive and every initial operation is durably terminal.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let (mut last_status, mut last_ops) = (String::new(), String::new());
+    let mut settled = false;
+    while Instant::now() < deadline {
+        last_status = e.dw(&["status", "--format", "json"]).1;
+        last_ops = e.dw(&["operation", "list", "--format", "json"]).1;
+        let status = serde_json::from_str::<Value>(&last_status).unwrap_or(Value::Null);
+        let ops = serde_json::from_str::<Value>(&last_ops).unwrap_or(Value::Null);
+        let alive = status["items"]
+            .as_array()
+            .is_some_and(|items| items.len() == 13 && items.iter().all(|item| item["observed_liveness"] == "alive" && item["operation"].is_null()));
+        let terminal = ops["items"]
+            .as_array()
+            .is_some_and(|items| !items.is_empty() && items.iter().all(|op| op["phase"] == "terminal" && op["result_pending"] != true));
+        if alive && terminal {
+            settled = true;
             break;
         }
-        std::thread::sleep(Duration::from_millis(200));
+        std::thread::sleep(Duration::from_millis(100));
     }
+    assert!(
+        settled,
+        "initial load did not settle; health={:?}; status={last_status}; operations={last_ops}",
+        e.dw(&["manager", "health", "--format", "json"])
+    );
     let d: Value = serde_json::from_slice(&std::fs::read(e.root.path().join("run/discovery.json")).unwrap()).unwrap();
     let ctl = PathBuf::from(d["control_socket"].as_str().unwrap());
     let rt = tokio::runtime::Runtime::new().unwrap();
@@ -151,7 +204,7 @@ fn a46_acceptance_and_display_latency() {
             if s != 202 {
                 rejected += 1;
             }
-            // display: from the manager's own observation timestamp of s0 to a fresh snapshot
+            // API snapshot response; this does not measure the terminal's render delay.
             let t = Instant::now();
             let (_, snap) = http(&ctl, "GET", "/v1/services", None).await;
             let _ = snap;
@@ -159,6 +212,12 @@ fn a46_acceptance_and_display_latency() {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     });
+    assert!(
+        !accept.is_empty(),
+        "no requests were accepted; rejected={rejected}; health={:?}; operations={:?}",
+        e.dw(&["manager", "health", "--format", "json"]),
+        e.dw(&["operation", "list", "--format", "json"])
+    );
     let (mut a, mut dsp) = (accept.clone(), display.clone());
     let (amax, dmax) = (*a.iter().max().unwrap_or(&0), (*dsp.iter().max().unwrap_or(&0)));
     println!(
@@ -191,7 +250,6 @@ fn a46_acceptance_and_display_latency() {
         );
         assert!(rmax < 1_000_000, "explicit rejection must also be reported within 1s");
     }
-    // capacity: fill the operation queue with blocked work and expect explicit rejection
     assert!(amax < 1_000_000, "acceptance must stay below 1s");
-    assert!(dmax < 1_000_000, "observation-to-display must stay below 1s");
+    assert!(dmax < 1_000_000, "API snapshot response must stay below 1s");
 }

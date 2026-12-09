@@ -86,10 +86,18 @@ pub(super) async fn cmd_diag(output: Option<PathBuf>, events: usize, include_out
         Err(e) => {
             notes.push(format!("manager not reachable: {e}"));
             // offline: tail of the manager diagnostic log (manager-internal, no business output)
-            if let Ok(t) = std::fs::read_to_string(paths.diag_log()) {
-                let lines: Vec<&str> = t.lines().collect();
-                let start = lines.len().saturating_sub(events);
-                let _ = std::fs::write(dir.join("manager-log-tail.txt"), lines[start..].join("\n"));
+            // Follow rotation: the live file alone would stop at the last rotation and
+            // look like a gap. A rotation is reported as such rather than as a fault.
+            let keep = 1usize;
+            let t = crate::output::diag::read_tail(&paths.diag_log(), keep, events);
+            if t.truncated {
+                notes.push(format!(
+                    "manager diagnostic log is bounded; older lines were rotated out ({} copy/copies retained)",
+                    t.rotated_read
+                ));
+            }
+            if !t.lines.is_empty() {
+                let _ = std::fs::write(dir.join("manager-log-tail.txt"), t.lines.join("\n"));
             }
             if let Ok(rd) = std::fs::read_dir(paths.root.join("projects")) {
                 for p in rd.flatten() {

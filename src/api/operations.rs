@@ -49,15 +49,7 @@ pub(super) fn admission_response(m: &M, a: Admission) -> Result<Response, ApiErr
 pub(super) async fn submit(State(ctx): State<Ctx>, ConnectInfo(peer): ConnectInfo<Peer>, h: HeaderMap, Json(r): Json<SubmitReq>) -> Result<Response, ApiError> {
     authorize(&ctx, &peer, &h, Cap::Control)?;
     if let Some(s) = &r.origin_session_id {
-        let ok = ctx
-            .m
-            .sessions
-            .lock()
-            .unwrap()
-            .sessions
-            .get(s)
-            .map(|x| !x.read_only && x.ended.is_none())
-            .unwrap_or(false);
+        let ok = ctx.m.sessions.lock().unwrap().can_control(s, peer.uid.unwrap_or(u32::MAX));
         if !ok {
             return Err(err("forbidden", "origin session is unknown, ended or read-only"));
         }
@@ -117,8 +109,7 @@ pub(super) async fn get_op(
             };
             if o.is_terminal() || tokio::time::Instant::now() >= deadline {
                 let v = op_view(o);
-                let outcome = o
-                    .outcome
+                let outcome = (if o.result_pending { None } else { o.outcome })
                     .map(|x| serde_json::to_value(x).unwrap().as_str().unwrap_or("").to_string())
                     .unwrap_or_else(|| "in_progress".into());
                 return Ok(envelope(m, Some(&id), &outcome, vec![v]));
@@ -182,7 +173,7 @@ pub(super) async fn recovery(
 ) -> Result<Json<Value>, ApiError> {
     authorize(&ctx, &peer, &h, Cap::Control)?;
     let v = match verb.as_str() {
-        "pause" | "resume" | "reset" => ops::recovery_control(&ctx.m, &verb, &r.targets).await,
+        "pause" | "resume" | "reset" | "retry-cleanup" => ops::recovery_control(&ctx.m, &verb, &r.targets).await,
         "reverify" => ops::reverify(&ctx.m, &r.targets).await,
         _ => return Err(err("not_found", "unknown recovery verb")),
     }

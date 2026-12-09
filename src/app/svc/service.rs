@@ -66,7 +66,20 @@ pub async fn stop_service(m: &M, op_id: &str, sid: &str) -> TargetResult {
         return fail(it, "unknown service");
     };
     match s.mode {
-        Mode::Foreground => stop_foreground(m, op_id, &s, it).await,
+        Mode::Foreground => {
+            let command = s.action_command(crate::config::ActionKind::Stop);
+            let mut result = match command {
+                Some(cmd) => match super::gate::run_steps(m, op_id, Some(sid), "before", &cmd.before, true).await {
+                    Ok(()) => stop_foreground(m, op_id, &s, it).await,
+                    Err(e) => fail(it, e),
+                },
+                None => stop_foreground(m, op_id, &s, it).await,
+            };
+            if let Some(cmd) = command {
+                super::command::finish_command(m, op_id, sid, "stop", cmd, &mut result).await;
+            }
+            result
+        }
         Mode::Daemon => stop_daemon(m, op_id, &s, it).await,
     }
 }

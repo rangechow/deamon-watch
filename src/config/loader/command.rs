@@ -17,11 +17,25 @@ pub(super) enum CmdKind {
     Plain,
 }
 
+/// Whether a command may declare the four command-level step lists (A75).
+///
+/// Not every command may: read-only commands (`inspect`, `check`) must not gain side effects,
+/// and steps themselves never nest, so their own commands forbid steps too.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Steps {
+    /// `before`/`after_success`/`after_failure`/`cleanup` accepted.
+    Allowed,
+    /// Declaring a step list is a configuration error.
+    Forbidden,
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn decode_command(
     cx: &mut Ctx,
     node: &Node,
     path: &str,
     kind: CmdKind,
+    steps: Steps,
     default_cwd: &Path,
     env: &BTreeMap<String, String>,
     res: &Res,
@@ -30,7 +44,19 @@ pub(super) fn decode_command(
         cx,
         node,
         path,
-        &["argv", "cwd", "env", "response", "success_exit_codes", "timeout", "literal_args"],
+        &[
+            "argv",
+            "cwd",
+            "env",
+            "response",
+            "success_exit_codes",
+            "timeout",
+            "literal_args",
+            "before",
+            "after_success",
+            "after_failure",
+            "cleanup",
+        ],
     )?;
     let env = env_layer(cx, &o, "env", env);
     let cwd = match o.str_opt(cx, "cwd") {
@@ -157,6 +183,7 @@ pub(super) fn decode_command(
         },
     };
     let timeout = o.dur_opt(cx, "timeout", true);
+    let nested = decode_steps(cx, &o, steps, default_cwd, &env, res);
     Some(CommandSpec {
         argv,
         cwd,
@@ -164,5 +191,59 @@ pub(super) fn decode_command(
         response,
         success_exit_codes: codes,
         timeout,
+        before: nested.0,
+        after_success: nested.1,
+        after_failure: nested.2,
+        cleanup: nested.3,
     })
+}
+
+/// A75: decode the four command-level step lists.
+///
+/// Read-only commands (`inspect`, `check`) never accept them: an observation path must not
+/// gain side effects, so declaring one there is a configuration error rather than a field
+/// that is silently dropped.
+///
+/// Steps are decoded with `CmdKind::Plain`, which does not accept the four step keys again;
+/// that is what makes expansion exactly one level deep.
+#[allow(clippy::type_complexity)]
+fn decode_steps(
+    cx: &mut Ctx,
+    o: &Obj<'_>,
+    steps: Steps,
+    default_cwd: &Path,
+    env: &BTreeMap<String, String>,
+    res: &Res,
+) -> (Vec<CommandSpec>, Vec<CommandSpec>, Vec<CommandSpec>, Vec<CommandSpec>) {
+    let names = ["before", "after_success", "after_failure", "cleanup"];
+    let forbidden = matches!(steps, Steps::Forbidden);
+    let mut out: [Vec<CommandSpec>; 4] = Default::default();
+    for (i, name) in names.iter().enumerate() {
+        let Some(n) = o.get(name) else { continue };
+        if forbidden {
+            cx.err("unsupported_capability", Some(&n.loc), &o.p(name), "this command does not accept steps");
+            continue;
+        }
+        match &n.kind {
+            NodeKind::Seq(v) => {
+                for (j, item) in v.iter().enumerate() {
+                    if let Some(spec) = decode_command(
+                        cx,
+                        item,
+                        &format!("{}[{}]", o.p(name), j),
+                        CmdKind::Plain,
+                        Steps::Forbidden,
+                        default_cwd,
+                        env,
+                        res,
+                    ) {
+                        out[i].push(spec);
+                    }
+                }
+            }
+            _ => cx.err("invalid_type", Some(&n.loc), &o.p(name), "expected list of commands"),
+        }
+    }
+    let [before, ok, fail, cleanup] = out;
+    (before, ok, fail, cleanup)
 }

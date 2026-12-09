@@ -1,12 +1,12 @@
 # process-compose 参考依据与 dw 取舍
 
-查阅日：2026-12-03。配套文档：[dw PRD](/Users/zhouyuan/Develop/github/deamon-watch/docs/PRD.md)。本附录用于说明需求来源，不表示 dw 已实现或兼容 PC。
+查阅日：2026-12-03。配套文档：[dw PRD](PRD.md)。本附录用于说明需求来源，不表示 dw 已实现或兼容 PC。
 
-当前需求已更新为 [当前 PRD](/Users/zhouyuan/Develop/github/deamon-watch/docs/PRD.md)（2026-12-04）：首版包括后台脚本接管、前台进程托管和独立于客户端的驻留管理器；管理器正常退出停止前台服务、保留后台服务，客户端退出不影响管理。此前取消业务就绪判断及调整首次接入、平台和强停的要求继续有效。下方历史能力与验收映射保留对应的 [PRD 0.3](/Users/zhouyuan/Develop/github/deamon-watch/docs/archive/PRD-v0.3.md) 口径，不覆盖新的需求决策。
+当前需求已更新为 [当前 PRD](PRD.md)（2026-12-04）：首版包括后台脚本接管、前台进程托管和独立于客户端的驻留管理器；管理器正常退出停止前台服务、保留后台服务，客户端退出不影响管理。此前取消业务就绪判断及调整首次接入、平台和强停的要求继续有效。下方历史能力与验收映射保留对应的 [PRD 0.3](archive/PRD-v0.3.md) 口径，不覆盖新的需求决策。
 
 ## 证据范围
 
-- 发布基线：截至 2026-12-03，[GitHub Releases](https://github.com/F1bonacc1/process-compose/releases) 全部公开记录 73 条（70 条非预发布、3 条预发布），v0.4.2 至 v1.124.0；已逐条阅读并与全部 79 个远程 tag 核对。完整版本索引、六个仅有 tag 的版本及当前风险见 [全版本发布审阅](/Users/zhouyuan/Develop/github/deamon-watch/docs/PC-RELEASE-AUDIT.md)。
+- 发布基线：截至 2026-12-03，[GitHub Releases](https://github.com/F1bonacc1/process-compose/releases) 全部公开记录 73 条（70 条非预发布、3 条预发布），v0.4.2 至 v1.124.0；已逐条阅读并与全部 79 个远程 tag 核对。完整版本索引、六个仅有 tag 的版本及当前风险见 [全版本发布审阅](PC-RELEASE-AUDIT.md)。
 - 本地源码基线：`190d0262d156e3727206cbacce38c03adf409450`（2026-11-18）。覆盖 `src/cmd`、`app`、`types`、`loader`、`health`、`command`、`tui`、`api`、`client`、`scheduler`、`mcp`，以及 `www/docs` 和 `docs/release-notes.md`。
 - 本地源码晚于发布基线。[Unreleased](/Users/zhouyuan/Develop/github/process-compose/docs/release-notes.md:3) 的探针并发启停修复单独看待，不能算作 v1.124.0 已发布内容。下方源码链接指向本地副本的已核对行号，更新副本后可能变化。
 - **下方 dw 取舍是 PRD 0.3 的历史需求建议，不是 PC 功能声明。** P0 为当时首版建议；P1 为后续增强；独立立项表示当时尚未承诺交付。“仅通过脚本管理后台服务”是当时边界，已被 PRD 1.1 的两种管理方式替代。

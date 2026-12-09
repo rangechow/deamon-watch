@@ -13,10 +13,24 @@ pub async fn raw(
     read_only: bool,
     timeout: Duration,
 ) -> Result<(u16, Value), ClientError> {
+    raw_verified(socket, method, path, body, read_only, timeout, None).await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn raw_verified(
+    socket: &std::path::Path,
+    method: &str,
+    path: &str,
+    body: Option<&Value>,
+    read_only: bool,
+    timeout: Duration,
+    peer: Option<crate::platform::PeerIdentity>,
+) -> Result<(u16, Value), ClientError> {
     let stream = tokio::time::timeout(Duration::from_secs(5), tokio::net::UnixStream::connect(socket))
         .await
         .map_err(|_| ClientError::Connect("connect timed out".into()))?
         .map_err(|e| ClientError::Connect(format!("{}: {e}", socket.display())))?;
+    verify_peer(&stream, peer)?;
     let io = hyper_util::rt::TokioIo::new(stream);
     let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
         .await
@@ -56,4 +70,17 @@ pub async fn raw(
         });
     }
     Ok((status, v))
+}
+
+pub(super) fn verify_peer(stream: &tokio::net::UnixStream, expected: Option<crate::platform::PeerIdentity>) -> Result<(), ClientError> {
+    use std::os::fd::AsRawFd;
+    if let Some(expected) = expected {
+        let actual = crate::platform::socket_peer(stream.as_raw_fd()).map_err(|e| ClientError::Connect(format!("cannot authenticate manager socket: {e}")))?;
+        if actual != expected {
+            return Err(ClientError::Connect(
+                "manager socket PID/UID does not match authenticated discovery; refusing to send a request".into(),
+            ));
+        }
+    }
+    Ok(())
 }

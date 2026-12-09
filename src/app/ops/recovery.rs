@@ -7,6 +7,9 @@ use std::collections::BTreeSet;
 // Recovery controls
 
 pub async fn recovery_control(m: &M, verb: &str, targets: &[String]) -> Result<serde_json::Value, (String, String)> {
+    if verb == "retry-cleanup" {
+        return crate::app::svc::retry_cleanup(m, targets).await;
+    }
     let sel = m.lock().cfg.resolve_selection(targets).map_err(|e| ("invalid_request".to_string(), e))?;
     let uids: Vec<(String, String)> = {
         let c = m.lock();
@@ -48,11 +51,14 @@ pub async fn recovery_control(m: &M, verb: &str, targets: &[String]) -> Result<s
                     serde_json::json!({"resumed": uids.iter().map(|(s, _)| s).collect::<Vec<_>>()})
                 }
                 _ => {
+                    let now = now_ms();
                     for (sid, _) in &uids {
                         if let Some(r) = c.state.services.get_mut(sid) {
                             r.budget.epoch += 1;
                             r.budget.used = 0;
                             r.budget.next_allowed_ms = 0;
+                            r.budget.last_reset_source = Some(ResetSource::Explicit);
+                            r.budget.last_reset_ms = Some(now);
                             // pending reservations keep counting
                         }
                     }
@@ -79,6 +85,15 @@ pub async fn release_suppression(m: &M, id: &str, targets: &[String]) -> Result<
         let c = m.lock();
         if !c.state.suppressions.iter().any(|s| s.id == id) {
             return Err(("not_found".into(), format!("no suppression '{id}'")));
+        }
+        if let Some(suppression) = c.state.suppressions.iter().find(|s| s.id == id && s.kind == SuppressionKind::TaskPause)
+            && (suppression.root_operation_id.as_ref().is_some_and(|owner| c.claim_active(owner))
+                || c.state.safety_blocks.iter().any(|b| suppression.targets.contains(&b.service_uid)))
+        {
+            return Err((
+                "conflict".into(),
+                "task is still active or cleanup remains unconfirmed; finish or reverify its cleanup before releasing its pause".into(),
+            ));
         }
     }
     let r = m
@@ -115,6 +130,10 @@ pub async fn reverify(m: &M, targets: &[String]) -> Result<serde_json::Value, (S
     let mut cleared = vec![];
     let mut kept = vec![];
     for b in blocks {
+        if b.kind == BlockKind::DeclaredCleanup {
+            kept.push(b.id.clone());
+            continue;
+        }
         let gone = match &b.executor {
             Some(e) => {
                 let leader_gone = match &e.os_identity {
@@ -156,11 +175,24 @@ pub async fn reverify(m: &M, targets: &[String]) -> Result<serde_json::Value, (S
                 r.instance = None;
             }
         }
+        let releasable: BTreeSet<_> = uids
+            .iter()
+            .filter(|uid| !c.state.safety_blocks.iter().any(|b| &b.service_uid == *uid) && !c.state.pending_cleanups.iter().any(|p| &p.service_uid == *uid))
+            .cloned()
+            .collect();
+        let finished_ops: BTreeSet<_> = c.state.operations.iter().filter(|o| o.is_terminal()).map(|o| o.id.clone()).collect();
+        for suppression in &mut c.state.suppressions {
+            if suppression.kind == SuppressionKind::TaskPause && suppression.root_operation_id.as_ref().is_some_and(|id| finished_ops.contains(id)) {
+                suppression.targets.retain(|uid| !releasable.contains(uid));
+            }
+        }
+        c.state.suppressions.retain(|s| !s.targets.is_empty());
     })
     .await
     .map_err(|e| ("storage_unavailable".to_string(), e))?;
+    let (tools_cleared, tools_kept) = crate::app::lifecycle::reverify_tools(m, &sel).await;
     spawn_reconsider(m.clone());
-    Ok(serde_json::json!({"cleared": cleared, "still_blocked": kept}))
+    Ok(serde_json::json!({"cleared": cleared, "still_blocked": kept, "tools_cleared": tools_cleared, "tools_still_blocked": tools_kept}))
 }
 
 pub fn tool_concurrency_claim(cfg: &ProjectConfig, tool: &str) -> Vec<String> {

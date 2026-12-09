@@ -1,4 +1,4 @@
-use super::command::{CmdKind, decode_command};
+use super::command::{CmdKind, Steps, decode_command};
 use super::diagnostics::Ctx;
 use super::environment::{env_files, env_layer, interpolate};
 use super::fields::Obj;
@@ -39,7 +39,6 @@ pub(super) fn decode_service(
             "checks",
             "recovery",
             "logs",
-            "hooks",
         ],
     )?;
     let mode = match o.str_req(cx, "mode").as_deref() {
@@ -88,10 +87,10 @@ pub(super) fn decode_service(
     {
         let run = fo
             .req(cx, "run")
-            .and_then(|r| decode_command(cx, r, &fo.p("run"), CmdKind::Plain, &cwd, &senv, res));
+            .and_then(|r| decode_command(cx, r, &fo.p("run"), CmdKind::Plain, Steps::Allowed, &cwd, &senv, res));
         let stop = fo
             .get("stop")
-            .and_then(|r| decode_command(cx, r, &fo.p("stop"), CmdKind::Plain, &cwd, &senv, res));
+            .and_then(|r| decode_command(cx, r, &fo.p("stop"), CmdKind::Plain, Steps::Allowed, &cwd, &senv, res));
         let sig = match fo.str_opt(cx, "stop_signal").as_deref() {
             None | Some("TERM") | Some("SIGTERM") => libc::SIGTERM,
             Some("INT") | Some("SIGINT") => libc::SIGINT,
@@ -140,11 +139,18 @@ pub(super) fn decode_service(
                 "reload",
                 "confirmation",
                 "watch_interval",
+                "alive_overrides_command",
             ],
         )
     {
-        let cmd = |cx: &mut Ctx, k: &str| d.get(k).and_then(|r| decode_command(cx, r, &d.p(k), CmdKind::Script, &cwd, &senv, res));
-        let inspect_cmd = cmd(cx, "inspect");
+        // `inspect` locates the instance; it is read-only and must not carry side effects.
+        let inspect_cmd = d
+            .get("inspect")
+            .and_then(|r| decode_command(cx, r, &d.p("inspect"), CmdKind::Script, Steps::Forbidden, &cwd, &senv, res));
+        let cmd = |cx: &mut Ctx, k: &str| {
+            d.get(k)
+                .and_then(|r| decode_command(cx, r, &d.p(k), CmdKind::Script, Steps::Allowed, &cwd, &senv, res))
+        };
         let pid = d.get("pid_file").and_then(|pn| {
             let po = Obj::new(cx, pn, &d.p("pid_file"), &["path", "expect_exe", "missing_means_absent"])?;
             let p = po.str_req(cx, "path")?;
@@ -189,8 +195,16 @@ pub(super) fn decode_service(
                 None
             }
         };
-        let start = d.req(cx, "start").and_then(|_| cmd(cx, "start"));
-        let stop = d.req(cx, "stop").and_then(|_| cmd(cx, "stop"));
+        let start = if management == Management::Managed {
+            d.req(cx, "start").and_then(|_| cmd(cx, "start"))
+        } else {
+            cmd(cx, "start")
+        };
+        let stop = if management == Management::Managed {
+            d.req(cx, "stop").and_then(|_| cmd(cx, "stop"))
+        } else {
+            cmd(cx, "stop")
+        };
         let force_stop = cmd(cx, "force_stop");
         let restart = cmd(cx, "restart");
         let reload = cmd(cx, "reload");
@@ -206,9 +220,25 @@ pub(super) fn decode_service(
             None => (Millis(250), Millis(5000)),
         };
         let watch = d.dur_or(cx, "watch_interval", 2000, true);
-        if let (Some(inspect), Some(start), Some(stop)) = (inspect, start, stop) {
+        // A71: per-service reconciliation of "command failed" vs "instance alive".
+        let alive_overrides_command = match d.str_opt(cx, "alive_overrides_command").as_deref() {
+            None | Some("strict") => crate::config::AliveOverride::Strict,
+            Some("lax") => crate::config::AliveOverride::Lax,
+            Some("error") => crate::config::AliveOverride::Error,
+            Some(x) => {
+                cx.err(
+                    "invalid_value",
+                    d.get("alive_overrides_command").map(|n| &n.loc),
+                    &d.p("alive_overrides_command"),
+                    format!("unknown alive_overrides_command '{x}'"),
+                );
+                crate::config::AliveOverride::Strict
+            }
+        };
+        if let Some(inspect) = inspect {
             daemon = Some(DaemonConfig {
                 inspect,
+                alive_overrides_command,
                 start,
                 stop,
                 force_stop,
@@ -264,6 +294,7 @@ pub(super) fn decode_service(
             _ => match Obj::new(cx, dn, &dpath, &["coupling"]) {
                 Some(dobj) => match dobj.str_opt(cx, "coupling").as_deref() {
                     None | Some("order") => Coupling::Order,
+                    Some("after") => Coupling::After,
                     Some("strong") => Coupling::Strong,
                     Some(other) => {
                         cx.err(
@@ -293,7 +324,7 @@ pub(super) fn decode_service(
         )
     {
         let kind = match (h.get("exec"), h.get("http")) {
-            (Some(e), None) => decode_command(cx, e, &h.p("exec"), CmdKind::Check, &cwd, &senv, res).map(|c| CheckKind::Exec { command: c }),
+            (Some(e), None) => decode_command(cx, e, &h.p("exec"), CmdKind::Check, Steps::Forbidden, &cwd, &senv, res).map(|c| CheckKind::Exec { command: c }),
             (None, Some(hn)) => Obj::new(cx, hn, &h.p("http"), &["url", "expect_status", "body_contains"]).and_then(|ho| {
                 let url = ho.str_req(cx, "url")?;
                 let url = interpolate(&url, &senv).map_err(|e| cx.err("missing_env", None, &ho.p("url"), e)).ok()?;
@@ -384,33 +415,6 @@ pub(super) fn decode_service(
             _ => cx.err("invalid_type", Some(&ln.loc), &o.p("logs"), "expected list"),
         }
     }
-    let mut hooks = Hooks::default();
-    if let Some(hn) = o.get("hooks")
-        && let Some(ho) = Obj::new(cx, hn, &o.p("hooks"), &["prepare", "after_success", "on_failure", "cleanup"])
-    {
-        for k in ["prepare", "after_success", "on_failure", "cleanup"] {
-            let list = match ho.get(k) {
-                None => vec![],
-                Some(n) => match &n.kind {
-                    NodeKind::Seq(v) => v
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(i, x)| decode_command(cx, x, &format!("{}[{i}]", ho.p(k)), CmdKind::Plain, &cwd, &senv, res))
-                        .collect(),
-                    _ => {
-                        cx.err("invalid_type", Some(&n.loc), &ho.p(k), "expected list of commands");
-                        vec![]
-                    }
-                },
-            };
-            match k {
-                "prepare" => hooks.prepare = list,
-                "after_success" => hooks.after_success = list,
-                "on_failure" => hooks.on_failure = list,
-                _ => hooks.cleanup = list,
-            }
-        }
-    }
     let display_name = o.str_opt(cx, "display_name").unwrap_or_else(|| sid.to_string());
     let resource_key = o.str_opt(cx, "resource_key");
     let mode = mode?;
@@ -430,6 +434,5 @@ pub(super) fn decode_service(
         hang_check,
         recovery,
         logs,
-        hooks,
     })
 }

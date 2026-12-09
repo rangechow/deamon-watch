@@ -47,8 +47,12 @@ pub(super) async fn storage_retry(State(ctx): State<Ctx>, ConnectInfo(peer): Con
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ShutdownReq {
+    /// Stable ids and/or `@group` names of background services to stop as well.
     #[serde(default)]
     stop_daemons: Vec<String>,
+    /// Stop every included background service as well. Mutually exclusive with `stop_daemons`.
+    #[serde(default)]
+    all_daemons: bool,
     request_id: Option<String>,
 }
 
@@ -81,7 +85,7 @@ pub(super) async fn shutdown(
         });
         return Ok((StatusCode::ACCEPTED, envelope(&ctx.m, Some(&op), "accepted", vec![])).into_response());
     }
-    let a = lifecycle::begin_exit(&ctx.m, r.stop_daemons, None, r.request_id).await;
+    let a = lifecycle::begin_exit(&ctx.m, r.stop_daemons, r.all_daemons, None, r.request_id).await;
     admission_response(&ctx.m, a)
 }
 

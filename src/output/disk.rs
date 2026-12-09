@@ -80,7 +80,8 @@ pub fn free_bytes(path: &Path) -> Option<u64> {
     if unsafe { libc::statvfs(c.as_ptr(), &mut st) } != 0 {
         return None;
     }
-    Some((st.f_bavail as u64).saturating_mul(st.f_frsize as u64))
+    let bytes = u128::from(st.f_bavail) * u128::from(st.f_frsize);
+    Some(u64::try_from(bytes).unwrap_or(u64::MAX))
 }
 
 /// Handle used by log sources to persist records.

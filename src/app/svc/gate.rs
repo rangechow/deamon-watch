@@ -1,8 +1,10 @@
+use super::request::build_request;
 use crate::app::{Core, M, Manager};
 use crate::config::CommandSpec;
 use crate::exec::{self, FiniteResult, Release, StdioMode};
 use crate::output::StreamKind;
 use crate::protocol::script as sp;
+use crate::protocol::script::ScriptAction;
 use crate::store::model::*;
 use crate::util::{new_id, now_ms};
 use std::collections::BTreeMap;
@@ -60,6 +62,9 @@ pub(super) fn permit_ok(c: &mut Core, op_id: &str, sid: Option<&str>, fence: Opt
     }
     if !allow_cancelled && op_cancelled(c, op_id) {
         return Err("operation cancelled".into());
+    }
+    if !allow_cancelled && c.state.op(op_id).is_some_and(|o| now_ms() >= o.deadline_ms) {
+        return Err("operation deadline reached".into());
     }
     if let (Some(s), Some(f)) = (sid, fence)
         && c.rt(s).epoch != f.epoch
@@ -129,6 +134,15 @@ pub async fn run_gated(
     extra.insert("DW_OPERATION_ID".into(), op_id.into());
     if let Some(s) = sid {
         extra.insert("DW_SERVICE_ID".into(), s.into());
+    }
+    // Operation context for declared actions (PRD F05, SCRIPT-PROTOCOL §2.1). Taken from the
+    // same admission snapshot as the v2 request params below, so both channels always agree.
+    // Deliberately *not* written to the business environment or the business log: only the
+    // declared command's own environment sees it.
+    if let Some(ctx) = operation_context(m, op_id, sid) {
+        extra.insert("DW_OPERATION_SOURCE".into(), ctx.source);
+        extra.insert("DW_ATTEMPT_USED".into(), ctx.used.to_string());
+        extra.insert("DW_ATTEMPT_LIMIT".into(), ctx.limit.to_string());
     }
     let capture = spec.response.is_structured();
     let prepared = match exec::prepare(spec, &extra, StdioMode::Piped) {
@@ -251,6 +265,12 @@ pub async fn run_gated(
     }
     let _ = m.persist(|_| ()).await;
     let token = if allow_cancelled { CancellationToken::new() } else { m.op_token(op_id) };
+    let timeout = if allow_cancelled {
+        timeout
+    } else {
+        let remaining = m.lock().state.op(op_id).map(|o| (o.deadline_ms - now_ms()).max(0) as u64).unwrap_or(0);
+        timeout.min(Duration::from_millis(remaining))
+    };
     let sink = step_log_sink(m, op_id, sid, label);
     let keep = sid.is_some() && matches!(label, "start" | "restart");
     let res = exec::finish_finite(prepared, timeout, capture, sink, token, keep).await;
@@ -329,23 +349,79 @@ pub(super) fn finish_step(c: &mut Core, op_id: &str, step_id: &str, result: Opti
 }
 
 /// Run a list of hook commands (exit-code semantics). Returns first failure.
-pub async fn run_hooks(m: &M, op_id: &str, sid: Option<&str>, label: &str, hooks: &[CommandSpec], allow_cancelled: bool) -> Result<(), String> {
+/// Operation context injected into every declared action (PRD F05, SCRIPT-PROTOCOL §2.1).
+#[derive(Clone, Debug)]
+pub struct OperationContext {
+    pub source: String,
+    pub used: u32,
+    pub limit: u32,
+}
+
+/// Snapshot of "where this operation came from" and "how many attempts it has consumed".
+///
+/// Read once per command from the persisted record, so the environment channel and the v2
+/// `params` channel are guaranteed to carry the same values. Returns `None` only when the
+/// operation is not in the state (a torn-down operation), in which case nothing is injected
+/// and the action must distinguish that case itself rather than assume "manual".
+pub fn operation_context(m: &M, op_id: &str, sid: Option<&str>) -> Option<OperationContext> {
+    let c = m.lock();
+    let op = c.state.op(op_id)?;
+    operation_context_locked(&c, op, sid)
+}
+
+/// The single place the injected values are computed. Both channels (environment and the v2
+/// request `params`) call this with the same snapshot, so they cannot disagree.
+pub fn operation_context_locked(c: &Core, op: &Operation, sid: Option<&str>) -> Option<OperationContext> {
+    let trigger = op.extra.get("trigger").and_then(|v| v.as_str());
+    let source = op.source.injected_token(trigger).to_string();
+    let rec = sid.and_then(|s| c.state.services.get(s));
+    let limit = rec.map(|r| r.budget.limit).unwrap_or(0);
+    // A recovery operation reserves its attempt *before* the first action runs, so report the
+    // count that this attempt means, not the pre-reservation value (PRD F05: "恢复来源时为
+    // 本次预留后的计次"). Every other source reports the durable count unchanged.
+    let mut used = rec.map(|r| r.budget.used).unwrap_or(0);
+    if op.source == Source::Recovery
+        && let (Some(att), Some(rec)) = (&op.attempt_id, rec)
+        && rec.budget.reserved.iter().any(|a| a == att)
+    {
+        used += 1;
+    }
+    Some(OperationContext { source, used, limit })
+}
+
+/// Build the v2 request used for a declared step. `build_request` already fills the same
+/// operation context into `params`, so the step needs no separate assembly.
+fn step_request(m: &M, sid: &str, op_id: &str, step: &str, spec: &CommandSpec) -> sp::Request {
+    let timeout = spec.timeout_or(60_000).dur();
+    let c = m.lock();
+    build_request(m, &c, sid, ScriptAction::Restart, Some(op_id), Some(step), None, timeout, spec.response)
+}
+
+/// Run one command-level step list (exit-code semantics). Returns the first failure.
+///
+/// A75: steps belong to the command that declares them; the caller decides which list
+/// applies (`before`/`after_success`/`after_failure`/`cleanup`).
+pub async fn run_steps(m: &M, op_id: &str, sid: Option<&str>, label: &str, hooks: &[CommandSpec], allow_cancelled: bool) -> Result<(), String> {
     if hooks.is_empty() {
         return Ok(());
     }
     // Each declared hook step is recorded once in the root operation (audit trail and a
     // regression guard for "expanded exactly once").
     if let Some(s) = sid {
-        m.hook_log.lock().unwrap().push(format!("{}:{}:{}", op_id, s, label));
+        m.record_hook(op_id, s, label);
     }
     for (i, h) in hooks.iter().enumerate() {
+        // Hooks receive the operation context through the same two channels as any other
+        // declared action (env + v2 params); structured scripts must not fall back to
+        // parsing the environment.
+        let req = sid.map(|s| step_request(m, s, op_id, &format!("{label}[{i}]"), h));
         let g = run_gated(
             m,
             op_id,
             sid,
             &format!("{label}[{i}]"),
             h,
-            None,
+            req.as_ref(),
             None,
             h.timeout_or(60_000).dur(),
             allow_cancelled,

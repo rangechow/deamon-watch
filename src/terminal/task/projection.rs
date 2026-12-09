@@ -54,4 +54,68 @@ impl TerminalTask {
     pub fn diff(&self, attach: &AttachHandle, base: &ScreenSnapshot) -> Option<ScreenDelta> {
         self.snapshot(attach).delta_from(base)
     }
+
+    /// Advance the sender's baseline to exactly the snapshot represented by its delta.
+    pub fn advance(&self, attach: &AttachHandle, base: &mut ScreenSnapshot) -> Option<ScreenDelta> {
+        let next = self.snapshot(attach);
+        let delta = next.delta_from(base);
+        *base = next;
+        delta
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{LeaseState, Shared};
+    use super::*;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+
+    #[test]
+    fn streamed_delta_baseline_matches_exactly_what_client_received_during_output() {
+        let shared = Shared::for_test("projection", 12, 60, 20);
+        let task = TerminalTask {
+            shared: shared.clone(),
+            pid: None,
+            retain_output: true,
+            master: Mutex::new(None),
+            lease: Mutex::new(LeaseState {
+                holder: None,
+                generation: 0,
+                last_seq: 0,
+            }),
+            terminating: AtomicBool::new(false),
+            last_input_ms: AtomicI64::new(0),
+            escaped: Mutex::new(Default::default()),
+        };
+        let attach = task.attach();
+        let mut server = task.snapshot(&attach);
+        let mut client = server.clone();
+        let done = Arc::new(AtomicBool::new(false));
+        let finished = done.clone();
+        let producer = std::thread::spawn(move || {
+            for i in 0..1500 {
+                shared.feed(format!("line {i}\r\n").as_bytes());
+                std::thread::yield_now();
+            }
+            finished.store(true, Ordering::SeqCst);
+        });
+        loop {
+            if let Some(delta) = task.advance(&attach, &mut server) {
+                assert_eq!(delta.base_revision, client.revision);
+                assert_eq!(delta.revision, server.revision);
+                for (row, cells) in delta.changed {
+                    client.lines[row as usize] = cells;
+                }
+                client.revision = delta.revision;
+                client.cursor = delta.cursor;
+                assert_eq!(client.lines, server.lines);
+                assert_eq!(client.cursor, server.cursor);
+            }
+            if done.load(Ordering::SeqCst) && server.revision == task.snapshot(&attach).revision {
+                break;
+            }
+        }
+        producer.join().unwrap();
+    }
 }

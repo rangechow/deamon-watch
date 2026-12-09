@@ -1,11 +1,11 @@
 # dw 输出与交互终端模块设计
 
-文档版本：0.2  
-日期：2026-12-04  
-状态：模块设计草案，接口与验证约束，不含实现  
-需求基线：[PRD 1.3](/Users/zhouyuan/Develop/github/deamon-watch/docs/PRD.md)  
-总体方案：[技术设计 v0.5](/Users/zhouyuan/Develop/github/deamon-watch/docs/TECHNICAL-DESIGN.md)  
-相关契约：[脚本协议](/Users/zhouyuan/Develop/github/deamon-watch/docs/SCRIPT-PROTOCOL.md)、[API 与客户端](/Users/zhouyuan/Develop/github/deamon-watch/docs/design/07-API-AND-CLIENTS.md)
+文档版本：0.3<br>
+日期：2026-12-08<br>
+状态：模块设计草案，接口与验证约束，不含实现<br>
+需求基线：[PRD 1.6](../PRD.md)<br>
+总体方案：[技术设计 v0.8](../TECHNICAL-DESIGN.md)<br>
+相关契约：[脚本协议](../SCRIPT-PROTOCOL.md)、[API 与客户端](07-API-AND-CLIENTS.md)
 
 本模块让业务输出和工具终端在无人连接时继续工作，并将有限历史、当前屏幕和明确的丢失信息交付给客户端。进程执行结果、输出排空和业务实际状态是独立事实；读取故障不能推导服务死亡，关闭视图也不能关闭输出来源。
 
@@ -26,7 +26,7 @@
 
 Rust 中优先用拥有状态的任务/线程和有界消息连接资源所有者；共享只读页可用不可变引用，不把全部输出放入跨 await 的全局互斥锁。会阻塞的 PTY IO 归专用适配单元；所有任务由 supervisor 登记，失联会转成明确故障，不能无记录 detach。
 
-连接和工具创建前预留额度；处理完成消息所需额度随活动对象保留。生命周期归约与任务暂停仍属于 [协调模块](/Users/zhouyuan/Develop/github/deamon-watch/docs/design/01-COORDINATION-AND-RECOVERY.md)，输出模块只能报告事实。
+连接和工具创建前预留额度；处理完成消息所需额度随活动对象保留。生命周期归约与任务暂停仍属于 [协调模块](01-COORDINATION-AND-RECOVERY.md)，输出模块只能报告事实。
 
 ## 2. 来源与输出记录
 
@@ -93,6 +93,8 @@ UTF-8 跨读取保留不完整字符；非法字节以可见方式标注。长�
 
 普通日志读取与可选落盘通过有界队列连接。慢磁盘导致的输出丢失有 Gap 和独立存储错误；控制状态文件写入失败按状态模块处理，二者不互相冒充。后台文件来源沿用业务已配置的日志和轮转方式，不要求 dw 修改业务文件。
 
+管理器自身诊断日志是独立的第六类来源，不属于业务日志。它在部署根下由管理器与交接 helper 追加写入，是唯一随运行时长增长的自身诊断输出，因此必须自身有界：单文件容量、保留份数与总字节由部署配置给出，缺省有界；超限时按固定策略轮转或截断尾部并写入含时间、原因与被丢弃范围的标记行。轮转只由写入侧在容量检查时触发，客户端查询、重开界面、反复重连与服务启停都不触发截断，其他客户端已保留的内存历史不受影响。客户端读到轮转标记时按轮转处理，不显示为连接故障或管理器故障，也不伪造连续性。路径不可写、磁盘满或 rename 失败时保留现有文件、标注轮转未完成并按有界退避重试，管理入口与服务控制不受影响。
+
 ## 5. 前端会话与工具任务
 
 FrontendSession 保存 session_id、creator_principal、project/run、固定访问模式、选择上下文、created_at、last_user_activity 和截止时间。恢复验证对象归属与有效期，当前连接能力与原会话能力取交集；只读恢复旧控制会话不能取得输入权。
@@ -111,7 +113,7 @@ ToolTask 保存自己的 task_id、声明工具、执行身份、明确目标/�
 
 以上客户端退出/断线规则以 manager 仍运行作为前提。`dw start` 成功后不依赖启动它的终端；`dw run` 则持续占用实际前台宿主，手动关闭该终端、终止外部监督进程或销毁容器可能结束 manager，不能把它解释成普通前端断线。正常管理器退出停止前台业务并保留 daemon；宿主销毁和不可处理信号不在正常退出保证内。
 
-TUI 工具焦点内的 Ctrl-C/Ctrl-D 只经输入租约发给工具 PTY，既不表示退出前端，也不表示停止 manager。`dw run` 的真实控制终端向 manager 发送的 Ctrl-C/SIGINT 则属于管理器退出信号，按 [生命周期模块](/Users/zhouyuan/Develop/github/deamon-watch/docs/design/04-MANAGER-LIFECYCLE.md) 处理。UI 的返回列表、结束前端、结束工具和管理器退出必须分别呈现。
+TUI 工具焦点内的 Ctrl-C/Ctrl-D 只经输入租约发给工具 PTY，既不表示退出前端，也不表示停止 manager。`dw run` 的真实控制终端向 manager 发送的 Ctrl-C/SIGINT 则属于管理器退出信号，按 [生命周期模块](04-MANAGER-LIFECYCLE.md) 处理。UI 的返回列表、结束前端、结束工具和管理器退出必须分别呈现。
 
 配置应用保持 manager 原有启动方式。foreground 的受控 exec 在清理旧工具后开始新逻辑 run，即使 OS PID 不变，也使全部旧前端、输出游标、输入租约和屏幕订阅失效；客户端按新 run 重连，不复活原 PTY。detached 的有限交接同样不保留这些内存会话。工具清理未完成时不能进入替换阶段。
 
@@ -188,7 +190,7 @@ SourceReader/TerminalOwner 异常由 supervisor 报告；来源降级不停止�
 
 ToolExecutor 的进程退出、TerminalOwner 的读端结束、PtyWriter 的撤销屏障、必要子进程清理和有限输出排空分别确认。只有 coordinator 汇总必要事实后，才能解除工具的冲突/暂停来源；一个 end 帧或关闭 PTY master 不足以证明全部清理。
 
-已验证移交的 daemon 不归有限启动脚本输出生命周期，管道解除契约见 [脚本协议 §9](/Users/zhouyuan/Develop/github/deamon-watch/docs/SCRIPT-PROTOCOL.md)。本模块不能为了获取 EOF 杀死已移交业务。失败退出时，manager/API 仍按总体退出流程保持可连接。
+已验证移交的 daemon 不归有限启动脚本输出生命周期，管道解除契约见 [脚本协议 §9](../SCRIPT-PROTOCOL.md)。本模块不能为了获取 EOF 杀死已移交业务。失败退出时，manager/API 仍按总体退出流程保持可连接。
 
 ## 10. 验证与参考
 
@@ -196,6 +198,7 @@ ToolExecutor 的进程退出、TerminalOwner 的读端结束、PtyWriter 的撤�
 |---|---|---|
 | 历史量超过单批、实时同时写入、页淘汰、多个慢订阅 | 连续范围有序不重漏，缺口先于后续记录；关闭一订阅不影响其他订阅 | F08，A13、A30、A46 |
 | 创建延迟、rename/truncate、多次轮转、长行及 UTF-8 分片 | 来源状态明确、末尾输出有界处理、缺失可见 | F08，A29、A31、A45 |
+| 管理器诊断日志超过容量上限，注入 rename 失败、磁盘满与并发写入 | 占用有界、轮转标记可见、不显示为断流；管理继续且状态写入不受影响 | F08，A70 |
 | 全部客户端离开后大量 PTY 输出，主/备用屏和中文 resize | 工具不因无读取界面卡住，屏幕模型在声明负载内有效 | F09，A14、A32、A46 |
 | 原始流丢失与仅增量丢失分别注入 | 前者失步不伪报完整屏，后者可安全重同步 | F08/F09，A13、A32 |
 | 部分输入后断线/撤销，竞争输入、旧租约帧、readonly resize | 无重放、无隐式抢占，屏障前不转移输入权 | F09/F12，A14、A33、A36、A53 |

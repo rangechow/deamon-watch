@@ -1,0 +1,216 @@
+use super::*;
+use crate::terminal::{TermClientFrame, TermFrame};
+use crate::tui::background::Msg;
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use serde_json::Value;
+use serde_json::json;
+use std::collections::BTreeMap;
+fn key(c: KeyCode) -> KeyEvent {
+    KeyEvent::new(c, KeyModifiers::NONE)
+}
+fn session() -> Value {
+    json!({"session_id":"fs-test","context":null,"last_activity_ms":10,"idle_deadline_ms":9999999999999i64,"max_deadline_ms":9999999999999i64})
+}
+fn state(ids: &[&str]) -> Value {
+    json!({"items":ids.iter().map(|id|json!({"service_id":id,"included":true,"management":"managed","capabilities":["start","stop","restart"],"observed_liveness":"alive"})).collect::<Vec<_>>()})
+}
+fn ui() -> (Ui, tokio::sync::mpsc::UnboundedSender<Cmd>, tokio::sync::mpsc::UnboundedReceiver<Cmd>) {
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut ui = Ui::new(Some("p".into()), false, session());
+    ui.apply(Msg::Snapshot(state(&["b", "a"])), &tx);
+    (ui, tx, rx)
+}
+#[test]
+fn detach_and_explicit_session_end_are_distinct() {
+    let (mut u, tx, mut rx) = ui();
+    assert_eq!(u.on_key(key(KeyCode::Char('q')), &tx), Some(0));
+    assert!(rx.try_recv().is_err());
+    assert_eq!(u.on_key(key(KeyCode::Char('Q')), &tx), None);
+    assert_eq!(u.focus, Focus::Confirm);
+    assert_eq!(u.on_key(key(KeyCode::Char('y')), &tx), Some(10));
+    assert!(rx.try_recv().is_err());
+}
+#[test]
+fn server_context_restores_selection_and_keeps_identity_through_reordering() {
+    let (mut u, tx, _) = ui();
+    u.selected = Some("a".into());
+    u.marked.insert("b".into());
+    u.log_source_idx = 2;
+    let mut s = session();
+    s["context"] = u.context();
+    let mut resumed = Ui::new(None, false, s);
+    resumed.restore_context();
+    resumed.apply(Msg::Snapshot(state(&["b", "a"])), &tx);
+    assert_eq!(resumed.selected.as_deref(), Some("a"));
+    assert_eq!(resumed.log_source_idx, 2);
+    resumed.apply(Msg::Snapshot(state(&["a", "b"])), &tx);
+    assert_eq!(resumed.selected.as_deref(), Some("a"));
+    resumed.apply(Msg::Snapshot(state(&["b"])), &tx);
+    assert!(resumed.selected.is_none());
+    resumed.apply(Msg::Snapshot(state(&["b"])), &tx);
+    assert!(resumed.selected.is_none(), "refresh must not silently select a neighbour");
+}
+#[test]
+fn tool_menus_select_the_chosen_tool_and_task() {
+    let (mut u, tx, mut rx) = ui();
+    u.config = json!({"tools":{"alpha":{},"beta":{}}});
+    u.on_key(key(KeyCode::Char('t')), &tx);
+    u.on_key(key(KeyCode::Down), &tx);
+    u.on_key(key(KeyCode::Enter), &tx);
+    assert!(matches!(rx.try_recv().unwrap(),Cmd::Plan { action,.. } if action=="tool:beta"));
+    u.snap["running_tools"] =
+        json!([{"task_id":"one","tool":"alpha","status":{"state":"running"}},{"task_id":"two","tool":"beta","status":{"state":"running"}}]);
+    u.on_key(key(KeyCode::Char('T')), &tx);
+    u.on_key(key(KeyCode::Down), &tx);
+    u.on_key(key(KeyCode::Enter), &tx);
+    assert!(matches!(rx.try_recv().unwrap(),Cmd::Attach { task_id,.. } if task_id=="two"));
+    u.focus = Focus::List;
+    u.on_key(key(KeyCode::Char('E')), &tx);
+    u.on_key(key(KeyCode::Down), &tx);
+    u.on_key(key(KeyCode::Enter), &tx);
+    u.on_key(key(KeyCode::Char('y')), &tx);
+    assert!(matches!(rx.try_recv().unwrap(),Cmd::Submit { action,.. } if action=="end-tool:two"));
+}
+#[test]
+fn maintenance_form_freezes_targets_and_passes_declared_parameters() {
+    let (mut u, tx, mut rx) = ui();
+    u.config = json!({"actions":{"maintain":{"targets_from":"runtime","params":{"count":{"ty":"integer","required":true}}}}});
+    u.marked.extend(["a".into(), "b".into()]);
+    u.on_key(key(KeyCode::Char('a')), &tx);
+    u.on_key(key(KeyCode::Enter), &tx);
+    assert_eq!(u.form.as_ref().unwrap().fields[0].value, "b,a");
+    u.apply(Msg::Snapshot(state(&["a", "b"])), &tx);
+    u.on_key(key(KeyCode::Enter), &tx);
+    u.on_key(key(KeyCode::Char('x')), &tx);
+    u.on_key(key(KeyCode::Enter), &tx);
+    assert!(rx.try_recv().is_err(), "invalid integer must not submit");
+    u.on_key(key(KeyCode::Backspace), &tx);
+    u.on_key(key(KeyCode::Char('2')), &tx);
+    u.on_key(key(KeyCode::Enter), &tx);
+    match rx.try_recv().unwrap() {
+        Cmd::Plan { action, targets, params } => {
+            assert_eq!(action, "task:maintain");
+            assert_eq!(targets, ["b", "a"]);
+            assert_eq!(params["count"], "2");
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+}
+#[test]
+fn confirmation_uses_expanded_preview_targets_even_after_selection_changes() {
+    let (mut u, tx, mut rx) = ui();
+    u.apply(
+        Msg::Plan {
+            action: "task:maintain".into(),
+            targets: vec!["@all".into()],
+            params: BTreeMap::new(),
+            plan: json!({"plan_id":"p1","targets":[{"service_id":"b"},{"service_id":"a"}]}),
+        },
+        &tx,
+    );
+    u.selected = Some("new".into());
+    u.marked.clear();
+    u.on_key(key(KeyCode::Char('y')), &tx);
+    assert!(matches!(rx.try_recv().unwrap(),Cmd::Submit { targets,plan_id,.. } if targets==["b","a"] && plan_id.as_deref()==Some("p1")));
+}
+#[test]
+fn unavailable_actions_and_read_only_tools_do_not_send_commands() {
+    let (mut u, tx, mut rx) = ui();
+    u.on_key(key(KeyCode::Char('L')), &tx);
+    assert!(rx.try_recv().is_err());
+    assert!(u.notices.back().unwrap().1.contains("not configured"));
+    u.read_only = true;
+    u.config = json!({"tools":{"shell":{}}});
+    u.on_key(key(KeyCode::Char('t')), &tx);
+    u.on_key(key(KeyCode::Enter), &tx);
+    assert!(rx.try_recv().is_err());
+    assert!(u.notices.back().unwrap().1.contains("read-only"));
+}
+#[test]
+fn terminal_mismatch_requests_resync_and_lease_sets_actual_initial_size() {
+    let (mut u, tx, mut rx) = ui();
+    u.size = (132, 45);
+    u.term_generation = 7;
+    let delta = crate::terminal::ScreenDelta {
+        task_id: "tool".into(),
+        base_revision: 4,
+        revision: 5,
+        cols: 80,
+        rows: 24,
+        cursor: (0, 0),
+        cursor_visible: true,
+        alternate: false,
+        changed: vec![],
+    };
+    u.apply(
+        Msg::Term {
+            generation: 7,
+            frame: TermFrame::Delta { delta },
+        },
+        &tx,
+    );
+    assert!(matches!(rx.try_recv().unwrap(), Cmd::TermSend(TermClientFrame::Resync)));
+    u.apply(
+        Msg::Term {
+            generation: 7,
+            frame: TermFrame::Lease {
+                granted: true,
+                owner: Some("fs-test".into()),
+                generation: 1,
+            },
+        },
+        &tx,
+    );
+    assert!(matches!(rx.try_recv().unwrap(), Cmd::TermSend(TermClientFrame::Resize { cols: 130, rows: 40 })));
+}
+#[test]
+fn tool_focus_keeps_control_keys_out_of_service_actions() {
+    let (mut u, tx, mut rx) = ui();
+    u.focus = Focus::Tool;
+    u.term_lease = true;
+    u.on_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL), &tx);
+    assert!(matches!(rx.try_recv().unwrap(),Cmd::TermSend(TermClientFrame::Input { data_b64,.. }) if crate::terminal::decode_b64(&data_b64).unwrap()==[3]));
+    u.on_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL), &tx);
+    u.on_key(key(KeyCode::Esc), &tx);
+    assert!(matches!(rx.try_recv().unwrap(), Cmd::Detach));
+    assert_eq!(u.focus, Focus::List);
+}
+
+#[test]
+fn filtering_and_sorting_do_not_silently_replace_selected_or_marked_targets() {
+    let (mut u, tx, _) = ui();
+    u.selected = Some("b".into());
+    u.marked.extend(["b".into(), "a".into()]);
+    u.on_key(key(KeyCode::Char('S')), &tx);
+    assert_eq!(u.selected.as_deref(), Some("b"));
+    assert_eq!(u.targets(), ["b", "a"], "display sorting must not reorder the configured target list");
+    u.snap["groups"] = json!({"one":{"members":["a"]}});
+    u.service_query = "@one".into();
+    u.filter_selection();
+    assert!(u.selected.is_none());
+    assert_eq!(u.services().len(), 1);
+    assert_eq!(u.services()[0]["service_id"], "a");
+    assert_eq!(u.targets(), ["b", "a"], "filtering preserves only already explicit marks");
+}
+
+#[test]
+fn terminal_result_arriving_before_first_draw_is_visible_on_the_first_frame() {
+    use ratatui::{Terminal, backend::TestBackend};
+    for outcome in ["success", "failed"] {
+        let (mut u, tx, _) = ui();
+        u.apply(
+            Msg::Operation(json!({
+                "operation_id":"instant-task", "action":"task:instant", "source":"manual", "phase":"terminal", "outcome":outcome,
+                "targets":[{"service_id":"b"}], "items":[{"service_id":"b", "phase":"terminal", "outcome":outcome}]
+            })),
+            &tx,
+        );
+        let mut terminal = Terminal::new(TestBackend::new(132, 36)).unwrap();
+        terminal.draw(|frame| u.draw(frame)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let text: String = buffer.content.iter().map(|c| c.symbol()).collect();
+        assert!(text.contains("instant-task"), "{text}");
+        assert!(text.contains(outcome), "{text}");
+        assert!(!text.contains("no active operations"), "{text}");
+    }
+}

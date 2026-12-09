@@ -4,6 +4,7 @@
 //! point, wait until a task arrived there, submit competing requests and then let it go.
 
 use dw::app::hooks::Hooks;
+mod common;
 use dw::app::lifecycle::{self, BootOpts};
 use dw::app::{M, ServeOutcome, ops};
 use dw::store::model::LaunchMode;
@@ -18,6 +19,7 @@ struct Harness {
     m: M,
     rt: tokio::runtime::Runtime,
     _serve: tokio::task::JoinHandle<()>,
+    _serial: common::SerialGuard,
 }
 
 fn fg_cfg(extra: &str) -> String {
@@ -41,6 +43,7 @@ services:
 
 impl Harness {
     fn new(cfg_text: &str) -> Harness {
+        let serial = common::serial();
         // the gate runner must be the real binary even though we are a test harness
         let _ = dw::exec::GATE_EXE.set(PathBuf::from(env!("CARGO_BIN_EXE_dw")));
         let root = tempfile::tempdir().unwrap();
@@ -74,6 +77,7 @@ impl Harness {
             m,
             rt,
             _serve: serve,
+            _serial: serial,
         }
     }
 
@@ -139,12 +143,33 @@ impl Harness {
 
 impl Drop for Harness {
     fn drop(&mut self) {
-        self.m.request_shutdown(ServeOutcome::Exit(0));
-        let _ = self
-            .rt
-            .block_on(async { tokio::time::timeout(Duration::from_secs(20), self.m.shutdown.cancelled()).await });
-        // NOTE: the manager runs in this process, so `discovery.pid` is our own pid; never
-        // signal it. Remaining business children are killed through the exit flow above.
+        let m = self.m.clone();
+        let stopped = self.rt.block_on(async {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                lifecycle::begin_exit(&m, vec![], false, None, None).await;
+                m.shutdown.cancelled().await;
+            })
+            .await
+            .is_ok()
+        });
+        if !stopped {
+            // Some tests deliberately restrict admission or storage. Abort after
+            // bounded cleanup of only the verified leaders of our own test children.
+            let leaders = {
+                let c = self.m.lock();
+                c.state
+                    .services
+                    .values()
+                    .filter_map(|r| r.instance.as_ref().map(|i| (i.pid, i.os_identity.clone())))
+                    .collect::<Vec<_>>()
+            };
+            for (pid, birth) in leaders {
+                let _ = dw::platform::signal_verified(pid, &birth, libc::SIGKILL);
+            }
+            self.m.request_shutdown(ServeOutcome::Exit(0));
+        }
+        // shutdown cancellation precedes API teardown and releasing the domain lease.
+        let _ = self.rt.block_on(async { tokio::time::timeout(Duration::from_secs(5), &mut self._serve).await });
     }
 }
 
@@ -339,29 +364,54 @@ fn one_claim_per_target() {
     assert!(hooks.wait_arrived(dw::app::hooks::GATE_RELEASE_A, 1, Duration::from_secs(20)));
     // a second, non-preempting mutation of the same target is refused while the first holds it
     let r = h.submit(dw::store::model::Action::Start, &["a"], dw::store::model::Source::Manual);
-    assert!(
-        matches!(r, ops::Admission::Rejected { ref code, .. } if code == "conflict" || code == "conflict"),
-        "{r:?}"
-    );
+    assert!(matches!(r, ops::Admission::Rejected { ref code, .. } if code == "conflict"), "{r:?}");
     hooks.release(dw::app::hooks::GATE_RELEASE_A);
     h.wait_idle();
     assert!(h.ops().iter().any(|o| o.id == first && o.phase == dw::store::model::Phase::Terminal));
 }
 
+/// A client that already knows the socket may stop a target before startup
+/// publishes discovery. A delayed first-inclusion request must respect that intent.
+#[test]
+fn initial_start_cannot_override_an_already_accepted_manual_stop() {
+    let h = Harness::new(&fg_cfg(""));
+    h.wait_alive("b");
+    h.wait_idle();
+    accepted(h.stop(&["b"]));
+    h.wait_idle();
+    let response = h.submit(dw::store::model::Action::Start, &["b"], dw::store::model::Source::Initial);
+    assert!(
+        matches!(response, ops::Admission::Rejected { ref code, .. } if code == "superseded"),
+        "{response:?}"
+    );
+    h.wait_idle();
+    assert!(!h.alive("b"));
+    let state = h.m.lock();
+    assert_eq!(state.state.services["b"].desired, dw::store::model::Desired::Stopped);
+    assert_eq!(state.state.services["b"].budget.used, 0);
+}
+
 fn hooky_cfg() -> String {
-    // hooks write a marker file so the test can also see the real command ran
+    // A75: steps live on the command they belong to, not on the service. `start` and `stop`
+    // each declare their own set, and `restart` declares none -- so a restart runs neither.
     r#"
 schema_version: 1
 project_id: c
 services:
   a:
     mode: foreground
-    foreground: {run: {argv: [/bin/sleep, "3600"]}, stop_timeout: 2s}
-    hooks:
-      prepare: [{argv: [/bin/sh, -c, "echo prepare >> hooks.log"]}]
-      after_success: [{argv: [/bin/sh, -c, "echo after >> hooks.log"]}]
-      on_failure: [{argv: [/bin/sh, -c, "echo failure >> hooks.log"]}]
-      cleanup: [{argv: [/bin/sh, -c, "echo cleanup >> hooks.log"]}]
+    foreground:
+      run:
+        argv: [/bin/sleep, "3600"]
+        before: [{argv: [/bin/sh, -c, "echo start-before >> hooks.log"]}]
+        after_success: [{argv: [/bin/sh, -c, "echo start-after >> hooks.log"]}]
+        cleanup: [{argv: [/bin/sh, -c, "echo start-cleanup >> hooks.log"]}]
+      stop:
+        argv: [/bin/sh, -c, "kill $(cat a.pid) 2>/dev/null"]
+        before: [{argv: [/bin/sh, -c, "echo stop-before >> hooks.log"]}]
+        after_success: [{argv: [/bin/sh, -c, "echo stop-after >> hooks.log"]}]
+        cleanup: [{argv: [/bin/sh, -c, "echo stop-cleanup >> hooks.log"]}]
+      stop_timeout: 2s
 "#
     .to_string()
 }
@@ -374,8 +424,8 @@ fn hook_counts(e: &Path) -> Vec<String> {
         .collect()
 }
 
-/// Restart expands the root-operation hooks exactly once per target, around both phases
-/// (TECHNICAL-DESIGN §5.2: each declared step of a root operation runs once).
+/// A75: a restart that has no dedicated `restart` command runs the stop phase's command steps
+/// and then the start phase's command steps -- each exactly once, and never mixed.
 #[test]
 fn restart_runs_outer_hooks_once() {
     let h = Harness::new(&hooky_cfg());
@@ -385,23 +435,19 @@ fn restart_runs_outer_hooks_once() {
     let before = hook_counts(h._work.path()).len();
     let op = accepted(h.submit(dw::store::model::Action::Restart, &["a"], dw::store::model::Source::Manual));
     h.wait_idle();
-    for label in ["prepare", "after_success"] {
-        assert_eq!(
-            h.m.hook_expansions(&op, "a", label),
-            1,
-            "{label} must expand once for a restart, not once per phase"
-        );
-    }
-    assert_eq!(h.m.hook_expansions(&op, "a", "cleanup"), 1);
-    assert_eq!(h.m.hook_expansions(&op, "a", "on_failure"), 0, "a successful restart has no failure hook");
+    // Each phase expands its own command's steps exactly once.
+    assert_eq!(h.m.hook_expansions(&op, "a", "before"), 2, "stop.before + start.before");
+    assert_eq!(h.m.hook_expansions(&op, "a", "after_success"), 2, "stop.after + start.after");
+    assert_eq!(h.m.hook_expansions(&op, "a", "cleanup"), 2, "stop.cleanup + start.cleanup");
+    assert_eq!(h.m.hook_expansions(&op, "a", "after_failure"), 0, "a successful restart has no failure steps");
     let lines = hook_counts(h._work.path()).split_off(before);
-    assert_eq!(lines.iter().filter(|l| *l == "prepare").count(), 1, "{lines:?}");
-    assert_eq!(lines.iter().filter(|l| *l == "cleanup").count(), 1, "{lines:?}");
-    assert_eq!(lines.len(), 3, "prepare+after_success+cleanup, once each: {lines:?}");
+    assert_eq!(lines.iter().filter(|l| *l == "stop-before").count(), 1, "{lines:?}");
+    assert_eq!(lines.iter().filter(|l| *l == "start-before").count(), 1, "{lines:?}");
+    assert_eq!(lines.len(), 6, "three stop steps + three start steps, once each: {lines:?}");
     assert!(h.alive("a"));
 }
 
-/// A plain stop runs each hook once as well (baseline for the restart comparison).
+/// A plain stop runs only the stop command's steps.
 #[test]
 fn stop_runs_outer_hooks_once() {
     let h = Harness::new(&hooky_cfg());
@@ -410,15 +456,16 @@ fn stop_runs_outer_hooks_once() {
     let before = hook_counts(h._work.path()).len();
     let op = accepted(h.submit(dw::store::model::Action::Stop, &["a"], dw::store::model::Source::Manual));
     h.wait_idle();
-    assert_eq!(h.m.hook_expansions(&op, "a", "prepare"), 1);
+    assert_eq!(h.m.hook_expansions(&op, "a", "before"), 1);
     assert_eq!(h.m.hook_expansions(&op, "a", "after_success"), 1);
     assert_eq!(h.m.hook_expansions(&op, "a", "cleanup"), 1);
-    assert_eq!(hook_counts(h._work.path()).split_off(before).len(), 3);
+    let lines = hook_counts(h._work.path()).split_off(before);
+    assert_eq!(lines, vec!["stop-before", "stop-after", "stop-cleanup"], "stop runs only its own steps");
     assert!(!h.alive("a"));
 }
 
-/// A failing `prepare` short-circuits the action, but `on_failure` and `cleanup` still run
-/// exactly once (design: cleanup result is recorded separately, the original error is kept).
+/// A failing `before` short-circuits the command, but `cleanup` still runs exactly once and the
+/// original error is preserved (A75: cleanup result is separate and never masks the failure).
 #[test]
 fn failing_prepare_keeps_cleanup_and_original_error() {
     let cfg = r#"
@@ -427,14 +474,16 @@ project_id: c
 services:
   a:
     mode: foreground
-    foreground: {run: {argv: [/bin/sleep, "3600"]}, stop_timeout: 2s}
-    hooks:
-      prepare: [{argv: [/bin/sh, -c, "exit 7"]}]
-      on_failure: [{argv: [/bin/sh, -c, "echo failure >> hooks.log"]}]
-      cleanup: [{argv: [/bin/sh, -c, "echo cleanup >> hooks.log"]}]
+    foreground:
+      run:
+        argv: [/bin/sleep, "3600"]
+        before: [{argv: [/bin/sh, -c, "exit 7"]}]
+        after_failure: [{argv: [/bin/sh, -c, "echo failure >> hooks.log"]}]
+        cleanup: [{argv: [/bin/sh, -c, "echo cleanup >> hooks.log"]}]
+      stop_timeout: 2s
 "#;
     let h = Harness::new(cfg);
-    // the initial start also fails in prepare, so nothing runs
+    // the initial start also fails in `before`, so the command never runs
     let t = std::time::Instant::now();
     while t.elapsed() < Duration::from_secs(20) {
         if h.m.lock().state.operations.iter().any(|o| o.is_terminal()) {
@@ -443,13 +492,12 @@ services:
         std::thread::sleep(Duration::from_millis(50));
     }
     h.wait_idle();
-    assert!(!h.alive("a"), "the start must not run when prepare fails");
+    assert!(!h.alive("a"), "the start must not run when a before step fails");
     let op = h.ops().last().cloned().unwrap();
     let it = &op.items[0];
     assert_eq!(it.outcome, Some(dw::store::model::Outcome::Failed));
-    assert!(it.message.as_deref().unwrap_or("").contains("prepare"), "{it:?}");
-    assert_eq!(h.m.hook_expansions(&op.id, "a", "prepare"), 1);
-    assert_eq!(h.m.hook_expansions(&op.id, "a", "on_failure"), 1, "failure handling still runs");
+    assert_eq!(h.m.hook_expansions(&op.id, "a", "before"), 1);
+    assert_eq!(h.m.hook_expansions(&op.id, "a", "after_failure"), 1, "failure handling still runs");
     assert_eq!(h.m.hook_expansions(&op.id, "a", "cleanup"), 1, "cleanup still runs");
     let lines = hook_counts(h._work.path());
     assert!(lines.iter().any(|l| l == "failure"), "{lines:?}");
@@ -587,4 +635,200 @@ fn completion_budget_is_reserved_and_released() {
     }
     let r = h.submit(dw::store::model::Action::Start, &["b"], dw::store::model::Source::Manual);
     assert!(matches!(r, ops::Admission::Rejected { ref code, .. } if code == "capacity_exceeded"), "{r:?}");
+}
+
+fn queried_operation(h: &Harness, id: &str) -> Value {
+    h.rt.block_on(async {
+        dw::client::raw(
+            &h.m.ident.read_socket,
+            "GET",
+            &format!("/v1/operations/{id}?wait_ms=5"),
+            None,
+            true,
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap()
+        .1
+    })
+}
+
+#[test]
+fn final_result_waits_for_commit_ack_and_storage_failure_is_not_success() {
+    use dw::store::model::{Outcome, Phase};
+    let h = Harness::new(&fg_cfg(""));
+    h.wait_alive("a");
+    h.wait_alive("b");
+    h.wait_idle();
+    for fail in [false, true] {
+        let id = if fail { "result-failed-commit" } else { "result-pending-commit" };
+        {
+            let mut c = h.m.lock();
+            let mut op = c.state.operations[0].clone();
+            op.id = id.into();
+            op.phase = Phase::Executing;
+            op.outcome = None;
+            op.ended_ms = None;
+            op.attempt_id = None;
+            op.steps.clear();
+            for item in &mut op.items {
+                item.outcome = Some(Outcome::Success);
+                item.cleanup = None;
+            }
+            c.state.operations.push(op);
+        }
+        let failure = h.root.path().join("projects/c/.fail-commits");
+        if fail {
+            std::fs::write(&failure, "").unwrap();
+        }
+        let hooks = h.hooks();
+        hooks.arm(dw::app::hooks::COMMIT);
+        let m = h.m.clone();
+        let op_id = id.to_string();
+        let handle = h.rt.spawn(async move {
+            ops::finalize(&m, &op_id, None, None).await;
+        });
+        assert!(hooks.wait_arrived(dw::app::hooks::COMMIT, 1, Duration::from_secs(5)));
+        let pending = queried_operation(&h, id);
+        assert_eq!(pending["outcome"], "in_progress", "{pending}");
+        assert_ne!(pending["items"][0]["phase"], "terminal");
+        assert!(pending["items"][0]["outcome"].is_null());
+        assert!(pending["items"][0]["ended_ms"].is_null());
+        assert!(!h.m.lock().state.op(id).unwrap().is_terminal());
+        hooks.release(dw::app::hooks::COMMIT);
+        h.rt.block_on(handle).unwrap();
+        let finished = queried_operation(&h, id);
+        assert_eq!(finished["items"][0]["phase"], "terminal");
+        assert_eq!(finished["outcome"], if fail { "unknown" } else { "success" });
+        if fail {
+            assert!(finished["items"][0]["error"].as_str().unwrap().contains("could not be durably saved"));
+            std::fs::remove_file(failure).unwrap();
+            h.rt.block_on(h.m.storage_retry()).unwrap();
+        }
+    }
+}
+
+#[test]
+fn exit_success_is_hidden_until_receipt_publication_and_receipt_failure_stays_connected() {
+    let h = Harness::new(&fg_cfg(""));
+    h.wait_alive("a");
+    h.wait_alive("b");
+    h.wait_idle();
+    let hooks = h.hooks();
+    hooks.arm("exit_result_before_receipt");
+    let id = accepted(h.rt.block_on(lifecycle::begin_exit(&h.m, vec![], false, None, None)));
+    assert!(hooks.wait_arrived("exit_result_before_receipt", 1, Duration::from_secs(10)));
+    let pending = queried_operation(&h, &id);
+    assert_eq!(pending["outcome"], "in_progress", "{pending}");
+    assert!(pending["items"][0]["outcome"].is_null());
+    assert!(!h.m.lock().state.op(&id).unwrap().is_terminal());
+    let receipt = h.root.path().join("receipts").join(format!("exit-{}.json", h.m.ident.manager_run_id));
+    std::fs::create_dir(&receipt).unwrap(); // rename(file, directory) fails deterministically.
+    hooks.release("exit_result_before_receipt");
+    h.wait_idle();
+    let failed = queried_operation(&h, &id);
+    assert_eq!(failed["outcome"], "failed", "{failed}");
+    assert!(!h.m.shutdown.is_cancelled());
+    assert!(h.m.lock().exiting.is_none());
+    assert!(
+        h.m.lock()
+            .state
+            .runs
+            .iter()
+            .find(|r| r.run_id == h.m.ident.manager_run_id)
+            .unwrap()
+            .ended_ms
+            .is_none()
+    );
+    std::fs::remove_dir(receipt).unwrap();
+}
+
+#[test]
+fn later_commit_ack_does_not_skip_the_next_writer_revision() {
+    let h = Harness::new(&fg_cfg(""));
+    h.wait_alive("a");
+    h.wait_idle();
+    let sequence = h.m.lock().mutation_seq + 1;
+    let point = format!("commit_ack:{sequence}");
+    let hooks = h.hooks();
+    hooks.arm(&point);
+    let first = h.m.clone();
+    let delayed = h.rt.spawn(async move { first.persist(|c| c.state.id_seq += 1).await });
+    assert!(hooks.wait_arrived(&point, 1, Duration::from_secs(5)));
+    // The writer committed the first snapshot, but its async waiter has not consumed the ACK.
+    h.rt.block_on(h.m.persist(|c| c.state.id_seq += 1)).unwrap();
+    assert_eq!(h.m.lock().commits_in_flight, 1);
+    let third = h.rt.block_on(h.m.persist(|c| c.state.id_seq += 1));
+    hooks.release(&point);
+    h.rt.block_on(delayed).unwrap().unwrap();
+    assert!(third.is_ok(), "out-of-order ACKs must not make a valid queued revision stale: {third:?}");
+    assert_eq!(h.m.lock().commits_in_flight, 0);
+    assert!(h.m.is_restricted().is_none());
+}
+
+#[test]
+fn abandoned_commit_waiter_does_not_prevent_storage_recovery() {
+    let h = Harness::new(&fg_cfg(""));
+    h.wait_alive("a");
+    h.wait_idle();
+    let hooks = h.hooks();
+    hooks.arm(dw::app::hooks::COMMIT);
+    let manager = h.m.clone();
+    let waiter = h.rt.spawn(async move { manager.persist(|c| c.state.id_seq += 1).await });
+    assert!(hooks.wait_arrived(dw::app::hooks::COMMIT, 1, Duration::from_secs(5)));
+    waiter.abort();
+    let _ = h.rt.block_on(waiter);
+    hooks.release(dw::app::hooks::COMMIT);
+    h.rt.block_on(async {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while h.m.lock().commits_in_flight != 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+    });
+    let failure = h.m.ident.state_dir.join(".fail-commits");
+    std::fs::write(&failure, "fail").unwrap();
+    assert!(h.rt.block_on(h.m.persist(|_| ())).is_err());
+    std::fs::remove_file(failure).unwrap();
+    assert!(h.rt.block_on(h.m.storage_retry()).is_ok());
+    assert!(h.m.is_restricted().is_none());
+    assert_eq!(h.m.lock().commits_in_flight, 0);
+}
+
+#[test]
+fn storage_retry_waits_for_an_older_successful_ack_after_a_rejection() {
+    let h = Harness::new(&fg_cfg(""));
+    h.wait_alive("a");
+    h.wait_idle();
+    let (sequence, revision) = {
+        let c = h.m.lock();
+        (c.mutation_seq + 1, c.state_revision)
+    };
+    let point = format!("commit_ack:{sequence}");
+    let hooks = h.hooks();
+    hooks.arm(&point);
+    let manager = h.m.clone();
+    let older = h.rt.spawn(async move { manager.persist(|c| c.state.id_seq += 1).await });
+    assert!(hooks.wait_arrived(&point, 1, Duration::from_secs(5)));
+    let until = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let disk: Value = serde_json::from_slice(&std::fs::read(h.m.ident.state_dir.join("state.json")).unwrap()).unwrap();
+        if disk["revision"].as_str().unwrap().parse::<u64>().unwrap() > revision {
+            break;
+        }
+        assert!(std::time::Instant::now() < until);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let failure = h.m.ident.state_dir.join(".fail-commits");
+    std::fs::write(&failure, "fail").unwrap();
+    assert!(h.rt.block_on(h.m.persist(|_| ())).is_err());
+    std::fs::remove_file(failure).unwrap();
+    assert!(h.rt.block_on(h.m.storage_retry()).unwrap_err().contains("previous commit acknowledgements"));
+    hooks.release(&point);
+    h.rt.block_on(older).unwrap().unwrap();
+    assert!(h.rt.block_on(h.m.storage_retry()).is_ok());
+    assert!(h.m.is_restricted().is_none());
+    assert!(h.rt.block_on(h.m.persist(|_| ())).is_ok());
 }
