@@ -68,6 +68,24 @@ fn resolve_exit_scope(cfg: &crate::config::ProjectConfig, requested: &[String], 
 
 /// Begin a normal manager exit (optionally as part of a config apply).
 pub async fn begin_exit(m: &M, stop_daemons: Vec<String>, all_daemons: bool, apply: Option<serde_json::Value>, request_id: Option<String>) -> Admission {
+    try_begin_exit(m, stop_daemons, all_daemons, apply, request_id)
+        .await
+        .unwrap_or_else(|()| Admission::Rejected {
+            code: "conflict".into(),
+            message: "configuration is changing; retry shutdown after reload".into(),
+            blocking_operation: None,
+        })
+}
+
+/// Keep configuration races distinct from other admission failures: a received signal
+/// must survive a reload, while ordinary API requests still return an explicit conflict.
+pub(super) async fn try_begin_exit(
+    m: &M,
+    stop_daemons: Vec<String>,
+    all_daemons: bool,
+    apply: Option<serde_json::Value>,
+    request_id: Option<String>,
+) -> Result<Admission, ()> {
     let cfg = m.cfg();
     // Resolve the requested scope *here*, once, before anything is committed: the request may
     // name stable ids, `@group` names or ask for every included background service. A bad
@@ -75,26 +93,26 @@ pub async fn begin_exit(m: &M, stop_daemons: Vec<String>, all_daemons: bool, app
     let requested = match resolve_exit_scope(&cfg, &stop_daemons, all_daemons) {
         Ok(v) => v,
         Err((code, message)) => {
-            return Admission::Rejected {
+            return Ok(Admission::Rejected {
                 code,
                 message,
                 blocking_operation: None,
-            };
+            });
         }
     };
     for d in &requested {
         if !cfg.services.contains_key(d) {
-            return Admission::Rejected {
+            return Ok(Admission::Rejected {
                 code: "invalid_request".into(),
                 message: format!("unknown service '{d}'"),
                 blocking_operation: None,
-            };
+            });
         }
     }
     let (targets, keep, stop_list) = {
         let c = m.lock();
         if let Some(e) = &c.exiting {
-            return Admission::Existing { operation_id: e.clone() };
+            return Ok(Admission::Existing { operation_id: e.clone() });
         }
         let mut t = vec![];
         let mut keep = vec![];
@@ -119,11 +137,11 @@ pub async fn begin_exit(m: &M, stop_daemons: Vec<String>, all_daemons: bool, app
         for d in &requested {
             let ok = cfg.services.get(d).map(|s| s.mode == Mode::Daemon).unwrap_or(false) && c.state.services.get(d).map(|r| r.included).unwrap_or(false);
             if !ok {
-                return Admission::Rejected {
+                return Ok(Admission::Rejected {
                     code: "invalid_request".into(),
                     message: format!("'{d}' is not an included background service"),
                     blocking_operation: None,
-                };
+                });
             }
         }
         (t, keep, stop_list)
@@ -143,6 +161,9 @@ pub async fn begin_exit(m: &M, stop_daemons: Vec<String>, all_daemons: bool, app
     // fence + exiting flag before persistence
     let op_id_hint = {
         let mut c = m.lock();
+        if c.reloading || !Arc::ptr_eq(&cfg, &c.cfg) {
+            return Err(());
+        }
         crate::app::svc::bump_fence(&mut c, &targets);
         c.exiting = Some("pending".into());
         String::new()
@@ -166,7 +187,7 @@ pub async fn begin_exit(m: &M, stop_daemons: Vec<String>, all_daemons: bool, app
             m.lock().exiting = None;
         }
     }
-    r
+    Ok(r)
 }
 
 pub async fn run_exit(m: &M, op: &Operation) {

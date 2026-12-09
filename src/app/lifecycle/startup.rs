@@ -1,6 +1,6 @@
 use super::deployment::{DeploymentRecord, Discovery, Paths, ensure_deployment, read_discovery};
 use super::reconcile::{complete_handoff, reconcile};
-use super::shutdown::begin_exit;
+use super::signals::spawn_signal_handler;
 use crate::app::ops::{Internal, admit};
 use crate::app::{BUILD_VERSION, Core, M, Manager, ManagerIdent, ServeOutcome, observe};
 use crate::config::{self, LoadOptions};
@@ -244,6 +244,7 @@ async fn serve_inner(opts: BootOpts, paths: Paths, dep: DeploymentRecord) -> Res
         started_ms: now_ms(),
     };
     let core = Core {
+        reloading: false,
         bootstrapping: true,
         mutation_seq: 0,
         commits_in_flight: 0,
@@ -368,35 +369,6 @@ async fn serve_inner(opts: BootOpts, paths: Paths, dep: DeploymentRecord) -> Res
         drop(domain);
     }
     Ok(outcome)
-}
-
-fn spawn_signal_handler(m: &M) {
-    let m = m.clone();
-    tokio::spawn(async move {
-        use tokio::signal::unix::{SignalKind, signal};
-        let mut term = signal(SignalKind::terminate()).expect("sigterm");
-        let mut int = signal(SignalKind::interrupt()).expect("sigint");
-        let mut hup = signal(SignalKind::hangup()).expect("sighup");
-        loop {
-            let name = tokio::select! {
-                _ = term.recv() => "SIGTERM",
-                _ = int.recv() => "SIGINT",
-                _ = hup.recv() => "SIGHUP",
-            };
-            let exiting = m.lock().exiting.clone();
-            if let Some(op) = exiting {
-                m.event("signal", &format!("{name}: exit {op} already in progress"));
-                continue;
-            }
-            m.event("signal", &format!("{name}: starting normal manager exit"));
-            if m.is_restricted().is_some() && m.lock().state.services.is_empty() {
-                m.request_shutdown(ServeOutcome::Exit(0));
-                return;
-            }
-            let r = begin_exit(&m, vec![], false, None, None).await;
-            m.event("signal", &format!("exit request: {r:?}"));
-        }
-    });
 }
 
 /// Automatic retry of failed state commits with exponential backoff (1s … 30s).

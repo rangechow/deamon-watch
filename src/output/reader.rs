@@ -136,9 +136,13 @@ pub fn spawn_file_tailer(src: Arc<LogSource>, path: PathBuf, max_line_bytes: usi
             }
             if let Some(o) = cur.as_mut() {
                 let gen_s = generation.to_string();
-                // Drain to EOF.
+                // Drain to EOF, but let reload stop a tailer even when a busy writer
+                // continuously appends faster than this reader can reach the end.
                 let mut read_err = false;
                 loop {
+                    if cancel.is_cancelled() {
+                        break;
+                    }
                     match o.file.read(&mut buf).await {
                         Ok(0) => break,
                         Ok(n) => {

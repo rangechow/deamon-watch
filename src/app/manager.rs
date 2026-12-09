@@ -46,6 +46,7 @@ pub enum ServeOutcome {
 
 pub struct Manager {
     pub core: Mutex<Core>,
+    pub watchers: Mutex<Option<super::observe::Watchers>>,
     writer: std::sync::mpsc::Sender<CommitRequest>,
     /// Writer FIFO revision, independent of the order async waiters observe their ACKs.
     next_commit_revision: std::sync::atomic::AtomicU64,
@@ -111,6 +112,7 @@ impl Manager {
         let (view_tx, _) = watch::channel(0);
         Arc::new(Manager {
             core: Mutex::new(core),
+            watchers: Mutex::new(None),
             writer,
             next_commit_revision: std::sync::atomic::AtomicU64::new(revision),
             ident,
@@ -256,6 +258,9 @@ impl Manager {
     pub async fn storage_retry(self: &Arc<Self>) -> Result<u64, String> {
         let rx = {
             let mut c = self.lock();
+            if c.reloading {
+                return Err("configuration reload is still settling; retry storage afterwards".into());
+            }
             match &c.restricted {
                 None => return Ok(c.state_revision),
                 Some(r) if r.starts_with(RESTRICT_LOAD) => return Err(format!("state could not be loaded at startup ({r}); stop the manager and use 'dw state check/restore/reinit'")),

@@ -159,7 +159,7 @@ limits:
   max_parallel_starts: 8   # 缺省不限制；只作用于启动方向，停止与强停不排队
 ```
 
-名额在同一批调度内计算，超出的目标在获得名额后才执行；它不改变依赖与阶段的语义，只限制并发度。改这个值需要 `dw config apply`。
+名额在同一批调度内计算，超出的目标在获得名额后才执行；它不改变依赖与阶段的语义，只限制并发度。改这个值可用 `dw config reload` 热加载，下次操作使用新值；也可用 `dw config apply` 重启管理器应用。
 
 ### 已经由脚本启动到后台的程序
 
@@ -349,12 +349,22 @@ dw task run cleartsm -s @database,@cache --yes --wait
 ```sh
 dw config validate -f dw.yaml
 dw config show-effective -f dw.yaml
-dw config apply -f dw.yaml --wait
+dw config reload -f dw.yaml --wait
 dw config show-effective
 dw status
 ```
 
-`apply` 会列出影响范围，交互确认后重启管理器，并保留原来的后台或前台运行方式。前台服务在交接时会中断，后台服务继续运行。脚本可加 `--yes` 确认。应用成功表示新管理器已加载候选配置，仍可用 `dw wait` 验证期望运行的服务。新增服务需要执行 `dw service include -s <新服务ID> --wait` 才会纳入管理。
+`reload` 会预览并确认候选配置，在当前管理器内持久化后生效。管理器 PID、run ID、正在运行的服务实例和前端会话都保留，人工停服、暂停和已用恢复预算也不会清空。它始终等待持久化完成，`--wait` 可显式保留，`--wait-timeout` 默认 `300s`。脚本中使用 `dw config reload -f dw.yaml --yes --wait`。
+
+启停、维护操作或工具尚未结束时，热加载会拒绝并提示稍后重试。切换期间会等待旧检查完成，并暂时拒绝新的执行请求；客户端超时不会取消后台切换，可用 `dw config show-effective` 核对结果。
+
+命令、参数、工作目录和环境的变化用于后续命令执行，已经启动的业务进程不会因此重启或改变环境；需要立即更新业务进程时，另行执行 `dw service restart` 或服务声明的 `dw service reload`。后者调用业务 reload 命令，不会读取 `dw.yaml`。新增服务仍需执行 `dw service include -s <新服务ID> --wait` 才会纳入管理。
+
+热加载会拒绝移除仍已纳入、仍有实例记录或存在安全限制／待清理步骤的服务，也拒绝改变这些服务的 `mode`。应先按旧配置停止服务（daemon 也需要停止）、解除管理并解决遗留清理，或改用 `config apply`。已解除管理且无实例及遗留责任的服务允许移除或改模式。
+
+项目 ID、项目根目录、`frontend_sessions` 和 `access` 不能热改。权限变更需要重启以重新授权已有流式连接。以下 `limits` 项在启动时固定，修改后需使用 `config apply`：`log_history_bytes`、`log_history_records`、`max_line_bytes`、`max_operations_in_flight`、`max_sessions`、`check_concurrency`、`max_state_bytes`、`manager_log_bytes`、`manager_log_keep`。其他额度可热加载。切换项目仍需显式退出后启动，不能通过 apply 偷换项目。非法配置、预览后文件变化或旧配置版本变化均不会被静默应用。
+
+TUI 会在配置版本变化后刷新服务、维护命令和工具声明，保留当前会话。需要重启管理器应用时，仍使用 `dw config apply -f dw.yaml --wait`。`apply` 会列出影响范围，交互确认后重启管理器，并保留原来的后台或前台运行方式。前台服务在交接时会中断，后台服务继续运行；脚本可加 `--yes`。应用成功表示新管理器已加载候选配置，仍可用 `dw wait` 验证期望运行的服务。修改磁盘文件不会自动生效，`SIGHUP` 保持正常退出语义。
 
 ## 遇到问题时
 

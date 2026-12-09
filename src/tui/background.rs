@@ -72,8 +72,10 @@ pub(super) enum Cmd {
 pub(super) async fn background(client: Client, tx: mpsc::Sender<Msg>, mut rx: tokio::sync::mpsc::UnboundedReceiver<Cmd>, session: String) {
     let (c, out, sid) = (client.clone(), tx.clone(), session.clone());
     tokio::spawn(async move {
+        let mut config_revision = None;
         match c.get("/v1/config").await {
             Ok(v) => {
+                config_revision = v["config_revision"].as_str().map(str::to_owned);
                 let _ = out.send(Msg::Config(v["config"].clone()));
             }
             Err(e) => {
@@ -85,6 +87,25 @@ pub(super) async fn background(client: Client, tx: mpsc::Sender<Msg>, mut rx: to
             match c.get(&format!("/v1/services?after_view_revision={rev}&wait_ms=1000")).await {
                 Ok(v) => {
                     rev = v["view_revision"].as_str().and_then(|s| s.parse().ok()).unwrap_or(rev);
+                    // A hot reload retains the run and frontend session. Refresh declarations
+                    // only when the published configuration changes (or the first read failed).
+                    if config_revision.is_none()
+                        || v["config_revision"]
+                            .as_str()
+                            .is_some_and(|revision| Some(revision) != config_revision.as_deref())
+                    {
+                        match c.get("/v1/config").await {
+                            Ok(config) => {
+                                config_revision = config["config_revision"].as_str().map(str::to_owned);
+                                if out.send(Msg::Config(config["config"].clone())).is_err() {
+                                    return;
+                                }
+                            }
+                            Err(e) => {
+                                let _ = out.send(Msg::Notice(format!("cannot refresh declared commands: {e}")));
+                            }
+                        }
+                    }
                     if out.send(Msg::Snapshot(v)).is_err() {
                         return;
                     }

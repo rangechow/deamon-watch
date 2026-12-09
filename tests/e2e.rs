@@ -1112,6 +1112,119 @@ fn detached_config_apply_keeps_daemon_and_new_run() {
 }
 
 #[test]
+fn config_reload_cli_keeps_manager_and_service_processes() {
+    let e = Env::new();
+    let original = fg_config("");
+    let cfg = e.write("c.yaml", &original);
+    let (code, out, err) = e.dw(&["start", "-f", cfg.to_str().unwrap()]);
+    assert_eq!(code, 0, "{out}{err}");
+    e.wait_for("startup settled", |e| {
+        e.svc("b")["observed_liveness"] == "alive" && e.svc("a")["operation"].is_null() && e.svc("b")["operation"].is_null()
+    });
+    let before = e.json(&["status"]);
+    let manager = e.json(&["instances", "list"])["managers"][0].clone();
+    let a = e.svc("a");
+    let b = e.svc("b");
+    e.write("c.yaml", &original.replace("max_attempts: 2", "max_attempts: 5"));
+
+    // Non-interactive reload requires explicit confirmation and must leave the old config.
+    let (code, out, err) = e.dw(&["config", "reload", "-f", cfg.to_str().unwrap()]);
+    assert_eq!(code, 2, "{out}{err}");
+    assert!(err.contains("confirmation required"), "{err}");
+    assert_eq!(e.svc("a")["recovery"]["limit"], 2);
+
+    let (code, out, err) = e.dw(&["config", "reload", "-f", cfg.to_str().unwrap(), "--yes", "--wait"]);
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(out.contains("config reloaded"), "{out}");
+    assert!(err.contains("config reload preview"), "{err}");
+    assert_eq!(e.json(&["status"])["manager_run_id"], before["manager_run_id"]);
+    assert_eq!(e.json(&["instances", "list"])["managers"][0]["pid"], manager["pid"]);
+    assert_eq!(e.svc("a")["instance"], a["instance"]);
+    assert_eq!(e.svc("b")["instance"], b["instance"]);
+    assert_eq!(e.svc("a")["recovery"]["limit"], 5);
+    let applied = e.json(&["config", "show-effective"]);
+    assert_eq!(applied["config"]["services"]["a"]["recovery"]["max_attempts"], 5);
+
+    e.write("c.yaml", "schema_version: 1\nservices: [broken\n");
+    let (code, out, err) = e.dw(&["config", "reload", "-f", cfg.to_str().unwrap(), "--yes"]);
+    assert_eq!(code, 2, "{out}{err}");
+    assert!(!err.is_empty());
+    assert_eq!(e.json(&["config", "show-effective"])["candidate_digest"], applied["candidate_digest"]);
+    assert_eq!(e.svc("a")["instance"], a["instance"]);
+}
+
+#[test]
+fn config_reload_cli_timeout_reports_pending_result_and_keeps_running() {
+    let e = Env::new();
+    let checking = e.work.path().join("checking");
+    let release = e.work.path().join("release");
+    let check = e.write(
+        "check.py",
+        "import json, os, pathlib, sys, time\nr=json.load(open(os.environ['DW_REQUEST_FILE']))\npathlib.Path(sys.argv[1]).touch()\nwhile not pathlib.Path(sys.argv[2]).exists(): time.sleep(0.01)\nprint(json.dumps({'ret_code':0,'message':'released','pid':r['expected_instance']['pid']}))\n",
+    );
+    let original = format!(
+        "schema_version: 1\nproject_id: reload-timeout\nservices:\n  a:\n    mode: foreground\n    foreground: {{run: {{argv: [/bin/sleep, '3600']}}, stop_timeout: 1s}}\n    recovery: {{on_hang: observe, max_attempts: 2}}\n    checks:\n      hang:\n        exec: {{argv: [/usr/bin/python3, '{}', '{}', '{}'], response: dw-script-v2}}\n        interval: 100ms\n        timeout: 10s\n",
+        check.display(),
+        checking.display(),
+        release.display(),
+    );
+    let cfg = e.write("c.yaml", &original);
+    let (code, out, err) = e.dw(&["start", "-f", cfg.to_str().unwrap()]);
+    assert_eq!(code, 0, "{out}{err}");
+    e.wait_for("active hang check", |e| checking.exists() && e.svc("a")["operation"].is_null());
+    let instance = e.svc("a")["instance"].clone();
+    e.write("c.yaml", &original.replace("max_attempts: 2", "max_attempts: 5"));
+    let (code, out, err) = e.dw(&["config", "reload", "-f", cfg.to_str().unwrap(), "--yes", "--wait-timeout", "100ms"]);
+    // Release the checker even if the CLI returned the wrong exit code, so teardown
+    // and the next test do not inherit a still-draining configuration transaction.
+    e.write("release", "continue");
+    assert_eq!(code, 4, "{out}{err}");
+    assert!(out.is_empty(), "{out}");
+    assert!(err.contains("config reload not confirmed") && err.contains("config show-effective"), "{err}");
+    e.wait_for("reload completed after caller timeout", |e| e.svc("a")["recovery"]["limit"] == 5);
+    assert_eq!(e.svc("a")["instance"], instance);
+}
+
+#[test]
+fn config_reload_adds_replaces_and_removes_running_hang_checks() {
+    let e = Env::new();
+    let check = e.write(
+        "check.py",
+        "import json, os, sys\nr=json.load(open(os.environ['DW_REQUEST_FILE']))\nprint(json.dumps({'ret_code':int(sys.argv[1]),'message':sys.argv[2],'pid':r['expected_instance']['pid']}))\n",
+    );
+    let original = "schema_version: 1\nproject_id: hotchecks\nservices:\n  a:\n    mode: foreground\n    foreground: {run: {argv: [/bin/sleep, '3600']}, stop_timeout: 1s}\n    recovery: {on_hang: observe}\n";
+    let cfg = e.write("c.yaml", original);
+    let (code, out, err) = e.dw(&["start", "-f", cfg.to_str().unwrap()]);
+    assert_eq!(code, 0, "{out}{err}");
+    e.wait_for("service ready", |e| {
+        e.svc("a")["observed_liveness"] == "alive" && e.svc("a")["operation"].is_null()
+    });
+    let instance = e.svc("a")["instance"].clone();
+    for (ret_code, reason, status) in [(0, "hot-pass", "pass"), (1, "hot-fail", "fail")] {
+        let changed = format!(
+            "{original}    checks:\n      hang:\n        exec: {{argv: [/usr/bin/python3, '{}', '{ret_code}', {reason}], response: dw-script-v2}}\n        interval: 100ms\n        timeout: 1s\n        failure_threshold: 1\n        success_threshold: 1\n",
+            check.display(),
+        );
+        e.write("c.yaml", &changed);
+        let (code, out, err) = e.dw(&["config", "reload", "-f", cfg.to_str().unwrap(), "--yes", "--wait"]);
+        assert_eq!(code, 0, "{out}{err}");
+        e.wait_for(reason, |e| {
+            let service = e.svc("a");
+            service["hang"]["status"] == status && service["hang"]["last_reason"].as_str().is_some_and(|message| message.ends_with(reason))
+        });
+        assert_eq!(e.svc("a")["instance"], instance);
+    }
+    e.write("c.yaml", original);
+    let (code, out, err) = e.dw(&["config", "reload", "-f", cfg.to_str().unwrap(), "--yes", "--wait"]);
+    assert_eq!(code, 0, "{out}{err}");
+    // An old worker must not republish its verdict after the check has been removed.
+    std::thread::sleep(Duration::from_millis(350));
+    let service = e.svc("a");
+    assert!(service["hang"].is_null() || service["hang"]["status"] == "not_configured", "{service}");
+    assert_eq!(service["instance"], instance);
+}
+
+#[test]
 fn hang_check_triggers_restart_when_enabled() {
     let e = Env::new();
     let st = e.work.path().join("st");

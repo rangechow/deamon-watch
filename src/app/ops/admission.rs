@@ -98,8 +98,10 @@ pub async fn submit(m: &M, req: SubmitReq, source: Source) -> Admission {
     {
         return reject("stale_run", format!("manager run changed (now {})", m.ident.manager_run_id));
     }
+    let config_revision;
     let targets = {
         let c = m.lock();
+        config_revision = c.candidate.config_revision.clone();
         if let Some(e) = &req.expected_config_revision
             && e != &c.candidate.config_revision
         {
@@ -202,7 +204,7 @@ pub async fn submit(m: &M, req: SubmitReq, source: Source) -> Admission {
         targets,
         attempt: false,
         params: req.params.clone(),
-        extra: serde_json::Value::Null,
+        extra: serde_json::json!({"admission_config_revision": config_revision}),
     };
     admit(m, int, req.request_id, req.origin_session_id, req.timeout_ms).await
 }
@@ -213,6 +215,23 @@ pub async fn admit(m: &M, mut int: Internal, request_id: Option<String>, session
     let before_state;
     {
         let mut c = m.lock();
+        if c.reloading {
+            return reject("conflict", "configuration reload in progress; retry afterwards");
+        }
+        for key in ["admission_config_revision", "recovery_config_revision"] {
+            if let Some(revision) = int.extra[key].as_str()
+                && revision != c.candidate.config_revision
+            {
+                return reject("stale_plan", "configuration changed before admission; retry with the current configuration");
+            }
+        }
+        if let Some(extra) = int.extra.as_object_mut() {
+            extra.remove("admission_config_revision");
+            extra.remove("recovery_config_revision");
+            if extra.is_empty() {
+                int.extra = serde_json::Value::Null;
+            }
+        }
         if int.source == Source::Initial {
             // A raw client may know the socket before discovery is published. Any
             // already accepted manual choice supersedes the startup default.

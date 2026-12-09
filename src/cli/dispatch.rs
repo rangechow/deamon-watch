@@ -3,6 +3,7 @@ use super::diagnostics::cmd_diag;
 use super::entry::dur;
 use super::logs::cmd_logs;
 use super::manager::{cmd_apply, cmd_shutdown};
+use super::reload::cmd_reload;
 use super::render::{Out, render_op_env, render_services};
 use super::request::{connect, simple_get, submit_op, wait_op};
 use super::sessions::cmd_session;
@@ -384,6 +385,13 @@ pub(super) async fn dispatch(cmd: Cmd) -> i32 {
             wait_timeout,
             c,
         }) => cmd_apply(files, yes, wait, &wait_timeout, &c).await,
+        Cmd::Config(ConfigCmd::Reload {
+            files,
+            yes,
+            wait: _,
+            wait_timeout,
+            c,
+        }) => cmd_reload(files, yes, &wait_timeout, &c).await,
         _ => 2,
     }
 }

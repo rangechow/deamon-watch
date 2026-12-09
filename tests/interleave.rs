@@ -832,3 +832,323 @@ fn storage_retry_waits_for_an_older_successful_ack_after_a_rejection() {
     assert!(h.m.is_restricted().is_none());
     assert!(h.rt.block_on(h.m.persist(|_| ())).is_ok());
 }
+
+fn reload_file(h: &Harness, text: &str) -> PathBuf {
+    let path = h._work.path().join("reload.yaml");
+    std::fs::write(&path, text).unwrap();
+    path
+}
+
+fn reload_candidate(h: &Harness, text: &str) -> (PathBuf, dw::config::FrozenCandidate, String) {
+    let path = reload_file(h, text);
+    let (candidate, preview) = lifecycle::preview_reload(&h.m, std::slice::from_ref(&path)).unwrap();
+    let revision = preview["current_config_revision"].as_str().unwrap().to_string();
+    (path, candidate, revision)
+}
+
+#[test]
+fn config_reload_preserves_control_state_and_defers_new_services() {
+    let h = Harness::new(&fg_cfg(""));
+    h.wait_alive("a");
+    h.wait_alive("b");
+    h.wait_idle();
+    accepted(h.stop(&["b"]));
+    h.wait_idle();
+    h.rt.block_on(h.m.persist(|c| {
+        let budget = &mut c.state.services.get_mut("a").unwrap().budget;
+        budget.used = 1;
+        budget.epoch = 7;
+        budget.next_allowed_ms = dw::util::now_ms() + 60_000;
+    }))
+    .unwrap();
+    let before = h.m.lock().state.clone();
+    let a_pid = h.pid("a");
+    let changed = format!(
+        "{}  c:\n    mode: foreground\n    foreground: {{run: {{argv: [/bin/sleep, \"3600\"]}}}}\n",
+        fg_cfg("").replace("max_attempts: 2", "max_attempts: 5").replace("\"3600\"", "\"3601\"")
+    );
+    let (path, candidate, revision) = reload_candidate(&h, &changed);
+    h.rt.block_on(lifecycle::submit_reload(&h.m, &[path], &candidate.candidate_digest, &revision))
+        .unwrap();
+    let c = h.m.lock();
+    assert_eq!(c.candidate.candidate_digest, candidate.candidate_digest);
+    assert_eq!(c.state.runs, before.runs, "reload must retain the same logical run");
+    assert_eq!(c.state.services["a"].instance, before.services["a"].instance);
+    assert_eq!(c.state.services["a"].uid, before.services["a"].uid);
+    let mut expected_budget = before.services["a"].budget.clone();
+    expected_budget.limit = 5;
+    assert_eq!(
+        c.state.services["a"].budget, expected_budget,
+        "reload must not replenish attempts or remove backoff"
+    );
+    assert_eq!(c.state.services["b"].desired, dw::store::model::Desired::Stopped);
+    assert_eq!(c.state.services["b"].intent_revision, before.services["b"].intent_revision);
+    assert!(c.state.services["b"].instance.is_none());
+    assert!(c.cfg.services.contains_key("c"));
+    assert!(!c.state.services.get("c").is_some_and(|service| service.included));
+    assert_eq!(c.cfg.services["a"].foreground.as_ref().unwrap().run.argv[1], "3601");
+    assert_eq!(c.state.current_config.as_ref().unwrap().candidate_digest, candidate.candidate_digest);
+    drop(c);
+    assert_eq!(h.pid("a"), a_pid);
+    assert!(!h.alive("b"));
+}
+
+#[test]
+fn config_reload_rejects_stale_candidates_and_restart_only_changes() {
+    let h = Harness::new(&fg_cfg(""));
+    h.wait_alive("a");
+    h.wait_idle();
+    let original = h.m.lock().candidate.clone();
+    let (path, first, revision) = reload_candidate(&h, &fg_cfg("").replace("max_attempts: 2", "max_attempts: 5"));
+    reload_file(&h, &fg_cfg("").replace("max_attempts: 2", "max_attempts: 6"));
+    let error =
+        h.rt.block_on(lifecycle::submit_reload(&h.m, std::slice::from_ref(&path), &first.candidate_digest, &revision))
+            .unwrap_err();
+    assert_eq!(error.0, "stale_plan", "{error:?}");
+    assert_eq!(h.m.lock().candidate.candidate_digest, original.candidate_digest);
+    let (next, _) = lifecycle::preview_reload(&h.m, std::slice::from_ref(&path)).unwrap();
+    h.rt.block_on(lifecycle::submit_reload(&h.m, std::slice::from_ref(&path), &next.candidate_digest, &revision))
+        .unwrap();
+    let error =
+        h.rt.block_on(lifecycle::submit_reload(&h.m, &[path], &next.candidate_digest, &revision))
+            .unwrap_err();
+    assert_eq!(error.0, "stale_plan", "{error:?}");
+
+    let changed_limits = fg_cfg("limits: {max_state_bytes: 134217728}").replace("max_attempts: 2", "max_attempts: 6");
+    let path = reload_file(&h, &changed_limits);
+    let error = lifecycle::preview_reload(&h.m, &[path]).unwrap_err();
+    assert_eq!(error.0, "unsupported", "{error:?}");
+    assert!(error.1.contains("apply"), "{error:?}");
+    assert_eq!(h.m.lock().candidate.candidate_digest, next.candidate_digest);
+    let deleted = "schema_version: 1\nproject_id: c\nservices:\n  a:\n    mode: foreground\n    foreground: {run: {argv: [/bin/sleep, '3600']}}\n";
+    let path = reload_file(&h, deleted);
+    assert!(
+        lifecycle::preview_reload(&h.m, &[path]).is_err(),
+        "an included service must not silently disappear"
+    );
+    assert!(h.m.lock().state.services["b"].included);
+    assert_eq!(h.m.lock().candidate.candidate_digest, next.candidate_digest);
+}
+
+#[test]
+fn config_reload_refuses_an_active_service_operation() {
+    let h = Harness::new(&fg_cfg(""));
+    h.wait_alive("a");
+    h.wait_idle();
+    let (path, candidate, revision) = reload_candidate(&h, &fg_cfg("").replace("max_attempts: 2", "max_attempts: 5"));
+    let hooks = h.hooks();
+    hooks.arm(dw::app::hooks::GATE_RELEASE_A);
+    accepted(h.submit(dw::store::model::Action::Restart, &["a"], dw::store::model::Source::Manual));
+    let arrived = hooks.wait_arrived(dw::app::hooks::GATE_RELEASE_A, 1, Duration::from_secs(10));
+    let result = h.rt.block_on(async {
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            lifecycle::submit_reload(&h.m, &[path], &candidate.candidate_digest, &revision),
+        )
+        .await
+    });
+    hooks.release(dw::app::hooks::GATE_RELEASE_A);
+    assert!(arrived);
+    let error = result.expect("busy reload should reject promptly").unwrap_err();
+    assert!(matches!(error.0.as_str(), "busy" | "conflict"), "{error:?}");
+    assert_eq!(h.m.lock().candidate.config_revision, revision);
+    h.wait_idle();
+}
+
+#[test]
+fn config_reload_is_commit_gated_and_survives_caller_cancellation() {
+    let h = Harness::new(&fg_cfg(""));
+    h.wait_alive("a");
+    h.wait_idle();
+    let (path, candidate, revision) = reload_candidate(&h, &fg_cfg("").replace("max_attempts: 2", "max_attempts: 5"));
+    let hooks = h.hooks();
+    hooks.arm(dw::app::hooks::COMMIT);
+    let (manager, files, digest, expected) = (h.m.clone(), vec![path.clone()], candidate.candidate_digest.clone(), revision.clone());
+    let caller = h.rt.spawn(async move { lifecycle::submit_reload(&manager, &files, &digest, &expected).await });
+    let arrived = hooks.wait_arrived(dw::app::hooks::COMMIT, 1, Duration::from_secs(5));
+    let unpublished = h.m.lock().candidate.config_revision == revision;
+    let reloading = h.m.lock().reloading;
+    let controls = h.rt.block_on(async {
+        let operation = ops::Internal {
+            action: dw::store::model::Action::Restart,
+            source: dw::store::model::Source::Manual,
+            targets: vec!["a".into()],
+            attempt: false,
+            params: Default::default(),
+            extra: Value::Null,
+        };
+        tokio::time::timeout(Duration::from_secs(3), ops::admit(&h.m, operation, None, None, None)).await
+    });
+    let competing = h.rt.block_on(async {
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            lifecycle::submit_reload(&h.m, &[path], &candidate.candidate_digest, &revision),
+        )
+        .await
+    });
+    caller.abort();
+    let _ = h.rt.block_on(caller);
+    hooks.release(dw::app::hooks::COMMIT);
+    assert!(arrived, "reload must await a durable commit");
+    assert!(unpublished, "new configuration was exposed before the commit acknowledgement");
+    assert!(reloading);
+    assert!(matches!(controls, Ok(ops::Admission::Rejected { .. })), "{controls:?}");
+    assert!(matches!(competing, Ok(Err(_))), "{competing:?}");
+    h.rt.block_on(async {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while h.m.lock().reloading {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("a disconnected reload caller must not strand the manager in reloading");
+    });
+    assert_eq!(h.m.lock().candidate.candidate_digest, candidate.candidate_digest);
+    assert!(h.m.is_restricted().is_none());
+}
+
+#[test]
+fn signal_exit_retries_a_reload_that_wins_before_admission() {
+    let h = Harness::new(&fg_cfg(""));
+    h.wait_alive("a");
+    h.wait_idle();
+    let (path, candidate, revision) = reload_candidate(&h, &fg_cfg("").replace("max_attempts: 2", "max_attempts: 5"));
+    let hooks = h.hooks();
+    hooks.arm("signal_exit_admission");
+    let manager = h.m.clone();
+    let signal = h.rt.spawn(async move { lifecycle::begin_signal_exit(&manager).await });
+    let signal_ready = hooks.wait_arrived("signal_exit_admission", 1, Duration::from_secs(5));
+
+    hooks.arm(dw::app::hooks::COMMIT);
+    let manager = h.m.clone();
+    let reload =
+        h.rt.spawn(async move { lifecycle::submit_reload(&manager, &[path], &candidate.candidate_digest, &revision).await });
+    let reload_ready = hooks.wait_arrived(dw::app::hooks::COMMIT, 1, Duration::from_secs(5));
+    hooks.arm("signal_exit_retry");
+    hooks.release("signal_exit_admission");
+    let retried = hooks.wait_arrived("signal_exit_retry", 1, Duration::from_secs(5));
+    let pending = !signal.is_finished();
+    hooks.release(dw::app::hooks::COMMIT);
+    let reloaded = h.rt.block_on(async { tokio::time::timeout(Duration::from_secs(5), reload).await });
+    hooks.release("signal_exit_retry");
+    let admission = h.rt.block_on(async { tokio::time::timeout(Duration::from_secs(5), signal).await });
+
+    assert!(signal_ready, "signal must reach the boundary before reload admission");
+    assert!(reload_ready, "reload must hold the configuration fence");
+    assert!(retried && pending, "a reload conflict must retain the received exit request");
+    reloaded.expect("reload should finish").unwrap().unwrap();
+    accepted(admission.expect("the retained signal should be admitted").unwrap());
+    h.rt.block_on(async {
+        tokio::time::timeout(Duration::from_secs(10), h.m.shutdown.cancelled())
+            .await
+            .expect("one signal must suffice to shut down after reload");
+    });
+}
+
+#[test]
+fn signal_exit_does_not_retry_non_reload_rejections() {
+    let h = Harness::new(&fg_cfg(""));
+    h.wait_alive("a");
+    h.wait_idle();
+    h.m.lock().restricted = Some("test restriction".into());
+    let result =
+        h.rt.block_on(async { tokio::time::timeout(Duration::from_secs(2), lifecycle::begin_signal_exit(&h.m)).await });
+    h.m.lock().restricted = None;
+    assert!(
+        matches!(result, Ok(ops::Admission::Rejected { ref code, .. }) if code == "manager_restricted"),
+        "ordinary admission failures must return instead of retrying: {result:?}"
+    );
+    assert!(h.m.lock().exiting.is_none());
+}
+
+#[test]
+fn failed_config_reload_preserves_old_config_through_storage_recovery() {
+    let h = Harness::new(&fg_cfg(""));
+    h.wait_alive("a");
+    h.wait_idle();
+    let old_candidate = h.m.lock().candidate.clone();
+    let old_reference = h.m.lock().state.current_config.clone();
+    let pid = h.pid("a");
+    let (path, candidate, revision) = reload_candidate(&h, &fg_cfg("").replace("max_attempts: 2", "max_attempts: 5"));
+    let failure = h.m.ident.state_dir.join(".fail-commits");
+    std::fs::write(&failure, "fail").unwrap();
+    let result = h.rt.block_on(lifecycle::submit_reload(&h.m, &[path], &candidate.candidate_digest, &revision));
+    let error = result.unwrap_err();
+    assert_eq!(error.0, "storage_unavailable", "{error:?}");
+    {
+        let c = h.m.lock();
+        assert!(!c.reloading);
+        assert_eq!(c.candidate.candidate_digest, old_candidate.candidate_digest);
+        assert_eq!(*c.cfg, old_candidate.config);
+        assert_eq!(c.state.current_config, old_reference);
+        assert_eq!(c.state.services["a"].budget.limit, 2);
+    }
+    std::fs::remove_file(failure).unwrap();
+    h.rt.block_on(h.m.storage_retry()).unwrap();
+    assert!(h.m.is_restricted().is_none());
+    assert_eq!(h.m.lock().candidate.candidate_digest, old_candidate.candidate_digest);
+    assert_eq!(h.m.lock().state.current_config, old_reference);
+    assert_eq!(h.pid("a"), pid);
+}
+
+#[test]
+fn config_reload_keeps_unchanged_file_tailers_and_partial_lines() {
+    use std::io::Write;
+
+    let log_dir = tempfile::tempdir().unwrap();
+    let log_path = log_dir.path().join("business.log");
+    let original = fg_cfg("").replace("  a:\n", &format!("  a:\n    logs: [{{id: business, path: '{}'}}]\n", log_path.display()));
+    let h = Harness::new(&original);
+    h.wait_alive("a");
+    h.wait_idle();
+    let source = h.m.logs.get("svc:a:business").expect("configured file source");
+    // Waiting for the missing file proves that this is a live tailer, so the first
+    // append will be read from the beginning rather than skipped as preexisting data.
+    h.rt.block_on(async {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while source.status() != "waiting_for_file" {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+    });
+    let mut writer = std::fs::OpenOptions::new().create(true).append(true).open(&log_path).unwrap();
+    // One small write is consumed in one file read. The complete marker is only
+    // published after the decoder has also buffered the following partial line.
+    writer.write_all(b"before-reload\nunfinished-").unwrap();
+    h.rt.block_on(async {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while source.high_water() == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+    });
+    assert_eq!(source.history(None, None, 10).records[0].text, "before-reload");
+    let (path, candidate, revision) = reload_candidate(&h, &original.replace("max_attempts: 2", "max_attempts: 5"));
+    h.rt.block_on(lifecycle::submit_reload(&h.m, &[path], &candidate.candidate_digest, &revision))
+        .unwrap();
+    assert!(Arc::ptr_eq(&source, &h.m.logs.get("svc:a:business").unwrap()));
+    assert_eq!(source.high_water(), 1, "reload must not flush an unchanged tailer's partial line");
+
+    writer.write_all(b"line\nafter-reload\n").unwrap();
+    h.rt.block_on(async {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while source.high_water() < 3 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+    });
+    let records = source.history(None, None, 10).records;
+    assert_eq!(
+        records.iter().map(|record| record.text.as_str()).collect::<Vec<_>>(),
+        ["before-reload", "unfinished-line", "after-reload"],
+        "the same file offset and decoder must continue without missing or duplicate records"
+    );
+    assert_eq!(records.iter().map(|record| record.seq).collect::<Vec<_>>(), [1, 2, 3]);
+    assert!(records.iter().all(|record| record.generation == records[0].generation));
+}

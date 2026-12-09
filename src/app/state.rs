@@ -132,6 +132,8 @@ pub struct SvcRt {
 }
 
 pub struct Core {
+    /// A configuration transaction is draining observers or awaiting durable publication.
+    pub reloading: bool,
     /// Recovery starts only after first-inclusion operations hold durable claims.
     pub bootstrapping: bool,
     pub cfg: Arc<ProjectConfig>,

@@ -147,16 +147,11 @@ impl Client {
     }
 
     pub async fn post(&self, path: &str, body: &Value) -> Result<(u16, Value), ClientError> {
-        raw_verified(
-            &self.socket,
-            "POST",
-            path,
-            Some(body),
-            self.read_only,
-            Duration::from_secs(60),
-            self.manager_peer,
-        )
-        .await
+        self.post_with_timeout(path, body, Duration::from_secs(60)).await
+    }
+
+    pub async fn post_with_timeout(&self, path: &str, body: &Value, timeout: Duration) -> Result<(u16, Value), ClientError> {
+        raw_verified(&self.socket, "POST", path, Some(body), self.read_only, timeout, self.manager_peer).await
     }
 
     pub async fn delete(&self, path: &str) -> Result<Value, ClientError> {

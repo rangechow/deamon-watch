@@ -92,6 +92,7 @@ Both modes use the same service configuration, control rules, and CLI/TUI client
 - **Coordinate services:** start, stop, and restart services or groups with dependency ordering.
 - **Recover from failures:** configure restart budgets and hang checks, pause recovery for maintenance, and preserve manual stop intent across manager restarts.
 - **See what is running:** inspect process state, main-process CPU usage, RSS memory, uptime, live output, declared log files, and persisted log history.
+- **Reload configuration:** use `dw config reload -f dw.yaml --wait` to update supported settings while preserving the manager, running services, and frontend sessions. See the [reload boundaries](docs/USAGE.md#修改并应用配置).
 - **Operate the project:** run parameterized maintenance tasks and detachable interactive tools through the same manager.
 
 Use the CLI for scripts and the TUI for interactive work. JSON status output and documented [exit codes](docs/USAGE.md#退出码) support automation; asynchronous commands need `--wait` when the caller must know the final result.

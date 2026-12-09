@@ -1,11 +1,11 @@
 # dw 配置加载与生效详细设计
 
-版本：0.3<br>
-日期：2026-12-08<br>
-状态：详细设计，尚未实现<br>
+版本：0.4<br>
+日期：2026-12-09<br>
+状态：详细设计，配置热加载已实现<br>
 基线：[PRD 1.6](../PRD.md)、[总体技术设计 v0.8](../TECHNICAL-DESIGN.md)
 
-本模块将显式 YAML 和环境输入转换为可解释、不可变的 ProjectConfig。校验和预览不执行脚本，编辑磁盘文件不改变运行行为。首版通过显式重启管理器应用冻结候选，不提供热更新、字段级差异工具或 YAML 工作流语言。
+本模块将显式 YAML 和环境输入转换为可解释、不可变的 ProjectConfig。校验和预览不执行脚本，编辑磁盘文件不改变运行行为。`config reload` 在当前管理器中切换冻结候选，`config apply` 保留显式重启管理器的应用方式；不提供自动文件监听、字段级差异工具或 YAML 工作流语言。
 
 每台机器或每个容器作为固定部署域，同域只运行一个驻留 manager 并加载一个项目。配置文件、project_id、工作目录和可选状态路径都不是另建 manager 唯一权域的开关；deployment_id、唯一权锁位置和 manager 的 detached/foreground 启动方式不由业务 YAML 任意覆盖。
 
@@ -146,7 +146,7 @@ argv 其他项是否为文件路径由业务程序决定，dw 不尝试把每个
 
 静态能力检查不能证明黑盒脚本的真实语义。PID 不存在判据、破坏性动作目标核对、专用 restart 的内部顺序及管道移交需完成 [脚本协议接入验收](../SCRIPT-PROTOCOL.md)，而非通过一次 JSON 反序列化宣告成立。
 
-离线 validate 可以校验任意合法项目，不取得 manager 唯一权、不意味着该项目可同时启动。启动时仍须经过部署域准入：已有 manager 的同项目/同有效配置 `start`，且未指定范围或显式范围与当前纳入范围一致时，只返回 existing，不能借文件、路径或环境变化静默应用新配置。配置不同提示显式 apply；显式范围不同时提示独立管理操作；项目不同拒绝启动。`run` 遇任何活跃 manager 都拒绝，不作为配置应用入口。
+离线 validate 可以校验任意合法项目，不取得 manager 唯一权、不意味着该项目可同时启动。启动时仍须经过部署域准入：已有 manager 的同项目/同有效配置 `start`，且未指定范围或显式范围与当前纳入范围一致时，只返回 existing，不能借文件、路径或环境变化静默应用新配置。配置不同需显式 reload 或 apply；显式范围不同时提示独立管理操作；项目不同拒绝启动。`run` 遇任何活跃 manager 都拒绝，不作为配置应用入口。
 
 ## 6. 配置字段与运行控制的归属
 
@@ -171,7 +171,7 @@ argv 其他项是否为文件路径由业务程序决定，dw 不尝试把每个
 
 ### 7.1 FrozenCandidate
 
-候选包含 format/schema 版本、规范化 ProjectConfig、每动作解析后的私有执行环境、原始来源清单及摘要、固定根目录、candidate_digest。config_revision 从规范化有效行为与执行环境计算，candidate_digest 还绑定来源清单；即使有效值相同，也不据此跳过用户明确请求的重启。
+候选包含 format/schema 版本、规范化 ProjectConfig、每动作解析后的私有执行环境、原始来源清单及摘要、固定根目录、candidate_digest。config_revision 从规范化有效行为与执行环境计算，candidate_digest 还绑定来源清单；即使有效值相同，也不据此跳过用户通过 apply 明确请求的重启。
 
 摘要编码必须确定：映射键固定排序、列表保序、时长统一整数单位、路径固定、显式缺省展开一致；不包含生成时间等随机字段。摘要变化用来确认“就是被审阅的候选”，首版不将其扩展为全字段 diff。源文件不是被冻结可执行程序的二进制内容，应用前后程序文件仍可能变化；运行时校验不能省略。
 
@@ -207,6 +207,20 @@ foreground 替换仍是管理器逻辑重启，旧会话和输出游标随 run �
 
 交接失败不自动重放旧脚本或回滚业务；新运行加载失败保留候选和诊断，显式恢复原应用仍复用原候选身份。具体运行状态见 [管理器生命周期](04-MANAGER-LIFECYCLE.md)。
 
+### 7.4 当前 run 内热加载
+
+`dw config reload -f dw.yaml --yes --wait` 先调用 `POST /v1/config/reload-preview`，再以 `candidate_digest` 和预览的 `current_config_revision` 调用 `POST /v1/config/reload`。提交字段分别为 `confirm_digest` 和 `expected_config_revision`；候选文件或旧配置版本变化时返回 `stale_plan`，要求重新预览。热加载沿用管理器启动时的环境基线，不吸收调用 CLI 的临时环境。
+
+热加载发布已确认的冻结候选，持久化当前配置引用后在原 run 内生效。成功响应的 `reload` 字段包含生效的 `config_revision`，无需轮询新 run。CLI 始终等待持久化完成，`--wait` 是兼容的显式等待选项，`--wait-timeout` 约束本次等待。客户端等待超时后应查询 `config show-effective` 确认当前配置，不能据超时断言热加载失败。
+
+管理器 PID、manager_run_id、服务实例、前端会话、service_uid 和人工控制状态均保留。新命令、参数与环境用于后续执行；现有业务进程不自动重启。新增服务只进入配置，不自动分配登记或纳入管理。服务查询返回 `config_revision`，TUI 据此刷新配置声明，版本不变时不重复拉取。
+
+已纳入、仍有实例记录或仍存在安全限制／待清理步骤的服务，不允许通过热加载移除或改变 `mode`。须先停止服务（包括 daemon）、解除管理并解决遗留清理，或改用 apply 的退出交接流程。已解除管理且无实例及遗留责任的服务允许变更，历史状态记录保留，后续接续时归并。有效的恢复限额变化保留已用额度，不重新授予预算。
+
+项目 ID、项目根目录、`frontend_sessions` 和 `access` 不支持热改；权限变更需要重启以重新授权已有流式连接。以下 `limits` 字段由长期运行组件持有，修改时须使用 apply：`log_history_bytes`、`log_history_records`、`max_line_bytes`、`max_operations_in_flight`、`max_sessions`、`check_concurrency`、`max_state_bytes`、`manager_log_bytes`、`manager_log_keep`。其他 `limits` 字段可随候选切换。项目身份改变仍要求退出并显式启动新项目，apply 也不能更换项目。
+
+`config apply` 的重启、交接与完成判据保持原有行为。业务 `service reload` 仍只执行该服务声明的命令，`SIGHUP` 仍触发正常退出；两者均不承担管理器配置热加载。
+
 ## 8. 错误与诊断
 
 错误结构包含 code、source_id、field_path、line/column、service_id（可空）、阶段和脱敏说明；例如 duplicate_key、unknown_field、invalid_type、missing_env、dependency_cycle、unsupported_capability、candidate_changed、source_unreadable。一次校验可收集有界的独立错误；达到上限明确提示截断，不假报仅有这些错误。
@@ -230,5 +244,7 @@ PC 的 [加载分阶段](/Users/zhouyuan/Develop/github/process-compose/src/load
 | 声明或调整稳定窗口、退避字段，及非法值（0 次、逆序间隔、窗口过短） | 未声明时保持单一固定间隔语义；非法值在加载期明确报错，不做静默截断，不把 0 解释为无限 |
 | 不同项目/文件/目录/环境发起启动或 apply | 不创建第二个 manager；同配置 start 无应用副作用；项目变化不能借 apply 偷换 |
 | detached 与 foreground 分别应用候选，等待中客户端离开 | 同一候选接续，保持原启动方式；foreground 同 PID 更新 run 且唯一权连续，无后台化或 PID 1 退出后补启 |
+| 当前 run 热加载候选 | PID、run、服务实例、会话与人工意图不变，新配置经持久化后可查询，新增服务不自动纳入 |
+| 热加载非法候选、预览过期或不兼容字段 | 拒绝且保留旧配置，明确所需处理，不自动退化为重启 |
 
 本模块承接 F01、F02、F05、F11、F14，重点对应 A01、A17—A19、A22—A23、A39、A44、A50、A57、A61、A63—A64、A66—A67。技术门槛是严格解析/合并夹具、确定性候选摘要、并发修改与跨管理器候选一致性验证；不会以成功加载 YAML 代替业务脚本接入验收。

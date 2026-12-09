@@ -7,6 +7,7 @@ mod entry;
 mod local;
 mod logs;
 mod manager;
+mod reload;
 mod render;
 mod request;
 mod sessions;

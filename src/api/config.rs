@@ -59,3 +59,47 @@ pub(super) async fn config_apply(
         .map_err(|(c, m)| err(&c, m))?;
     admission_response(&ctx.m, a)
 }
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ReloadReq {
+    files: Vec<String>,
+    confirm_digest: Option<String>,
+    expected_config_revision: Option<String>,
+}
+
+pub(super) async fn config_reload_preview(
+    State(ctx): State<Ctx>,
+    ConnectInfo(peer): ConnectInfo<Peer>,
+    h: HeaderMap,
+    Json(r): Json<ReloadReq>,
+) -> Result<Json<Value>, ApiError> {
+    authorize(&ctx, &peer, &h, Cap::Read)?;
+    let files: Vec<_> = r.files.iter().map(std::path::PathBuf::from).collect();
+    let (_, preview) = lifecycle::preview_reload(&ctx.m, &files).map_err(|(c, m)| err(&c, m))?;
+    let mut response = envelope(&ctx.m, None, "success", vec![]);
+    response.0["preview"] = preview;
+    Ok(response)
+}
+
+pub(super) async fn config_reload(
+    State(ctx): State<Ctx>,
+    ConnectInfo(peer): ConnectInfo<Peer>,
+    h: HeaderMap,
+    Json(r): Json<ReloadReq>,
+) -> Result<Json<Value>, ApiError> {
+    authorize(&ctx, &peer, &h, Cap::Control)?;
+    let files: Vec<_> = r.files.iter().map(std::path::PathBuf::from).collect();
+    let digest = r
+        .confirm_digest
+        .ok_or_else(|| err("invalid_request", "confirm_digest (from reload preview) is required"))?;
+    let revision = r
+        .expected_config_revision
+        .ok_or_else(|| err("invalid_request", "expected_config_revision (from reload preview) is required"))?;
+    let reloaded = lifecycle::submit_reload(&ctx.m, &files, &digest, &revision)
+        .await
+        .map_err(|(c, m)| err(&c, m))?;
+    let mut response = envelope(&ctx.m, None, "success", vec![]);
+    response.0["reload"] = reloaded;
+    Ok(response)
+}

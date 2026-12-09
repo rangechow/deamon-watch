@@ -101,6 +101,9 @@ pub async fn start_tool(m: &M, tool: &str, session: Option<String>, confirmed_pl
     let task_id = new_id("tool");
     {
         let mut c = m.lock();
+        if c.reloading || !Arc::ptr_eq(&cfg, &c.cfg) {
+            return Err(("conflict".into(), "configuration is changing; retry the tool request".into()));
+        }
         if let Some(reason) = &c.restricted {
             return Err(("manager_restricted".into(), reason.clone()));
         }

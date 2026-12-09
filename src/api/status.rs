@@ -95,6 +95,7 @@ pub(super) async fn services(
     let mut j = envelope(m, None, "success", views.into_iter().map(|v| serde_json::to_value(v).unwrap()).collect());
     j.0["view_revision"] = json!(c.view_rev.to_string());
     j.0["state_revision"] = json!(c.state_revision.to_string());
+    j.0["config_revision"] = json!(c.candidate.config_revision);
     j.0["observed_at_ms"] = json!(now_ms());
     j.0["message_budget"] = json!(m.budget.report());
     j.0["manager_status"] = json!(if let Some(r) = &c.restricted {

@@ -180,6 +180,21 @@ pub enum ConfigCmd {
         #[command(flatten)]
         c: Common,
     },
+    /// Reload configuration without restarting the manager or running services
+    Reload {
+        #[arg(short = 'f', long = "file", required = true)]
+        files: Vec<PathBuf>,
+        /// Confirm the previewed changes without prompting
+        #[arg(long)]
+        yes: bool,
+        /// Wait for durable completion (reload always waits)
+        #[arg(long)]
+        wait: bool,
+        #[arg(long, default_value = "300s")]
+        wait_timeout: String,
+        #[command(flatten)]
+        c: Common,
+    },
 }
 
 #[derive(Args, Debug)]
