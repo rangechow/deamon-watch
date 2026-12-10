@@ -9,9 +9,9 @@ use super::fields::Obj;
 use crate::config::model::*;
 use crate::config::yaml::NodeKind;
 
-/// Built-in lifecycle verbs a bare `dw service <verb>` already owns. A sequence may not reuse
+/// Built-in commands a bare `dw service <verb>` already owns. A sequence may not reuse
 /// one of these names: the CLI routes built-ins first, so the declaration would be unreachable.
-pub(super) const RESERVED_VERBS: &[&str] = &["start", "stop", "restart", "reload", "include", "exclude"];
+pub(super) const RESERVED_VERBS: &[&str] = &["start", "stop", "restart", "reload", "include", "exclude", "list", "plan", "deps", "help"];
 
 pub(super) fn decode_sequence(
     cx: &mut Ctx,
@@ -96,13 +96,31 @@ fn decode_stage(cx: &mut Ctx, n: &crate::config::yaml::Node, field: &str, action
     let operation = o.str_opt(cx, "operation");
     match (task, operation) {
         (Some(t), None) => {
-            if !actions.contains_key(&t) {
-                cx.err(
-                    "unknown_reference",
-                    o.get("task").map(|n| &n.loc),
-                    &o.p("task"),
-                    format!("unknown action '{t}'; declare it under 'actions'"),
-                );
+            // A layer may refer to an action declared or completed in another layer. Resolve
+            // references and parameter requirements only against the merged configuration.
+            if !cx.partial {
+                match actions.get(&t) {
+                    None => cx.err(
+                        "unknown_reference",
+                        o.get("task").map(|n| &n.loc),
+                        &o.p("task"),
+                        format!("unknown action '{t}'; declare it under 'actions'"),
+                    ),
+                    Some(action) => {
+                        let required: Vec<&str> = action.params.iter().filter(|(_, p)| p.required).map(|(name, _)| name.as_str()).collect();
+                        if !required.is_empty() {
+                            cx.err(
+                                "unsupported_capability",
+                                o.get("task").map(|n| &n.loc),
+                                &o.p("task"),
+                                format!(
+                                    "action '{t}' requires parameters ({}); sequence stages do not accept parameters",
+                                    required.join(", ")
+                                ),
+                            );
+                        }
+                    }
+                }
             }
             Some(StageSpec::Task { task: t })
         }

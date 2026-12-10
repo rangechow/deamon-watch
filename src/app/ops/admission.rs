@@ -1,3 +1,4 @@
+use super::control::apply_manual_start_intent;
 use super::execution::spawn_op;
 use super::plan::{impact, strong_groups};
 use super::recovery::undo_admission;
@@ -242,6 +243,9 @@ pub async fn submit(m: &M, req: SubmitReq, source: Source) -> Admission {
 
 /// Core admission: validation, dedupe, claims and intent, persisted atomically.
 pub async fn admit(m: &M, mut int: Internal, request_id: Option<String>, session: Option<String>, timeout_ms: Option<u64>) -> Admission {
+    if matches!(int.action, Action::Sequence(_)) && !int.params.is_empty() {
+        return reject("invalid_request", "sequences do not accept parameters; invoke the declared task directly");
+    }
     let op_id;
     let before_state;
     {
@@ -521,19 +525,21 @@ pub async fn admit(m: &M, mut int: Internal, request_id: Option<String>, session
         let mut op = op;
         match &int.action {
             Action::Start | Action::Restart if int.source == Source::Manual => {
-                for t in &op.targets {
-                    if let Some(r) = c.state.services.get_mut(&t.service_id) {
-                        r.desired = Desired::Running;
-                        r.intent_revision += 1;
-                    }
-                    // explicit start releases cancel/group-failure/exit suppressions for this target only
-                    for s in c.state.suppressions.iter_mut() {
-                        if matches!(s.kind, SuppressionKind::Cancel | SuppressionKind::GroupFailure | SuppressionKind::ManagerExit) {
-                            s.targets.remove(&t.uid);
-                        }
-                    }
+                apply_manual_start_intent(&mut c.state, &op.targets);
+            }
+            Action::Sequence(name) if cfg.sequences.get(name).is_some_and(|s| s.pause_recovery) => {
+                let targets: BTreeSet<_> = op.targets.iter().map(|t| t.uid.clone()).filter(|uid| !uid.is_empty()).collect();
+                if !targets.is_empty() {
+                    let id = c.state.next_id("sup");
+                    c.state.suppressions.push(Suppression {
+                        id,
+                        kind: SuppressionKind::TaskPause,
+                        root_operation_id: Some(op.id.clone()),
+                        targets,
+                        reason: format!("sequence '{name}' running"),
+                        created_ms: now,
+                    });
                 }
-                c.state.suppressions.retain(|s| !s.targets.is_empty());
             }
             Action::Stop if int.source == Source::Manual => {
                 for t in &op.targets {

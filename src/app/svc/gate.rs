@@ -55,6 +55,16 @@ fn op_cancelled(c: &Core, op_id: &str) -> bool {
     c.state.op(op_id).map(|o| o.cancel_requested).unwrap_or(true)
 }
 
+/// A sequence task can have a shorter deadline than the containing operation. The same
+/// effective limit applies to its before/after commands and its main command; cleanup retains
+/// the existing exemption so a timeout cannot prevent necessary cleanup.
+fn operation_deadline(op: &Operation) -> i64 {
+    match op.action {
+        Action::Sequence(_) => op.extra["stage_deadline_ms"].as_i64().map(|d| d.min(op.deadline_ms)).unwrap_or(op.deadline_ms),
+        _ => op.deadline_ms,
+    }
+}
+
 /// Common permit check performed immediately before releasing a gate.
 pub(super) fn permit_ok(c: &mut Core, op_id: &str, sid: Option<&str>, fence: Option<Fence>, allow_cancelled: bool) -> Result<(), String> {
     if let Some(r) = &c.restricted {
@@ -63,7 +73,7 @@ pub(super) fn permit_ok(c: &mut Core, op_id: &str, sid: Option<&str>, fence: Opt
     if !allow_cancelled && op_cancelled(c, op_id) {
         return Err("operation cancelled".into());
     }
-    if !allow_cancelled && c.state.op(op_id).is_some_and(|o| now_ms() >= o.deadline_ms) {
+    if !allow_cancelled && c.state.op(op_id).is_some_and(|o| now_ms() >= operation_deadline(o)) {
         return Err("operation deadline reached".into());
     }
     if let (Some(s), Some(f)) = (sid, fence)
@@ -268,7 +278,7 @@ pub async fn run_gated(
     let timeout = if allow_cancelled {
         timeout
     } else {
-        let remaining = m.lock().state.op(op_id).map(|o| (o.deadline_ms - now_ms()).max(0) as u64).unwrap_or(0);
+        let remaining = m.lock().state.op(op_id).map(|o| (operation_deadline(o) - now_ms()).max(0) as u64).unwrap_or(0);
         timeout.min(Duration::from_millis(remaining))
     };
     let sink = step_log_sink(m, op_id, sid, label);

@@ -1,4 +1,5 @@
 use super::startup::{BootOpts, Handoff};
+use crate::app::ops::{interrupt_sequence_progress, record_cancellation, release_finished_task_pauses};
 use crate::app::{HangState, Live, M, Observation, register_service};
 use crate::config::{Management, Mode};
 use crate::platform::{self, ProcLookup};
@@ -106,12 +107,14 @@ pub(super) async fn reconcile(m: &M, opts: &BootOpts, cand: &crate::config::Froz
                 }
             }
             let is_exit = matches!(o.action, Action::Exit | Action::Apply);
+            record_cancellation(c, &o, true);
             if let Some(op) = c.state.op_mut(&id) {
                 if is_exit && op.outcome.is_some() {
                     op.extra["previous_outcome"] = serde_json::json!(op.outcome);
                     op.extra["previous_error"] = serde_json::json!(op.error);
                 }
                 op.phase = Phase::Terminal;
+                op.result_pending = false;
                 op.ended_ms = Some(now);
                 op.outcome = Some(if is_exit { Outcome::Abandoned } else { Outcome::Unknown });
                 op.error = Some(if is_exit { "abandoned: a new manager run started".into() } else { "manager run ended before the operation finished; results re-verified by the new run".into() });
@@ -119,6 +122,7 @@ pub(super) async fn reconcile(m: &M, opts: &BootOpts, cand: &crate::config::Froz
                     it.outcome = Some(Outcome::Unknown);
                     it.phase = Some(Phase::Terminal);
                 }
+                interrupt_sequence_progress(op);
             }
             if is_exit {
                 abandoned.push(id.clone());
@@ -213,6 +217,9 @@ pub(super) async fn reconcile(m: &M, opts: &BootOpts, cand: &crate::config::Froz
                 c.state.safety_blocks.push(SafetyBlock { id, service_uid: uid, kind: BlockKind::OrphanForeground, reason: format!("foreground instance pid {pid} of '{sid}' from a previous run is still alive; dw cannot re-attach its stdio/wait; stop it (service stop) or re-verify"), created_ms: now, executor: None });
             }
         }
+        // All executor, identity and orphan blocks are now known. Completed operation pauses
+        // retain only unresolved targets; user pauses and tool-owned pauses stay untouched.
+        release_finished_task_pauses(&mut c.state);
     })
     .await?;
     for a in &abandoned {

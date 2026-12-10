@@ -1,4 +1,4 @@
-use super::args::{Cmd, ConfigCmd, DiagCmd, InstancesCmd, ManagerCmd, OpCmd, RecoveryCmd, ServiceCmd, SupCmd, TargetArgs, TaskCmd};
+use super::args::{Cmd, ConfigCmd, DiagCmd, InstancesCmd, ManagerCmd, OpCmd, RecoveryCmd, ServiceCmd, SupCmd, TaskCmd};
 use super::diagnostics::cmd_diag;
 use super::entry::dur;
 use super::logs::cmd_logs;
@@ -9,7 +9,7 @@ use super::request::{connect, simple_get, submit_op, wait_op};
 use super::sessions::cmd_session;
 use super::tools::cmd_tool;
 use crate::client::Client;
-use serde_json::{Value, json};
+use serde_json::json;
 
 pub(super) async fn dispatch(cmd: Cmd) -> i32 {
     match cmd {
@@ -61,7 +61,6 @@ pub(super) async fn dispatch(cmd: Cmd) -> i32 {
                 Err(e) => out.fail(&e),
             }
         }
-        Cmd::Service(ServiceCmd::Verb(argv)) => cmd_service_verb(argv).await,
         Cmd::Service(sc) => {
             let (action, t) = match sc {
                 ServiceCmd::Start(t) => ("start", t),
@@ -84,23 +83,13 @@ pub(super) async fn dispatch(cmd: Cmd) -> i32 {
             wait_timeout,
             c,
         }) => {
-            let mut p: std::collections::BTreeMap<String, String> = params.into_iter().collect();
-            if let Some(f) = params_file {
-                match std::fs::read(&f)
-                    .ok()
-                    .and_then(|b| serde_json::from_slice::<std::collections::BTreeMap<String, Value>>(&b).ok())
-                {
-                    Some(m) => {
-                        for (k, v) in m {
-                            p.insert(k, v.as_str().map(String::from).unwrap_or(v.to_string()));
-                        }
-                    }
-                    None => {
-                        eprintln!("dw: cannot read params file {}", f.display());
-                        return 2;
-                    }
+            let p = match super::task_params::load(params, params_file.as_deref()) {
+                Ok(params) => params,
+                Err(error) => {
+                    eprintln!("dw: {error}");
+                    return 2;
                 }
-            }
+            };
             // A74: `runtime` tasks take their targets here; the manager rejects the call when
             // the task needs targets and none were given, instead of silently doing nothing.
             submit_op(&format!("task:{name}"), &services, p, &c, wait, &wait_timeout, yes).await
@@ -395,76 +384,4 @@ pub(super) async fn dispatch(cmd: Cmd) -> i32 {
         }) => cmd_reload(files, yes, &wait_timeout, &c).await,
         _ => 2,
     }
-}
-
-/// `dw service <verb> -s <targets>` for a verb that is not a built-in lifecycle action.
-///
-/// Built-in verbs never reach here: clap binds them to their own variants first, which is also
-/// why a sequence may not be named after one. The verb is resolved against the running manager's
-/// effective configuration so a bare word always means exactly one thing — the server never has
-/// to guess whether `cleartsm` names an action or a sequence.
-async fn cmd_service_verb(argv: Vec<String>) -> i32 {
-    use clap::Parser;
-    let Some((verb, rest)) = argv.split_first() else {
-        eprintln!("dw: 'service' needs a verb (drain: dw service start -s <targets>)");
-        return 2;
-    };
-    // `TargetArgs` implements `Args` (a subcommand's payload), so it is parsed through a
-    // throwaway command that carries it: this keeps `-s/--wait/--yes/--wait-timeout` and the
-    // global flags exactly as the built-in verbs accept them.
-    let t = match ServiceVerbCli::try_parse_from(std::iter::once("service".to_string()).chain(rest.iter().cloned())) {
-        Ok(cli) => cli.target,
-        Err(e) => {
-            eprint!("{e}");
-            return 2;
-        }
-    };
-    // Resolving the verb needs the manager; refusing here beats guessing a namespace and having
-    // the server reject an action the caller never named.
-    let cl = match connect(&t.c, true).await {
-        Ok(cl) => cl,
-        Err(e) => {
-            eprintln!("dw: cannot resolve verb '{verb}': {e}");
-            return 2;
-        }
-    };
-    let cfg = match cl.get("/v1/config").await {
-        Ok(v) => v["config"].clone(),
-        Err(e) => {
-            eprintln!("dw: cannot read the effective configuration: {e}");
-            return 2;
-        }
-    };
-    let names_of = |key: &str| -> Vec<String> {
-        cfg.get(key)
-            .and_then(|v| v.as_object())
-            .map(|o| o.keys().cloned().collect())
-            .unwrap_or_default()
-    };
-    let sequences = names_of("sequences");
-    let actions = names_of("actions");
-    let action = if sequences.iter().any(|n| n == verb) {
-        format!("sequence:{verb}")
-    } else if actions.iter().any(|n| n == verb) {
-        format!("task:{verb}")
-    } else {
-        let mut available = actions;
-        available.extend(sequences);
-        available.sort();
-        if available.is_empty() {
-            eprintln!("dw: unknown verb '{verb}'; this project declares no actions or sequences");
-        } else {
-            eprintln!("dw: unknown verb '{verb}'; available: {}", available.join(", "));
-        }
-        return 2;
-    };
-    submit_op(&action, &t.services, Default::default(), &t.c, t.wait, &t.wait_timeout, t.yes).await
-}
-
-/// Wrapper so `TargetArgs` (an `Args` payload) can be parsed on its own.
-#[derive(clap::Parser, Debug)]
-#[command(name = "service", disable_help_flag = false)]
-struct ServiceVerbCli {
-    #[command(flatten)]
-    target: TargetArgs,
 }

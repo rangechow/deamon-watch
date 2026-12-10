@@ -259,7 +259,7 @@ PC 的 [加载分阶段](/Users/zhouyuan/Develop/github/process-compose/src/load
 
 ## sequences
 
-`sequences.<名称>` 声明复合原子操作：一次调用对应一个 operation，`stages` 按声明顺序执行。
+`sequences.<名称>` 声明复合操作：一次调用对应一个 operation，`stages` 按声明顺序执行；已经完成阶段的业务效果不自动回滚。
 
 ```yaml
 sequences:
@@ -278,19 +278,19 @@ sequences:
 | `stages` | — | 必填，1..=8 项；过少为空错误，过多为 `limit_exceeded` |
 | `targets_from` | `runtime` | 只接受 `runtime`；静态目标为 `unsupported_capability` |
 | `pause_recovery` | `true` | 整个 operation 期间抑制自动恢复 |
-| `on_stage_failure` | `stop` | `stop` 跳过其余阶段，`continue` 继续执行 |
+| `on_stage_failure` | `stop` | `stop` 跳过其余阶段，`continue` 允许普通失败后继续；取消、整体超时、存储失败和安全阻塞始终停止新阶段 |
 | `timeout` | `10m` | 整个 operation 的期限，与各阶段自身命令超时叠加生效 |
 
 阶段对象恰有一个键：
 
 | 写法 | 校验 |
 |---|---|
-| `task: <名称>` | 必须已声明于 `actions`，否则 `unknown_reference` |
+| `task: <名称>` | 必须已声明于 `actions`，否则 `unknown_reference`；不得含必填参数，否则 `unsupported_capability` |
 | `operation: start\|restart` | 其他取值为 `invalid_value`；`stop` 不在允许集内 |
 
-声明期还拒绝：序列名与 `actions` 重名、与内置服务动词（`start`/`stop`/`restart`/`reload`/`include`/`exclude`）重名。两者都会让 `dw service <动词>` 产生歧义或不可达的声明。
+声明期还拒绝：序列名与 `actions` 重名、与内置服务动词（`start`/`stop`/`restart`/`reload`/`include`/`exclude`/`list`/`plan`/`deps`/`help`）重名。两者都会让 `dw service <动词>` 产生歧义或不可达的声明。
 
-序列在 `actions` 之后解码，因为阶段引用需要先有维护动作；阶段不嵌套，`sequences` 中不能再引用 `sequences`。
+序列在 `actions` 之后解码，跨引用和必填参数约束只在合并后的配置上检查，各层仍独立检查字段结构。阶段不嵌套，`sequences` 中不能再引用 `sequences`，也不接收调用参数。任务阶段遵守 action 自身的期限，且不会延长序列整体期限。
 
 该字段为纯新增：未声明 `sequences` 的配置行为与 `schema_version: 2` 的既有语义完全一致，`schema_version` 不变。
 

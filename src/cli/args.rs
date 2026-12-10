@@ -359,7 +359,7 @@ pub enum TaskCmd {
     },
 }
 
-fn parse_kv(s: &str) -> Result<(String, String), String> {
+pub(super) fn parse_kv(s: &str) -> Result<(String, String), String> {
     s.split_once('=')
         .map(|(a, b)| (a.to_string(), b.to_string()))
         .ok_or_else(|| "expected KEY=VALUE".into())

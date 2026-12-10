@@ -212,6 +212,10 @@ pub fn spawn_reconsider(m: M) {
 pub(super) fn undo_admission(c: &mut Core, before: &State, op_id: &str, targets: &[String], request_id: Option<&str>) {
     let attempt = c.state.op(op_id).and_then(|o| o.attempt_id.clone());
     c.state.operations.retain(|o| o.id != op_id);
+    // A refused sequence must not leave the pause installed in its admission snapshot.
+    c.state
+        .suppressions
+        .retain(|s| s.kind != SuppressionKind::TaskPause || s.root_operation_id.as_deref() != Some(op_id));
     if let Some(rid) = request_id
         && !before.requests.contains_key(rid)
     {

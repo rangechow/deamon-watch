@@ -1,4 +1,4 @@
-use super::args::{Cli, Cmd, ConfigCmd};
+use super::args::{Cli, Cmd, ConfigCmd, ServiceCmd};
 use super::dispatch::dispatch;
 use super::local::{cmd_deployment, cmd_state, cmd_validate};
 use super::startup::{cmd_internal_serve, cmd_run, cmd_start};
@@ -15,12 +15,28 @@ pub(super) fn rt() -> tokio::runtime::Runtime {
 }
 
 pub fn main(args: Vec<String>) -> i32 {
-    let cli = match Cli::try_parse_from(&args) {
+    let mut cli = match Cli::try_parse_from(&args) {
         Ok(c) => c,
         Err(e) => {
             let _ = e.print();
             return if e.use_stderr() { 2 } else { 0 };
         }
+    };
+    let service_verb = if let Cmd::Service(ServiceCmd::Verb(argv)) = &cli.cmd {
+        match super::service_verb::parse(argv) {
+            Ok(invocation) => {
+                if invocation.root.is_some() {
+                    cli.root.clone_from(&invocation.root);
+                }
+                Some(invocation)
+            }
+            Err(e) => {
+                let _ = e.print();
+                return if e.use_stderr() { 2 } else { 0 };
+            }
+        }
+    } else {
+        None
     };
     if let Some(r) = &cli.root {
         let abs = if r.is_absolute() {
@@ -30,6 +46,9 @@ pub fn main(args: Vec<String>) -> i32 {
         };
         // Single-threaded at this point: safe to set; inherited by spawned helpers/managers.
         unsafe { std::env::set_var("DW_ROOT", &abs) };
+    }
+    if let Some(invocation) = service_verb {
+        return rt().block_on(super::service_verb::run(invocation));
     }
     match cli.cmd {
         Cmd::Run(a) => cmd_run(a),

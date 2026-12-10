@@ -57,8 +57,12 @@ pub(super) fn render_op_env(v: &Value) -> String {
                 st["name"].as_str().unwrap_or(""),
                 st["outcome"].as_str().unwrap_or("-")
             ));
+            if let Some(message) = st["message"].as_str().filter(|message| !message.is_empty()) {
+                s.push_str(&format!(" ({message})"));
+            }
         }
-    } else if let Some(run) = o["extra"]["stage_running"].as_object() {
+    }
+    if let Some(run) = o["extra"]["stage_running"].as_object() {
         s.push_str(&format!(
             "\n  stage: [{}] {} {} (in flight)",
             run.get("index").and_then(|v| v.as_i64()).unwrap_or(-1),

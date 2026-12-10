@@ -1,6 +1,7 @@
+use super::control::{record_cancellation, release_finished_task_pauses};
 use super::recovery::spawn_reconsider;
+use crate::app::M;
 use crate::app::svc::bump_fence;
-use crate::app::{Live, M};
 use crate::store::model::*;
 use crate::util::now_ms;
 use std::collections::BTreeSet;
@@ -49,38 +50,8 @@ pub async fn finalize(m: &M, op_id: &str, forced: Option<Outcome>, error: Option
                 agg = Outcome::Failed;
             }
             let now = now_ms();
-            // cancellation suppressions
-            if o.cancel_requested {
-                let not_running: BTreeSet<String> = o
-                    .targets
-                    .iter()
-                    .filter(|t| c.rt.get(&t.service_id).map(|r| r.obs.liveness != Live::Alive).unwrap_or(true))
-                    .map(|t| t.uid.clone())
-                    .collect();
-                let kind = match o.source {
-                    Source::Recovery | Source::PlannedStart => Some(SuppressionKind::RecoveryCancel),
-                    Source::Manual if matches!(o.action, Action::Start | Action::Restart) => Some(SuppressionKind::Cancel),
-                    _ => None,
-                };
-                if let Some(k) = kind {
-                    let targets = if k == SuppressionKind::RecoveryCancel {
-                        o.targets.iter().map(|t| t.uid.clone()).collect()
-                    } else {
-                        not_running
-                    };
-                    if !targets.is_empty() {
-                        let id = c.state.next_id("sup");
-                        c.state.suppressions.push(Suppression {
-                            id,
-                            kind: k,
-                            root_operation_id: Some(o.id.clone()),
-                            targets,
-                            reason: format!("operation {} was cancelled", o.id),
-                            created_ms: now,
-                        });
-                    }
-                }
-            }
+            // Establish cancellation protection before atomically dropping the task pause.
+            record_cancellation(c, &o, false);
             // budget: release reservations that provably never executed; schedule next retry
             if let Some(att) = &o.attempt_id {
                 let any_released = o
@@ -141,6 +112,7 @@ pub async fn finalize(m: &M, op_id: &str, forced: Option<Outcome>, error: Option
                     it.phase = Some(Phase::Terminal);
                 }
             }
+            release_finished_task_pauses(&mut c.state);
             for t in &o.targets {
                 if c.rt.get(&t.service_id).and_then(|r| r.claim.as_deref()) == Some(op_id) {
                     c.rt(&t.service_id).claim = None;

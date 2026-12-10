@@ -82,7 +82,7 @@ pub(crate) async fn run_command(
             let mut it = item(sid, &uid_of(m, sid));
             it.outcome = Some(if !allow_cancelled && m.lock().state.op(op_id).is_some_and(|o| o.cancel_requested) {
                 Outcome::Cancelled
-            } else if e.contains("deadline reached") {
+            } else if e.contains("deadline reached") || e.ends_with(": timed_out") {
                 Outcome::TimedOut
             } else {
                 Outcome::Failed

@@ -10,8 +10,10 @@ mod manager;
 mod reload;
 mod render;
 mod request;
+mod service_verb;
 mod sessions;
 mod startup;
+mod task_params;
 mod tools;
 
 pub use args::{
