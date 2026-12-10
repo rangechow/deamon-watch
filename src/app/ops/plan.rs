@@ -35,7 +35,7 @@ pub(super) fn impact(c: &Core, act: &Action, sel: &[String]) -> (String, bool) {
         .map(|(k, _)| k.clone())
         .collect();
     downstream.sort();
-    let disruptive = matches!(act, Action::Stop | Action::Restart | Action::Task(_) | Action::Tool(_));
+    let disruptive = matches!(act, Action::Stop | Action::Restart | Action::Task(_) | Action::Sequence(_) | Action::Tool(_));
     let interrupted = t.iter().filter(|x| x.2).count();
     let requires = disruptive && (interrupted > 1 || (interrupted >= 1 && !downstream.is_empty()));
     let d = crate::util::sha256_hex(
@@ -65,6 +65,13 @@ pub fn plan_for(m: &Manager, action: &str, targets: &[String], principal: Option
                     c.cfg.resolve_selection(targets)?
                 }
             }
+        }
+        Action::Sequence(n) => {
+            c.cfg.sequences.get(n).ok_or("unknown sequence")?;
+            if targets.is_empty() {
+                return Err(format!("sequence '{n}' takes its targets at call time; pass at least one"));
+            }
+            c.cfg.resolve_selection(targets)?
         }
         Action::Tool(t) => c.cfg.tools.get(t).ok_or("unknown tool")?.targets.clone(),
         _ => c.cfg.resolve_selection(targets)?,

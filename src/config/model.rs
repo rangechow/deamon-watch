@@ -364,6 +364,55 @@ pub enum AliveOverride {
     Error,
 }
 
+/// One ordered stage of a `sequences.<name>` operation.
+///
+/// A stage either delegates to a declared `actions.<name>` (command semantics) or to a built-in
+/// lifecycle action. Stages never nest, and a sequence is not a scheduler: there is no
+/// conditional or data flow between stages beyond the shared target set.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum StageSpec {
+    Task { task: String },
+    Operation { operation: SeqOperation },
+}
+
+/// Lifecycle actions a sequence stage may invoke.
+///
+/// `Stop` is deliberately absent: stop ordering is derived from the reverse dependency DAG and
+/// group phases, which a flat stage list cannot express without contradicting that model.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SeqOperation {
+    Start,
+    Restart,
+}
+
+/// What to do with the remaining stages when one stage fails.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StageFailure {
+    /// Skip the rest and mark them `skipped` (default).
+    #[default]
+    Stop,
+    /// Run the rest anyway; the operation aggregates to `partial` when outcomes differ.
+    Continue,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SequenceConfig {
+    pub id: String,
+    pub stages: Vec<StageSpec>,
+    /// Pause automatic recovery for the whole operation (a `TaskPause` bound to this operation).
+    pub pause_recovery: bool,
+    pub on_stage_failure: StageFailure,
+    /// Stages share one target set, so only `runtime` is meaningful.
+    pub targets_from: TargetsFrom,
+    pub timeout: Millis,
+}
+
+/// Maximum stages in one sequence: a guard against turning a sequence into a scheduler.
+pub const MAX_SEQUENCE_STAGES: usize = 8;
+
 /// Where a maintenance command takes its targets from (A74).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -456,6 +505,9 @@ pub struct ProjectConfig {
     pub groups: BTreeMap<String, GroupConfig>,
     pub tools: BTreeMap<String, ToolConfig>,
     pub actions: BTreeMap<String, ActionConfig>,
+    /// Ordered multi-stage operations (0.7.0). Absent in older frozen candidates.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub sequences: BTreeMap<String, SequenceConfig>,
     pub frontend_sessions: SessionLimits,
     pub access: AccessConfig,
     pub limits: Limits,

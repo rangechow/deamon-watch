@@ -9,6 +9,7 @@ mod logs;
 mod merge;
 mod paths;
 mod project;
+mod sequences;
 mod service;
 mod tools_and_actions;
 mod validate;

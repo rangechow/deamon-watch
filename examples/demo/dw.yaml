@@ -55,3 +55,17 @@ actions:
       - {command: [/bin/sh, -c, 'echo hello $DW_PARAM_NAME'], literal_args: [2]}
     params:
       name: {type: string, required: true}
+  mark:
+    targets_from: runtime
+    steps:
+      - {command: [/bin/sh, -c, 'echo "mark $DW_SERVICE_ID"'], literal_args: [2]}
+sequences:
+  # `dw service restart_marked -s @backend --yes --wait` runs both stages as one operation:
+  # one admission, one claim, and recovery paused for the whole run.
+  restart_marked:
+    targets_from: runtime
+    pause_recovery: true
+    on_stage_failure: stop
+    stages:
+      - task: mark
+      - operation: restart

@@ -198,6 +198,7 @@ pub async fn run_op(m: M, op_id: String) {
             None
         }
         Action::Task(name) => Some(run_task(&m, &op, name).await),
+        Action::Sequence(name) => Some(super::sequences::run_sequence(&m, &op, name).await),
         Action::Exit => {
             crate::app::lifecycle::run_exit(&m, &op).await;
             // exit/apply终态由其自身流程提交；这里只归还完成额度

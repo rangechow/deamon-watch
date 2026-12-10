@@ -235,6 +235,12 @@ pub enum ServiceCmd {
     },
     /// Show service dependencies
     Deps(CommonOnly),
+    /// A declared `actions.<verb>` or `sequences.<verb>`; `start`/`stop`/`restart`/`reload`
+    /// keep their built-in meaning. The verb is resolved against the running manager's effective
+    /// configuration, so `dw service cleartsm -s db` and `dw task run cleartsm -s db` submit the
+    /// same operation.
+    #[command(external_subcommand)]
+    Verb(Vec<String>),
 }
 
 #[derive(Subcommand, Debug)]

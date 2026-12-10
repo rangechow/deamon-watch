@@ -6,6 +6,7 @@ mod dag;
 mod execution;
 mod plan;
 mod recovery;
+mod sequences;
 mod tasks;
 
 pub use admission::{Admission, Internal, SubmitReq, admit, parse_action, submit};

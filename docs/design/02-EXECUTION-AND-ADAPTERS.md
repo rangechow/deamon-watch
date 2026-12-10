@@ -197,6 +197,22 @@ supervisor 保存执行器任务句柄并收集正常返回、panic、线程退�
 
 错误至少区分 spawn_error、permission_denied、identity_mismatch、protocol_error、timed_out、cancelled、execution_unknown、cleanup_incomplete。瞬时观察失败不能直接改写业务退出；文件保存失败由协调器保持持久化受限，执行器仍报告真实进程事实。
 
+### 7.1 复合操作（sequences）
+
+`sequences.<name>` 把多个阶段串成**一个** operation，因此沿用同一次准入、同一个 claim、同一条取消路径与同一条审计记录。阶段类型只有两种：`task: <actions 名称>` 复用维护命令的步骤与清理语义（逐目标串行），`operation: start|restart` 复用生命周期 DAG（依赖拓扑、fence 与分组阶段）。
+
+阶段在执行器内部依次调用，**不重新准入**：`run_dag` 与维护动作的逐目标执行都被当作子例程。这样既避免了一个操作与自身 claim 冲突，也让容量池、意图写入和失败传播维持各自原有的语义——`cleartsm` 不会写 `desired`，也不参与启动依赖拓扑。
+
+`stop` 不作为可声明的阶段：停止顺序由 `depends_on` 反向 DAG 与分组阶段推导，扁平阶段列表无法在不与那套模型冲突的前提下表达它。
+
+阶段共用同一个目标集（仅 `targets_from: runtime`），从加载期就排除"部分阶段作用于子集"的歧义。
+
+`pause_recovery` 在准入后立即写入绑定本 operation 的 `TaskPause`，覆盖从准入到终态的全程，包括 `cleartsm` 与 `start` 之间的空窗。抑制随状态持久化：管理器在执行中被杀，重启后仍生效，直到该 operation 被判定终态；终态后自动释放，无需人工恢复。既有 safety block 未解决时保留对应目标的抑制，因为那才是恢复必须继续受阻的真实原因。
+
+`on_stage_failure` 默认 `stop`：某阶段失败即跳过其余阶段并标记 `skipped`。`continue` 则继续执行，聚合为 `partial`。默认值与早期脚本"失败继续"不同，属有意的行为修正——短路让操作记录直接指向失败阶段。
+
+阶段进度写入 `Operation.extra.stages`，`Operation` 与 `TargetResult` 的结构不变，避免持久格式与输出契约的破坏性变化；每个目标在 `items` 中仍只有一行，后续阶段成功则覆盖结论，`skipped` 保留原结论并追加原因。
+
 ## 8. 管理器启动与自替换的进程边界
 
 manager 的 `launch_mode=detached|foreground` 与业务 `service.mode=daemon|foreground` 相互独立；后台启动的 manager 同样拥有其前台服务，前台运行的 manager 同样保留未明确选择停止的 daemon。退出独立 CLI/TUI 只改变连接，不向 manager 或业务执行范围发信号。

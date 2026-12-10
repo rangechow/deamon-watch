@@ -39,7 +39,6 @@ pub(super) async fn run_task(m: &M, op: &Operation, name: &str) -> (Outcome, Str
     }
     // A74: the frozen expansion, in order. `config` uses the static list; `runtime` uses what
     // admission already resolved from the caller's selection.
-    let targets: Vec<String> = op.targets.iter().map(|t| t.service_id.clone()).collect();
     let uids: BTreeSet<String> = op.targets.iter().map(|t| t.uid.clone()).filter(|u| !u.is_empty()).collect();
     let pause_id = if a.pause_recovery && !uids.is_empty() {
         m.persist(|c| {
@@ -61,43 +60,7 @@ pub(super) async fn run_task(m: &M, op: &Operation, name: &str) -> (Outcome, Str
     };
 
     // One target at a time, in the frozen order. Each command expands its own steps.
-    let mut results = BTreeMap::<String, TargetResult>::new();
-    for target in &targets {
-        let cancelled = m.lock().state.op(&op.id).is_some_and(|o| o.cancel_requested);
-        if cancelled {
-            results.insert(
-                target.clone(),
-                TargetResult {
-                    service_id: target.clone(),
-                    uid: svc::uid_of(m, target),
-                    outcome: Some(Outcome::Cancelled),
-                    cleanup: Some("not_needed".into()),
-                    message: Some("cancelled before start".into()),
-                    ..Default::default()
-                },
-            );
-            continue;
-        }
-        let result = run_target(m, op, &a, target, &env).await;
-        let failed = result.outcome != Some(Outcome::Success);
-        results.insert(target.clone(), result);
-        if failed && !a.continue_on_failure {
-            for rest in targets.iter().skip_while(|t| *t != target).skip(1) {
-                results.insert(
-                    rest.clone(),
-                    TargetResult {
-                        service_id: rest.clone(),
-                        uid: svc::uid_of(m, rest),
-                        outcome: Some(Outcome::Skipped),
-                        cleanup: Some("not_needed".into()),
-                        message: Some(format!("skipped after '{target}' failed")),
-                        ..Default::default()
-                    },
-                );
-            }
-            break;
-        }
-    }
+    let results = execute_steps_for_targets(m, op, &a, &env).await;
     // A process exiting is not proof that its declared cleanup succeeded. Retain only the
     // failed targets' task pause; their durable safety blocks preserve the conflict boundary.
     let unresolved: BTreeSet<_> = {
@@ -160,6 +123,58 @@ fn with_params(command: &crate::config::CommandSpec, params: &BTreeMap<String, S
         step.env.extend(params.clone());
     }
     command
+}
+
+/// Run a maintenance action's declared steps against the operation's targets, one target at a
+/// time in the frozen order.
+///
+/// Extracted from `run_task` so a sequence stage can reuse exactly the same command semantics
+/// without taking ownership of the operation's pause or outcome aggregation.
+pub(super) async fn execute_steps_for_targets(
+    m: &M,
+    op: &Operation,
+    action: &crate::config::ActionConfig,
+    env: &BTreeMap<String, String>,
+) -> BTreeMap<String, TargetResult> {
+    let targets: Vec<String> = op.targets.iter().map(|t| t.service_id.clone()).collect();
+    let mut results = BTreeMap::<String, TargetResult>::new();
+    for target in &targets {
+        let cancelled = m.lock().state.op(&op.id).is_some_and(|o| o.cancel_requested);
+        if cancelled {
+            results.insert(
+                target.clone(),
+                TargetResult {
+                    service_id: target.clone(),
+                    uid: svc::uid_of(m, target),
+                    outcome: Some(Outcome::Cancelled),
+                    cleanup: Some("not_needed".into()),
+                    message: Some("cancelled before start".into()),
+                    ..Default::default()
+                },
+            );
+            continue;
+        }
+        let result = run_target(m, op, action, target, env).await;
+        let failed = result.outcome != Some(Outcome::Success);
+        results.insert(target.clone(), result);
+        if failed && !action.continue_on_failure {
+            for rest in targets.iter().skip_while(|t| *t != target).skip(1) {
+                results.insert(
+                    rest.clone(),
+                    TargetResult {
+                        service_id: rest.clone(),
+                        uid: svc::uid_of(m, rest),
+                        outcome: Some(Outcome::Skipped),
+                        cleanup: Some("not_needed".into()),
+                        message: Some(format!("skipped after '{target}' failed")),
+                        ..Default::default()
+                    },
+                );
+            }
+            break;
+        }
+    }
+    results
 }
 
 async fn run_target(m: &M, op: &Operation, action: &crate::config::ActionConfig, target: &str, env: &BTreeMap<String, String>) -> TargetResult {

@@ -256,3 +256,41 @@ PC 的 [加载分阶段](/Users/zhouyuan/Develop/github/process-compose/src/load
 | 热加载非法候选、预览过期或不兼容字段 | 拒绝且保留旧配置，明确所需处理，不自动退化为重启 |
 
 本模块承接 F01、F02、F05、F11、F14，重点对应 A01、A17—A19、A22—A23、A39、A44、A50、A57、A61、A63—A64、A66—A67。技术门槛是严格解析/合并夹具、确定性候选摘要、并发修改与跨管理器候选一致性验证；不会以成功加载 YAML 代替业务脚本接入验收。
+
+## sequences
+
+`sequences.<名称>` 声明复合原子操作：一次调用对应一个 operation，`stages` 按声明顺序执行。
+
+```yaml
+sequences:
+  clean_start:
+    targets_from: runtime
+    pause_recovery: true
+    on_stage_failure: stop
+    timeout: 10m
+    stages:
+      - task: cleartsm
+      - operation: start
+```
+
+| 字段 | 默认 | 说明 |
+|---|---|---|
+| `stages` | — | 必填，1..=8 项；过少为空错误，过多为 `limit_exceeded` |
+| `targets_from` | `runtime` | 只接受 `runtime`；静态目标为 `unsupported_capability` |
+| `pause_recovery` | `true` | 整个 operation 期间抑制自动恢复 |
+| `on_stage_failure` | `stop` | `stop` 跳过其余阶段，`continue` 继续执行 |
+| `timeout` | `10m` | 整个 operation 的期限，与各阶段自身命令超时叠加生效 |
+
+阶段对象恰有一个键：
+
+| 写法 | 校验 |
+|---|---|
+| `task: <名称>` | 必须已声明于 `actions`，否则 `unknown_reference` |
+| `operation: start\|restart` | 其他取值为 `invalid_value`；`stop` 不在允许集内 |
+
+声明期还拒绝：序列名与 `actions` 重名、与内置服务动词（`start`/`stop`/`restart`/`reload`/`include`/`exclude`）重名。两者都会让 `dw service <动词>` 产生歧义或不可达的声明。
+
+序列在 `actions` 之后解码，因为阶段引用需要先有维护动作；阶段不嵌套，`sequences` 中不能再引用 `sequences`。
+
+该字段为纯新增：未声明 `sequences` 的配置行为与 `schema_version: 2` 的既有语义完全一致，`schema_version` 不变。
+

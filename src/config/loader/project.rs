@@ -41,6 +41,7 @@ pub(super) fn decode_project(
             "groups",
             "tools",
             "actions",
+            "sequences",
             "frontend_sessions",
             "access",
             "limits",
@@ -170,6 +171,33 @@ pub(super) fn decode_project(
             actions.insert(aid, a);
         }
     }
+    // Decoded after actions: a stage's `task:` reference is validated against them, and a
+    // sequence may not shadow an action name or a built-in lifecycle verb (the CLI routes
+    // built-ins first, so such a declaration would be unreachable).
+    let mut sequences = BTreeMap::new();
+    for (sid, _, sn) in o.map_entries(cx, "sequences") {
+        if super::sequences::RESERVED_VERBS.contains(&sid.as_str()) {
+            cx.err(
+                "invalid_value",
+                Some(&sn.loc),
+                &format!("sequences.{sid}"),
+                format!("'{sid}' is a built-in service verb; a sequence may not shadow it"),
+            );
+            continue;
+        }
+        if actions.contains_key(&sid) {
+            cx.err(
+                "invalid_value",
+                Some(&sn.loc),
+                &format!("sequences.{sid}"),
+                format!("'{sid}' is already declared as an action; 'dw service {sid}' would be ambiguous"),
+            );
+            continue;
+        }
+        if let Some(s) = super::sequences::decode_sequence(cx, &sid, sn, &actions) {
+            sequences.insert(sid, s);
+        }
+    }
     let frontend_sessions = match o.get("frontend_sessions") {
         Some(n) => match Obj::new(cx, n, "frontend_sessions", &["idle_timeout", "max_lifetime"]) {
             Some(fo) => SessionLimits {
@@ -268,6 +296,7 @@ pub(super) fn decode_project(
         groups,
         tools,
         actions,
+        sequences,
         frontend_sessions,
         access,
         limits,

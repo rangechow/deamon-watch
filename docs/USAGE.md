@@ -350,6 +350,67 @@ daemon:
 
 `alive_overrides_command` 决定"命令失败但实例已存活"如何归类：`strict` 判失败并阻塞依赖（默认），`lax` 判成功并继续依赖，`error` 判失败但放行下游。三种取值都要求实例已经过身份核实为存活且非僵尸，也都保留原始退出码。
 
+### 统一的 `dw service <动词>` 写法
+
+内置生命周期动作（`start`、`stop`、`restart`、`reload`、`include`、`exclude`）之外的维护操作，也可以用 `dw service` 调用。写法和启停一致：
+
+```sh
+dw service start -s db            # 内置：生命周期动作
+dw service cleartsm -s db --wait  # actions.cleartsm
+dw service clean_start -s db --yes --wait   # sequences.clean_start
+dw task run cleartsm -s db --wait # 等价别名，行为完全相同
+```
+
+动词按管理器的**有效配置**解析：先看内置动作，再看 `sequences`，最后看 `actions`。因此一个名字在项目里只能指一件事——序列不得与维护动作或内置动词重名，配置校验会直接拒绝这类声明。名字写错时命令会列出可用的动作与序列，并以退出码 2 结束；连不上管理器时也直接报错，不会猜测命名空间。
+
+### 复合操作：一个操作里的多个阶段
+
+一次调用只做一件事时，用 `actions`。需要在同一批服务上**按顺序**做几件事——例如先清共享内存再启动——用 `sequences` 声明。序列是**一个**操作：一次准入、一次占用、一次取消、一条审计记录，`pause_recovery` 覆盖从准入到终态的全程。
+
+```yaml
+sequences:
+  clean_start:
+    targets_from: runtime
+    pause_recovery: true
+    on_stage_failure: stop
+    stages:
+      - task: cleartsm
+      - operation: start
+```
+
+```sh
+dw service clean_start -s @database --yes --wait
+```
+
+| 阶段写法 | 含义 |
+| --- | --- |
+| `task: <名称>` | 执行 `actions.<名称>` 声明的步骤，语义与 `dw task run` 完全相同 |
+| `operation: start` | 执行启动生命周期（正向依赖 DAG） |
+| `operation: restart` | 执行重启生命周期 |
+
+`stop` 不能作为阶段：停止顺序由 `depends_on` 的反向 DAG 与分组阶段推导，扁平的阶段列表无法在不与那套模型冲突的前提下表达它，需要停服时单独调用 `dw service stop`。
+
+**阶段共用同一批目标。** 序列只接受 `targets_from: runtime`，`tasks` 与 `operation` 阶段作用于调用时传入的同一目标列表。需要不同目标时拆成多次调用——这比允许"部分阶段作用于子集"更安全，因为 `cleartsm -s a,b` 之后只 `start -s a` 会留下已清干净却没起来的服务。
+
+**失败后的行为由 `on_stage_failure` 决定：**
+
+| 取值 | 行为 |
+| --- | --- |
+| `stop`（默认） | 跳过其余阶段并标记 `skipped`，操作整体为 `failed` |
+| `continue` | 继续执行后续阶段；有成功有失败时整体为 `partial` |
+
+默认取 `stop` 是刻意与早期脚本"失败继续"不同：一个阶段失败时，后续阶段大概率也会失败，而短路能让 `dw operation get` 直接显示卡在哪一段。确实需要继续时显式声明。
+
+`pause_recovery`（默认 `true`）在整个操作期间抑制自动恢复。抑制绑定这次操作并持久化：管理器若在执行中被杀，重启后抑制仍然有效，直到该操作被判定终态。操作进入终态后抑制自动释放，**不需要**手动 `dw recovery resume`。
+
+阶段进度记在操作记录里，`dw operation get <操作ID>` 会额外展示：
+
+```
+  stages:
+    [0] task      cleartsm     success
+    [1] operation start        success
+```
+
 ### 维护动作指定运行时目标
 
 静态目标写在 YAML 里；需要在调用时指定目标时声明 `targets_from: runtime`：

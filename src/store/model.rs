@@ -403,6 +403,8 @@ pub enum Action {
     Exit,
     Apply,
     Task(String),
+    /// A declared `sequences.<name>`: ordered stages executed as one operation (0.7.0).
+    Sequence(String),
     Tool(String),
 }
 
@@ -410,12 +412,18 @@ impl Action {
     pub fn name(&self) -> String {
         match self {
             Action::Task(n) => format!("task:{n}"),
+            Action::Sequence(n) => format!("sequence:{n}"),
             Action::Tool(n) => format!("tool:{n}"),
             other => serde_json::to_value(other).ok().and_then(|v| v.as_str().map(String::from)).unwrap_or_default(),
         }
     }
     pub fn is_mutation(&self) -> bool {
         !matches!(self, Action::Include | Action::Exclude)
+    }
+    /// Maintenance-class work (tasks, sequences, tools) shares one capacity pool and the same
+    /// target-inclusion rules; lifecycle actions keep their own reserved pools.
+    pub fn is_maintenance(&self) -> bool {
+        matches!(self, Action::Task(_) | Action::Sequence(_) | Action::Tool(_))
     }
 }
 

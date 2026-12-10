@@ -53,6 +53,13 @@ fn reject(code: &str, msg: impl Into<String>) -> Admission {
     }
 }
 
+/// Resolve a request's action token.
+///
+/// Built-in lifecycle verbs are unprefixed. Maintenance work is namespaced so that a declared
+/// `actions.<name>` and a declared `sequences.<name>` can never be confused with each other or
+/// with a lifecycle verb: `task:<name>` and `sequence:<name>`. The CLI normalizes a bare
+/// `dw service <verb>` into the namespaced form before submitting, so the server never has to
+/// guess which namespace a bare word belongs to.
 pub fn parse_action(s: &str) -> Option<Action> {
     Some(match s {
         "start" => Action::Start,
@@ -62,7 +69,9 @@ pub fn parse_action(s: &str) -> Option<Action> {
         "include" => Action::Include,
         "exclude" => Action::Exclude,
         other if other.starts_with("tool:") => Action::Tool(other[5..].into()),
-        other => Action::Task(other.strip_prefix("task:")?.into()),
+        other if other.starts_with("task:") => Action::Task(other[5..].into()),
+        other if other.starts_with("sequence:") => Action::Sequence(other[9..].into()),
+        _ => return None,
     })
 }
 
@@ -128,6 +137,28 @@ pub async fn submit(m: &M, req: SubmitReq, source: Source) -> Admission {
                     }
                 },
                 None => return reject("invalid_request", format!("unknown task '{t}'")),
+            }
+        } else if let Action::Sequence(name) = &action {
+            // A sequence's stages must all act on the same target set, so the set is fixed
+            // once, here, from the caller's selection. Sequences are always `runtime`.
+            let Some(_seq) = c.cfg.sequences.get(name) else {
+                return reject("invalid_request", format!("unknown sequence '{name}'"));
+            };
+            if req.targets.is_empty() {
+                return reject(
+                    "invalid_request",
+                    format!("sequence '{name}' takes its targets at call time; pass at least one"),
+                );
+            }
+            match c.cfg.resolve_selection(&req.targets) {
+                Ok(t) if !t.is_empty() => t,
+                Ok(_) => {
+                    return reject(
+                        "invalid_request",
+                        format!("sequence '{name}' takes its targets at call time; pass at least one"),
+                    );
+                }
+                Err(e) => return reject("invalid_request", e),
             }
         } else {
             match c.cfg.resolve_selection(&req.targets) {
@@ -280,7 +311,7 @@ pub async fn admit(m: &M, mut int: Internal, request_id: Option<String>, session
         for o in inflight {
             match o.action {
                 Action::Stop | Action::Exit | Action::Apply => stops += 1,
-                Action::Task(_) | Action::Tool(_) => tasks += 1,
+                Action::Task(_) | Action::Sequence(_) | Action::Tool(_) => tasks += 1,
                 _ => ordinary += 1,
             }
         }
@@ -294,7 +325,7 @@ pub async fn admit(m: &M, mut int: Internal, request_id: Option<String>, session
                     );
                 }
             }
-            Action::Task(_) | Action::Tool(_) => {
+            Action::Task(_) | Action::Sequence(_) | Action::Tool(_) => {
                 if tasks >= cfg.limits.max_operations_in_flight {
                     return reject("capacity_exceeded", "too many maintenance tasks in flight");
                 }
@@ -331,7 +362,7 @@ pub async fn admit(m: &M, mut int: Internal, request_id: Option<String>, session
                         return reject("conflict", format!("foreground service '{t}' must be stopped before it can be excluded"));
                     }
                 }
-                Action::Task(_) | Action::Tool(_) => {
+                Action::Task(_) | Action::Sequence(_) | Action::Tool(_) => {
                     if rec.is_none() {
                         return reject("invalid_request", format!("'{t}' is not included in management"));
                     }
@@ -377,7 +408,7 @@ pub async fn admit(m: &M, mut int: Internal, request_id: Option<String>, session
                     }
                     continue;
                 };
-                if matches!(o.action, Action::Task(_) | Action::Tool(_)) && int.source != Source::ManagerExit {
+                if o.action.is_maintenance() && int.source != Source::ManagerExit {
                     // Maintenance owns its frozen scope until completion or explicit
                     // cancellation/cleanup. A service stop is not task cancellation.
                     let identical = o.action == int.action
@@ -443,6 +474,7 @@ pub async fn admit(m: &M, mut int: Internal, request_id: Option<String>, session
         let deadline = now
             + timeout_ms.unwrap_or(match &int.action {
                 Action::Task(t) => cfg.actions.get(t).map(|a| a.timeout.0).unwrap_or(600_000),
+                Action::Sequence(n) => cfg.sequences.get(n).map(|s| s.timeout.0).unwrap_or(600_000),
                 _ => 600_000,
             }) as i64;
         let targets: Vec<TargetRef> = int

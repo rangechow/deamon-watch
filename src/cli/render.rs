@@ -46,6 +46,26 @@ pub(super) fn render_op_env(v: &Value) -> String {
     if let Some(e) = o["error"].as_str() {
         s.push_str(&format!("\n  error: {e}"));
     }
+    // A sequence operation reports one row per stage; older records have no "stages" key.
+    if let Some(stages) = o["extra"]["stages"].as_array() {
+        s.push_str("\n  stages:");
+        for st in stages {
+            s.push_str(&format!(
+                "\n    [{}] {:<9} {:<12} {}",
+                st["index"].as_i64().unwrap_or(-1),
+                st["kind"].as_str().unwrap_or(""),
+                st["name"].as_str().unwrap_or(""),
+                st["outcome"].as_str().unwrap_or("-")
+            ));
+        }
+    } else if let Some(run) = o["extra"]["stage_running"].as_object() {
+        s.push_str(&format!(
+            "\n  stage: [{}] {} {} (in flight)",
+            run.get("index").and_then(|v| v.as_i64()).unwrap_or(-1),
+            run.get("kind").and_then(|v| v.as_str()).unwrap_or(""),
+            run.get("name").and_then(|v| v.as_str()).unwrap_or("")
+        ));
+    }
     for it in o["items"].as_array().cloned().unwrap_or_default() {
         s.push_str(&format!(
             "\n  {:<14} outcome={:<9} action={} observed={} cleanup={}{}{}",
