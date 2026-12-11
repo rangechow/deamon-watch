@@ -24,7 +24,7 @@ pub(super) async fn maybe_reset_stable_window(m: &M, sid: &str) {
     let now = now_ms();
     let decision = {
         let c = m.lock();
-        if c.reloading {
+        if c.reloading || crate::app::ops::blocking_drain(&c, &[sid.into()]).is_some() {
             return;
         }
         let Some(s) = c.cfg.services.get(sid) else { return };
@@ -47,7 +47,7 @@ pub(super) async fn maybe_reset_stable_window(m: &M, sid: &str) {
     let Some((uptime, used, next)) = decision else { return };
     let applied = m
         .persist(move |c| {
-            if c.reloading {
+            if c.reloading || crate::app::ops::blocking_drain(&c, &[sid.into()]).is_some() {
                 return false;
             }
             let Some(r) = c.state.services.get_mut(sid) else { return false };
@@ -116,6 +116,9 @@ pub async fn consider_recovery(m: &M, sid: &str, hang: bool) {
         }
         if c.reloading {
             why.push("configuration reload in progress".into());
+        }
+        if let Some(owner) = crate::app::ops::blocking_drain(&c, &[sid.into()]) {
+            why.push(format!("budget reset {owner} draining"));
         }
         if c.bootstrapping {
             why.push("initial startup admission pending".into());

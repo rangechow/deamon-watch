@@ -391,11 +391,20 @@ impl Source {
     }
 }
 
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum StopMode {
+    Persistent,
+    UntilRecovery,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Action {
     Start,
     Stop,
+    StopUntilRecovery,
+    RecoveryReset,
     Restart,
     Reload,
     Include,

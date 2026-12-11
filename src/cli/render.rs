@@ -46,6 +46,28 @@ pub(super) fn render_op_env(v: &Value) -> String {
     if let Some(e) = o["error"].as_str() {
         s.push_str(&format!("\n  error: {e}"));
     }
+    if o["extra"]["stop_mode"] == "until_recovery" {
+        s.push_str("\n  stop mode=until_recovery; preserved intent, recovery may restart the service immediately");
+    }
+    if let Some(applied) = o["extra"]["reset_applied"].as_bool() {
+        s.push_str(&format!(
+            "\n  budget reset: applied={applied} drained={}",
+            o["extra"]["drained"].as_bool().unwrap_or(false)
+        ));
+        for account in o["extra"]["accounts"].as_array().into_iter().flatten() {
+            s.push_str(&format!(
+                "\n    {}: epoch={} used={} reserved={} next_allowed_ms={}",
+                account["service_id"].as_str().unwrap_or(""),
+                account["epoch"],
+                account["used"],
+                account["reserved"].as_array().map(Vec::len).unwrap_or(0),
+                account["next_allowed_ms"]
+            ));
+        }
+        if let Some(blocked) = o["extra"]["blocked_by"].as_array().filter(|items| !items.is_empty()) {
+            s.push_str(&format!("\n  blocked by: {}", serde_json::to_string(blocked).unwrap()));
+        }
+    }
     // A sequence operation reports one row per stage; older records have no "stages" key.
     if let Some(stages) = o["extra"]["stages"].as_array() {
         s.push_str("\n  stages:");

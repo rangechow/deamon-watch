@@ -57,8 +57,10 @@ impl ActiveFlags {
             self.recovery_active = true;
             self.recovery_restart |= op.action == Action::Restart;
         } else {
-            self.lifecycle_busy |= matches!(op.action, Action::Start | Action::Stop | Action::Restart | Action::Exit | Action::Include)
-                || (matches!(op.action, Action::Sequence(_)) && op.extra["stage_running"]["kind"] == "operation");
+            self.lifecycle_busy |= matches!(
+                op.action,
+                Action::Start | Action::Stop | Action::StopUntilRecovery | Action::Restart | Action::Exit | Action::Include
+            ) || (matches!(op.action, Action::Sequence(_)) && op.extra["stage_running"]["kind"] == "operation");
         }
     }
 }

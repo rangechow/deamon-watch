@@ -4,11 +4,15 @@ mod admission;
 mod completion;
 mod control;
 mod dag;
+mod drain;
 mod execution;
 mod plan;
 mod recovery;
 mod sequences;
 mod tasks;
+mod verbs;
+pub(crate) use drain::blocking_drain;
+pub use verbs::catalog as verb_catalog;
 
 pub use admission::{Admission, Internal, SubmitReq, admit, parse_action, submit};
 pub use completion::{cancel, finalize};

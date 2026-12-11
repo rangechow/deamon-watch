@@ -38,7 +38,7 @@ impl LoadOptions {
 
 /// DW_ROOT routes the client/manager; it is not an implicit business configuration value.
 /// A service that intentionally needs a value with this name can declare it in YAML/env_files.
-fn inherited_environment(vars: impl IntoIterator<Item = (String, String)>) -> BTreeMap<String, String> {
+pub(crate) fn inherited_environment(vars: impl IntoIterator<Item = (String, String)>) -> BTreeMap<String, String> {
     vars.into_iter().filter(|(key, _)| key != "DW_ROOT").collect()
 }
 

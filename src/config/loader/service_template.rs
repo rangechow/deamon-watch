@@ -85,7 +85,7 @@ fn field_mut<'a>(node: &'a mut Node, key: &str) -> Option<&'a mut Node> {
     entries.iter_mut().find(|(name, _, _)| name == key).map(|(_, _, value)| value)
 }
 
-fn expand_command(command: &mut Node, sid: &str) {
+pub(super) fn expand_command(command: &mut Node, sid: &str) {
     expand_execution_context(command, sid);
     let literal: Vec<usize> = match command.get("literal_args").map(|n| &n.kind) {
         Some(NodeKind::Seq(indices)) => indices

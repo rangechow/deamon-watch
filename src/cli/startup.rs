@@ -137,13 +137,21 @@ pub(super) fn cmd_start(a: StartArgs) -> i32 {
                     h["project_id"].as_str().unwrap_or(""),
                     h["manager_run_id"].as_str().unwrap_or("")
                 );
+                start_conflict(&out, "project_mismatch", h, &cand.config_revision, "stop the existing project explicitly");
                 return 8;
             }
             if h["config_revision"] != cand.config_revision.as_str() {
                 eprintln!(
-                    "dw: a manager for project '{}' runs with a different effective configuration ({}); use 'dw config apply' to change it",
+                    "dw: a manager for project '{}' runs with a different effective configuration ({}); use 'dw config reload' for compatible changes or 'dw config apply' for manager replacement",
                     cand.config.project_id,
                     h["config_revision"].as_str().unwrap_or("")
+                );
+                start_conflict(
+                    &out,
+                    "config_mismatch",
+                    h,
+                    &cand.config_revision,
+                    "dw config reload -f <files> --yes; use config apply if reload requires manager replacement",
                 );
                 return 8;
             }
@@ -161,6 +169,7 @@ pub(super) fn cmd_start(a: StartArgs) -> i32 {
                 let want: std::collections::BTreeSet<String> = sel.iter().cloned().collect();
                 if want != included {
                     eprintln!("dw: the explicit service scope {want:?} differs from the managed scope {included:?}; use 'dw service include/exclude'");
+                    start_conflict(&out, "scope_mismatch", h, &cand.config_revision, "dw service include/exclude");
                     return 8;
                 }
             }
@@ -237,5 +246,11 @@ pub(super) fn cmd_start(a: StartArgs) -> i32 {
                 1
             }
         }
+    }
+}
+
+fn start_conflict(out: &Out, code: &str, hello: &Value, requested: &str, suggestion: &str) {
+    if out.json {
+        out.print(&json!({"output_version":1,"outcome":"error","items":[],"operation_id":null,"manager_run_id":hello["manager_run_id"],"current_config_revision":hello["config_revision"],"requested_config_revision":requested,"error":{"code":code,"message":suggestion}}), |_| String::new());
     }
 }

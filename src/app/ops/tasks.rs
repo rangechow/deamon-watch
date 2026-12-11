@@ -189,7 +189,7 @@ async fn run_target(m: &M, op: &Operation, action: &crate::config::ActionConfig,
             svc::append_message(&mut result, "task deadline reached before the next command");
             break;
         }
-        let spec = with_params(step, env);
+        let spec = with_params(&step.for_service(target), env);
         let (mut main, failures) = svc::run_command(
             m,
             &op.id,
@@ -218,7 +218,7 @@ async fn run_target(m: &M, op: &Operation, action: &crate::config::ActionConfig,
     }
     for (i, step) in action.cleanup.iter().enumerate() {
         let label = format!("cleanup[{i}]");
-        let spec = with_params(step, env);
+        let spec = with_params(&step.for_service(target), env);
         let (clean, mut failures) = svc::run_command(m, &op.id, target, &label, &spec, spec.timeout_or(60_000).dur(), true).await;
         if clean.outcome != Some(Outcome::Success) {
             // Retry the failed cleanup command, never an already successful business step.

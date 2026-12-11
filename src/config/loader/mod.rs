@@ -1,5 +1,6 @@
 //! Explicit file list → presence-aware merge → resolve env/paths → typed validation.
 
+mod action_template;
 mod checks;
 mod command;
 mod daemon;
@@ -22,6 +23,7 @@ mod validate;
 
 pub use diagnostics::{ConfigError, ConfigErrors, MAX_ERRORS};
 pub use environment::{interpolate, parse_env_file};
+pub(crate) use load::inherited_environment;
 pub use load::{LoadOptions, MAX_FILE_BYTES, MAX_FILES, load};
 pub use merge::merge;
 

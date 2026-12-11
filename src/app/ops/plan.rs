@@ -1,4 +1,4 @@
-use super::admission::parse_action;
+use super::verbs::resolve;
 use crate::app::{Core, Live, Manager};
 use crate::config::{Coupling, Management, ProjectConfig, TargetsFrom};
 use crate::store::model::*;
@@ -35,7 +35,10 @@ pub(super) fn impact(c: &Core, act: &Action, sel: &[String]) -> (String, bool) {
         .map(|(k, _)| k.clone())
         .collect();
     downstream.sort();
-    let disruptive = matches!(act, Action::Stop | Action::Restart | Action::Task(_) | Action::Sequence(_) | Action::Tool(_));
+    let disruptive = matches!(
+        act,
+        Action::Stop | Action::StopUntilRecovery | Action::Restart | Action::Task(_) | Action::Sequence(_) | Action::Tool(_)
+    );
     let interrupted = t.iter().filter(|x| x.2).count();
     let requires = disruptive && (interrupted > 1 || (interrupted >= 1 && !downstream.is_empty()));
     let d = crate::util::sha256_hex(
@@ -52,7 +55,16 @@ pub fn plan(m: &Manager, action: &str, targets: &[String]) -> Result<serde_json:
 
 pub fn plan_for(m: &Manager, action: &str, targets: &[String], principal: Option<u32>) -> Result<serde_json::Value, String> {
     let c = m.lock();
-    let act = parse_action(action).ok_or_else(|| format!("unknown action '{action}'"))?;
+    let act = resolve(&c.cfg, action).ok_or_else(|| {
+        format!(
+            "unknown verb '{action}'; available: {}",
+            super::verbs::catalog(&c.cfg)
+                .iter()
+                .filter_map(|v| v["name"].as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    })?;
     let sel = match &act {
         Action::Task(t) => {
             let task = c.cfg.actions.get(t).ok_or("unknown task")?;
@@ -112,6 +124,7 @@ pub fn plan_for(m: &Manager, action: &str, targets: &[String], principal: Option
         })
         .collect();
     let (digest, requires) = impact(&c, &act, &sel);
+    let revision = c.candidate.config_revision.clone();
     let plan_id = crate::util::new_id("plan");
     let expires = now_ms() + PLAN_TTL_MS;
     drop(c);
@@ -126,7 +139,7 @@ pub fn plan_for(m: &Manager, action: &str, targets: &[String], principal: Option
         plans.insert(
             plan_id.clone(),
             StoredPlan {
-                action: action.to_string(),
+                action: act.name(),
                 targets: sel.clone(),
                 impact_digest: digest.clone(),
                 expires_ms: expires,
@@ -134,29 +147,29 @@ pub fn plan_for(m: &Manager, action: &str, targets: &[String], principal: Option
             },
         );
     }
-    let c = m.lock();
     Ok(serde_json::json!({
         "plan_id": plan_id,
         "impact_digest": digest,
         "expires_ms": expires,
-        "action": action,
+        "action": act.name(),
+        "requested_action": action,
         "targets": targets,
         "strong_groups": groups,
         "out_of_scope_dependencies": out_of_scope,
         "affected_downstream": downstream,
-        "config_revision": c.candidate.config_revision,
+        "config_revision": revision,
         "requires_confirmation": requires,
     }))
 }
 
 /// Check the same frozen impact for service operations and interactive tools.
 pub fn validate_plan(m: &Manager, action: &str, targets: &[String], plan_id: Option<&str>) -> Result<(), (String, String)> {
-    let act = parse_action(action).ok_or_else(|| ("invalid_request".into(), "unknown action".into()))?;
+    let act = resolve(&m.cfg(), action).ok_or_else(|| ("invalid_request".into(), "unknown action".into()))?;
     let (digest, requires) = impact(&m.lock(), &act, targets);
     if let Some(id) = plan_id {
         let plans = m.plans.lock().unwrap();
         let plan = plans.get(id).ok_or_else(|| ("stale_plan".into(), "unknown plan; preview again".into()))?;
-        if plan.expires_ms <= now_ms() || plan.action != action || plan.targets != targets || plan.impact_digest != digest {
+        if plan.expires_ms <= now_ms() || plan.action != act.name() || plan.targets != targets || plan.impact_digest != digest {
             return Err(("stale_plan".into(), "operation targets or impact changed; preview again".into()));
         }
     } else if requires {

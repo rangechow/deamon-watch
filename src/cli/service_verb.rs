@@ -1,7 +1,7 @@
 //! Parsing and dispatch for configured `dw service <verb>` operations.
 
 use super::args::{TargetArgs, parse_kv};
-use super::request::{connect, submit_op};
+use super::request::submit_op;
 use clap::{CommandFactory, FromArgMatches, Parser};
 use std::path::PathBuf;
 
@@ -52,50 +52,7 @@ pub(super) async fn run(invocation: Invocation) -> i32 {
             return 2;
         }
     };
-    // Names are resolved from the manager's effective configuration, never guessed from a
-    // local file. Built-in commands are already handled by clap before reaching this entry.
-    let cl = match connect(&t.c, true).await {
-        Ok(cl) => cl,
-        Err(e) => {
-            eprintln!("dw: cannot resolve verb '{verb}': {e}");
-            return 2;
-        }
-    };
-    let cfg = match cl.get("/v1/config").await {
-        Ok(v) => v["config"].clone(),
-        Err(e) => {
-            eprintln!("dw: cannot read the effective configuration: {e}");
-            return 2;
-        }
-    };
-    let names_of = |key: &str| -> Vec<String> {
-        cfg.get(key)
-            .and_then(|v| v.as_object())
-            .map(|o| o.keys().cloned().collect())
-            .unwrap_or_default()
-    };
-    let sequences = names_of("sequences");
-    let actions = names_of("actions");
-    let action = if sequences.contains(&verb) {
-        if !params.is_empty() {
-            eprintln!("dw: sequence '{verb}' does not accept parameters");
-            return 2;
-        }
-        format!("sequence:{verb}")
-    } else if actions.contains(&verb) {
-        format!("task:{verb}")
-    } else {
-        let mut available = actions;
-        available.extend(sequences);
-        available.sort();
-        if available.is_empty() {
-            eprintln!("dw: unknown verb '{verb}'; this project declares no actions or sequences");
-        } else {
-            eprintln!("dw: unknown verb '{verb}'; available: {}", available.join(", "));
-        }
-        return 2;
-    };
-    submit_op(&action, &t.services, params, &t.c, t.wait, &t.wait_timeout, t.yes).await
+    submit_op(&verb, &t.services, params, &t.c, t.wait, &t.wait_timeout, t.yes).await
 }
 
 #[cfg(test)]

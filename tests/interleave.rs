@@ -1203,3 +1203,99 @@ fn config_reload_keeps_unchanged_file_tailers_and_partial_lines() {
     assert_eq!(records.iter().map(|record| record.seq).collect::<Vec<_>>(), [1, 2, 3]);
     assert!(records.iter().all(|record| record.generation == records[0].generation));
 }
+
+#[test]
+fn draining_reset_keeps_reserved_until_the_old_attempt_has_durably_finished() {
+    use dw::store::model::*;
+    let h = Harness::new(&fg_cfg(""));
+    h.wait_alive("a");
+    h.wait_idle();
+    h.rt.block_on(ops::recovery_control(&h.m, "pause", &["a".into()])).unwrap();
+    let hooks = h.hooks();
+    hooks.arm(dw::app::hooks::RUN_OP);
+    let recovery = accepted(h.rt.block_on(ops::admit(
+        &h.m,
+        ops::Internal {
+            action: Action::Restart,
+            source: Source::Recovery,
+            targets: vec!["a".into()],
+            attempt: true,
+            params: Default::default(),
+            extra: Value::Null,
+        },
+        None,
+        None,
+        Some(20_000),
+    )));
+    assert!(hooks.wait_arrived(dw::app::hooks::RUN_OP, 1, Duration::from_secs(5)));
+    let drain = accepted(h.submit(Action::RecoveryReset, &["a"], Source::Manual));
+    assert_eq!(h.m.lock().state.services["a"].budget.reserved.len(), 1);
+    assert!(matches!(h.submit(Action::Start, &["a"], Source::Manual), ops::Admission::Rejected { .. }));
+    hooks.release(dw::app::hooks::RUN_OP);
+    h.wait_idle();
+    let c = h.m.lock();
+    assert!(c.state.op(&recovery).unwrap().is_terminal());
+    assert_eq!(c.state.op(&drain).unwrap().outcome, Some(Outcome::Success));
+    assert_eq!(c.state.services["a"].budget.used, 0);
+    assert!(c.state.services["a"].budget.reserved.is_empty());
+    assert_eq!(c.state.services["a"].budget.next_allowed_ms, 0);
+}
+
+#[test]
+fn until_recovery_preemption_exempts_only_its_targets_and_stop_cancels_drain() {
+    use dw::store::model::*;
+    let h = Harness::new(&fg_cfg(""));
+    h.wait_alive("a");
+    h.wait_alive("b");
+    h.wait_idle();
+    h.rt.block_on(ops::recovery_control(&h.m, "pause", &["a".into(), "b".into()])).unwrap();
+    let hooks = h.hooks();
+    hooks.arm(dw::app::hooks::RUN_OP);
+    let old = accepted(h.submit(Action::Restart, &["a", "b"], Source::Recovery));
+    assert!(hooks.wait_arrived(dw::app::hooks::RUN_OP, 1, Duration::from_secs(5)));
+    let drain = accepted(h.submit(Action::RecoveryReset, &["a"], Source::Manual));
+    let stop = accepted(h.submit(Action::StopUntilRecovery, &["a"], Source::Manual));
+    hooks.release(dw::app::hooks::RUN_OP);
+    h.wait_idle();
+    let c = h.m.lock();
+    let a = &c.state.services["a"].uid;
+    let b = &c.state.services["b"].uid;
+    assert_eq!(c.state.op(&stop).unwrap().outcome, Some(Outcome::Success));
+    assert_eq!(c.state.op(&drain).unwrap().outcome, Some(Outcome::Cancelled));
+    assert_eq!(c.state.op(&drain).unwrap().extra["reset_applied"], false);
+    assert!(c.state.op(&old).unwrap().cancel_requested);
+    assert!(
+        !c.state
+            .suppressions
+            .iter()
+            .any(|s| s.kind == SuppressionKind::RecoveryCancel && s.targets.contains(a))
+    );
+    assert!(
+        c.state
+            .suppressions
+            .iter()
+            .any(|s| s.kind == SuppressionKind::RecoveryCancel && s.targets.contains(b))
+    );
+    assert_eq!(c.state.services["a"].desired, Desired::Running);
+}
+
+#[test]
+fn cancelling_a_draining_reset_does_not_fence_the_old_attempt() {
+    use dw::store::model::*;
+    let h = Harness::new(&fg_cfg(""));
+    h.wait_alive("a");
+    h.wait_idle();
+    h.rt.block_on(ops::recovery_control(&h.m, "pause", &["a".into()])).unwrap();
+    let hooks = h.hooks();
+    hooks.arm(dw::app::hooks::RUN_OP);
+    let old = accepted(h.submit(Action::Restart, &["a"], Source::Recovery));
+    assert!(hooks.wait_arrived(dw::app::hooks::RUN_OP, 1, Duration::from_secs(5)));
+    let drain = accepted(h.submit(Action::RecoveryReset, &["a"], Source::Manual));
+    h.rt.block_on(ops::cancel(&h.m, &drain)).unwrap();
+    hooks.release(dw::app::hooks::RUN_OP);
+    h.wait_idle();
+    let c = h.m.lock();
+    assert_eq!(c.state.op(&old).unwrap().outcome, Some(Outcome::Success));
+    assert_eq!(c.state.op(&drain).unwrap().outcome, Some(Outcome::Cancelled));
+    assert_eq!(c.state.op(&drain).unwrap().extra["reset_applied"], false);
+}

@@ -60,6 +60,9 @@ pub fn redacted(cfg: &ProjectConfig) -> Value {
 
 fn project_command(command: &mut Value) {
     let Some(object) = command.as_object_mut() else { return };
+    if object.remove("runtime_template").is_some() {
+        object.insert("runtime_binding".into(), Value::String("service_id".into()));
+    }
     if let Some(args) = object.remove("argv") {
         object.insert("command".into(), args);
     }

@@ -2,6 +2,7 @@
 
 pub mod loader;
 pub mod model;
+pub(crate) mod runtime_template;
 mod selection;
 mod view;
 pub mod yaml;

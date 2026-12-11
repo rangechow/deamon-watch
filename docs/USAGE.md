@@ -236,7 +236,8 @@ services:
 | 服务环境文件的值 | 未加引号、双引号值支持；单引号值原样保留 |
 | `literal_args` 指定的命令参数 | 原样保留，由脚本自身处理变量 |
 | 配置键、服务/日志源 ID、depends_on、分组成员、枚举和类型字段 | 不作为服务模板展开 |
-| 项目 `root_dir/env/env_files`、actions、tools、sequences | 没有唯一的加载期服务上下文，不自动绑定服务 ID |
+| actions 步骤的 command/cwd/env 及其前后步骤、cleanup | 从 0.16.0 起按当前目标在执行时绑定，见下文 |
+| 项目 `root_dir/env/env_files`、tools、sequences | 没有唯一的加载期服务上下文，不自动绑定服务 ID |
 
 公共模板仍按各字段既有的 defaults 支持范围声明，例如 `defaults.daemon.start.cwd`、`defaults.checks.hang.exec.cwd`、`defaults.hooks.on_down.cwd`。服务级 `cwd`、`env`、`env_files` 放在具体服务下；本次不新增对应的 defaults 字段。命令对象本身只支持 `env`，不支持 `env_files`。
 
@@ -249,7 +250,7 @@ services:
 
 其他 `${VAR}` 保持所在字段既有的环境插值或字面语义；环境变量展开结果不再次替换服务 ID。所有支持字段中，`$${DW_SERVICE_ID}` 产生字面文本 `${DW_SERVICE_ID}`。展示名、资源键、进程名约束和 HTTP 匹配内容只解释这个服务 ID 引用及其转义，保留其他美元文本。服务环境文件的单引号值完全原样保留，与 YAML 字符串外层引号的含义不同。
 
-维护动作的目标由运行时指定，仍使用显式 Shell 中的 `$DW_SERVICE_ID` 或脚本请求上下文。Shell 正文可继续用 `literal_args: [2]` 保持原样，并通过独立参数 `"${DW_SERVICE_ID}"` 传入服务名。新支持字段中原来依赖用户自定义 `DW_SERVICE_ID` 的配置，升级后改用真实服务 ID；若需要用户值，请改用自定义变量名。
+维护动作从 0.16.0 起支持普通 command/cwd/env 中的 `${DW_SERVICE_ID}`，也可以继续使用显式 Shell 中的 `$DW_SERVICE_ID` 或脚本请求上下文。Shell 正文可继续用 `literal_args: [2]` 保持原样，并通过独立参数 `"${DW_SERVICE_ID}"` 传入服务名。新支持字段中原来依赖用户自定义 `DW_SERVICE_ID` 的配置，升级后改用真实服务 ID；若需要用户值，请改用自定义变量名。
 
 用 `dw config show-effective -f dw.yaml --format json` 可查看各服务已经展开的命令、cwd 和路径；环境值继续脱敏。候选存储最终值，热加载后用于后续命令，不自动重启已有实例。不引入 `{SERVER}` 等额外模板语法。
 
@@ -616,7 +617,7 @@ dw service clean_start -s db --yes --wait   # sequences.clean_start
 dw task run cleartsm -s db --wait # 等价别名，行为完全相同
 ```
 
-动词按管理器的**有效配置**解析：先看内置动作，再看 `sequences`，最后看 `actions`。因此一个名字在项目里只能指一件事——序列不得与维护动作或内置动词重名，配置校验会直接拒绝这类声明。名字写错时命令会列出可用的动作与序列，并以退出码 2 结束；连不上管理器时也直接报错，不会猜测命名空间。
+动词按管理器的**有效配置**解析：先看内置动作，再看 `sequences`，最后看 `actions`。序列不得与维护动作或原有内置动词重名，配置校验会直接拒绝这类声明。历史维护动作若与内置动词重名，配置校验会警告，裸名仍指内置；通过 `task run <名称>` 或显式 `task:<名称>` 调用该维护动作。名字写错时命令会列出可用的动作与序列，并以退出码 2 结束；连不上管理器时也直接报错，不会猜测命名空间。
 
 查询动词 `list`、`plan`、`deps` 和帮助入口 `help` 也属于序列保留名。自定义动词支持全局 `--root` 放在动词前后，`--help` 输出到标准输出并返回 0。维护动作可使用与 `dw task run` 相同的 `--param name=value` 和 `--params-file params.json`；同名参数按既有规则由参数文件覆盖命令行值。
 
@@ -779,3 +780,57 @@ TUI 会在配置版本变化后刷新服务、维护命令和工具声明，保�
 | 校验通过，启动或等待仍失败 | 校验不会运行业务命令。核对配置中的解释器、命令的 `cwd`、文件权限及依赖状态。先看 `dw operation list`，再查该操作和 `dw events --tail 30`。demo 的 `db` 适配器日志可用 `dw logs --service db --source actions` 查看。 |
 | `LIVE` 显示 `unknown` 或服务没有自动拉起 | 对照 `dw status --format json` 中的观测原因、恢复预算及阻塞项，再看 `dw suppression list`。先修复定位、脚本或业务故障。恢复预算耗尽后可用 `dw recovery reset -s <服务ID>` 重置次数；若该服务声明了 `recovery.stable_reset`，持续存活达到窗口也会自动重置，`last_reset_source` 区分是 `explicit` 还是 `stable_window`。人工停服用 `service start` 恢复。 |
 | 需要保留现场或检查磁盘状态 | 管理器在线时运行 `dw diag bundle -o ./dw-diag`，默认收集管理器诊断信息并排除业务日志。管理器已退出后，运行 `dw state check --project demo` 校验该项目的持久状态并列出备份。 |
+
+
+## 0.16.0：声明式维护与恢复控制
+
+维护动作每个目标的 `cwd`、普通 `command` 参数及 `env` 值均支持 `${DW_SERVICE_ID}`，包括 action cleanup 和命令前后步骤。静态 targets 与 targets_from: runtime 使用同一规则：
+
+```yaml
+actions:
+  cleartsm:
+    targets_from: runtime
+    pause_recovery: true
+    steps:
+      - command: [./admin.sh, cleartsm, '${DW_SERVICE_ID}']
+        cwd: '/opt/app/${DW_SERVICE_ID}/script'
+sequences:
+  clean_start:
+    targets_from: runtime
+    stages:
+      - task: cleartsm
+      - operation: start
+```
+
+执行 `dw service clean_start -s svc --wait` 即可。普通环境变量仍在加载期解析，缺失时报 missing_env；原文服务 ID 引用在执行时按真实目标绑定，同名用户环境变量不能覆盖。`$${DW_SERVICE_ID}` 是字面文本，literal_args 原样传参，普通环境展开结果不二次扫描。相对 cwd 和未声明 cwd 的步骤仍以项目根目录为基准；相对 executable 根据该命令的最终 cwd 定位。失败清理保存已绑定的具体命令，后续配置变化不改写它。
+
+`dw service plan cleartsm -s svc`、`dw service cleartsm -s svc` 与 API 使用同一解析。`dw service list --verbs` 列出类型、显式名称、目标来源及参数。API `/v1/plans` 和 `/v1/operations` 接受裸自定义动词，仍接受 task:/sequence:；预览和提交可以混用同一动作的别名，配置切换后旧计划失效。序列中的 task/operation 仍分别表示维护脚本与生命周期阶段。
+
+```sh
+# 持续停服，之后用 service start 恢复运行意图
+dw service stop -s svc --wait
+# 仅执行本次停止，保留原运行意图，随后允许按既有策略恢复
+dw service stop -s svc --until-recovery --wait
+dw service plan stop -s svc --until-recovery
+```
+
+`--until-recovery` 不保证停服窗口，`--wait` 只确认本次停止；恢复可能在返回前后已经发生。它不解除原有暂停，不清预算或退避，也不把原先 stopped 的目标改成 running。API 可提交 `action: stop, stop_mode: until_recovery`（缺省 persistent），计划接口使用同样字段；标准动作身份为 stop_until_recovery。
+
+维护期间可先 recovery pause，再 stop --until-recovery，完成后 recovery resume。业务脚本直接启动服务后，原运行意图仍有效。`service start` 不解除 UserPause，`recovery resume` 不改写持续停服意图。
+
+```sh
+# 即时清历史计数，保留在途预留；返回 accounts/pending_operations
+dw recovery reset -s svc
+# 先排空旧操作，再原子重置所有目标
+dw recovery reset -s svc --drain --wait --timeout 60s --wait-timeout 90s
+```
+
+`--drain` 创建可通过 operation get/cancel 查询或取消的持久操作。受理时阻止目标的新恢复和冲突控制，旧操作自然收尾；检查和查询继续。全部目标的旧操作、reserved、执行器核实及必要清理均完成后才同次清零 used/退避并推进 epoch，保留既有 UserPause 等其他暂停。新的普通 stop 保持优先，可中止尚未提交的排空；原有维护任务的独占规则仍适用。
+
+`--wait` 只控制客户端等待，不改变即时 reset 的业务含义。客户端等待超时退出 4，后台排空继续，输出操作 ID；`--timeout` 控制服务端排空期限（默认 600s），到期不执行 reset、释放自身屏障并报告阻塞对象。取消或未知执行不会强清 reserved。排空成功保证的是提交时刻的账目边界，之后新的恢复仍会正常记次。管理器中断未完成排空时记录 unknown，不自动重放重置。
+
+API 既可提交标准动作 recovery_reset，也可 POST `/v1/recovery/reset`，传 `targets`、`drain: true` 和可选 timeout_ms/request_id。成功结果在操作 extra 中包含 reset_applied、drained、accounts、blocked_by。
+
+`deployment init` 可以重复执行，会补目录并读取已有部署记录。`start` 仅在项目、有效配置与显式管理范围一致时返回 existing；配置变化使用 config reload，需替换管理器的变更使用 config apply。start 冲突仍退出 8，JSON error.code 分别为 config_mismatch/project_mismatch/scope_mismatch。start、reload、apply 均过滤继承的路由变量 DW_ROOT；YAML/env_files 显式声明仍有效，其他继承环境仍参与配置摘要。reload/apply 使用 manager 启动时捕获的基础环境。
+
+升级到 0.16.0 时状态格式升为 2，首次启动会备份并迁移旧状态，旧二进制拒绝读取新格式。含 action 动态模板的冻结候选使用格式 2；旧候选不重新解释，无动态模板的候选保持原格式和摘要。启用后不要用旧二进制直接接续新状态。

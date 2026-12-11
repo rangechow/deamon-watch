@@ -84,6 +84,9 @@ pub enum Concurrency {
 /// level deep by construction.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CommandSpec {
+    /// Compiled service bindings for project actions; absent in older frozen commands.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_template: Option<super::runtime_template::RuntimeCommand>,
     /// Private wire name retained for frozen-candidate digests and pending cleanups.
     /// YAML and public config views use `command`.
     pub argv: Vec<String>,
@@ -589,7 +592,15 @@ impl FrozenCandidate {
         let body = serde_json::to_vec(&(&config, &sources)).expect("serialize");
         let candidate_digest = crate::util::sha256_hex(&body);
         FrozenCandidate {
-            format: 1,
+            format: if config
+                .actions
+                .values()
+                .any(|a| a.steps.iter().chain(&a.cleanup).any(CommandSpec::has_runtime_template))
+            {
+                2
+            } else {
+                1
+            },
             config,
             config_revision,
             sources,
@@ -598,6 +609,9 @@ impl FrozenCandidate {
     }
 
     pub fn verify(&self) -> Result<(), String> {
+        if !matches!(self.format, 1 | 2) {
+            return Err(format!("unsupported candidate format {}", self.format));
+        }
         let body = serde_json::to_vec(&(&self.config, &self.sources)).map_err(|e| e.to_string())?;
         if crate::util::sha256_hex(&body) != self.candidate_digest {
             return Err("candidate digest mismatch".into());

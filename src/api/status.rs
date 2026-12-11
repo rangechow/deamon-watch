@@ -202,3 +202,8 @@ pub(super) async fn conditions(
         let _ = tokio::time::timeout_at(deadline, rx.changed()).await;
     }
 }
+
+pub(super) async fn verbs(State(ctx): State<Ctx>, ConnectInfo(peer): ConnectInfo<Peer>, h: HeaderMap) -> Result<Json<Value>, ApiError> {
+    authorize(&ctx, &peer, &h, Cap::Read)?;
+    Ok(envelope(&ctx.m, None, "success", crate::app::ops::verb_catalog(&ctx.m.cfg())))
+}

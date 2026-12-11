@@ -1,4 +1,3 @@
-use super::command::{CmdKind, Steps, decode_command};
 use super::diagnostics::Ctx;
 use super::environment::{env_layer, interpolate};
 use super::fields::Obj;
@@ -105,7 +104,7 @@ pub(super) fn decode_action(cx: &mut Ctx, aid: &str, n: &Node, root: &Path, penv
                 NodeKind::Seq(v) => v
                     .iter()
                     .enumerate()
-                    .filter_map(|(i, x)| decode_command(cx, x, &format!("{}[{i}]", o.p(k)), CmdKind::Plain, Steps::Allowed, root, penv, res))
+                    .filter_map(|(i, x)| super::action_template::decode(cx, x, &format!("{}[{i}]", o.p(k)), root, penv, res))
                     .collect(),
                 _ => {
                     cx.err("invalid_type", Some(&n.loc), &o.p(k), "expected list of commands");

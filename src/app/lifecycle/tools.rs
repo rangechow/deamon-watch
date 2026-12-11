@@ -119,6 +119,9 @@ pub async fn start_tool(m: &M, tool: &str, session: Option<String>, confirmed_pl
         {
             return Err(("capacity_exceeded".into(), "too many tools running or awaiting cleanup".into()));
         }
+        if let Some(owner) = crate::app::ops::blocking_drain(&c, &t.targets) {
+            return Err(("conflict".into(), format!("budget reset {owner} is draining these targets")));
+        }
         for sid in &t.targets {
             if cfg.services.get(sid).is_some_and(|s| s.management == crate::config::Management::Observe) {
                 return Err(("forbidden".into(), format!("'{sid}' is observe-only")));

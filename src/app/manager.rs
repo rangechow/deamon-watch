@@ -139,7 +139,7 @@ impl Manager {
             hook_log: Mutex::new(Vec::new()),
             hooks_arc: Arc::new(hooks::Hooks::default()),
             state_hooks: super::state_hooks::Dispatcher::default(),
-            launch_env,
+            launch_env: crate::config::loader::inherited_environment(launch_env),
             diag: Mutex::new(crate::output::DiagState::default()),
         })
     }

@@ -18,6 +18,8 @@ pub struct SubmitReq {
     pub manager_run_id: Option<String>,
     pub expected_config_revision: Option<String>,
     pub action: String,
+    #[serde(default)]
+    pub stop_mode: Option<StopMode>,
     /// service ids and/or group names (`@group`)
     pub targets: Vec<String>,
     #[serde(default)]
@@ -65,6 +67,8 @@ pub fn parse_action(s: &str) -> Option<Action> {
     Some(match s {
         "start" => Action::Start,
         "stop" => Action::Stop,
+        "stop_until_recovery" => Action::StopUntilRecovery,
+        "recovery_reset" => Action::RecoveryReset,
         "restart" => Action::Restart,
         "reload" => Action::Reload,
         "include" => Action::Include,
@@ -76,8 +80,19 @@ pub fn parse_action(s: &str) -> Option<Action> {
     })
 }
 
-fn request_digest(project: &str, run: &str, action: &Action, targets: &[String], params: &BTreeMap<String, String>, cfg_rev: &str) -> String {
-    let v = serde_json::json!({"p": project, "r": run, "a": action.name(), "t": targets, "params": params, "c": cfg_rev});
+fn request_digest(
+    project: &str,
+    run: &str,
+    action: &Action,
+    targets: &[String],
+    params: &BTreeMap<String, String>,
+    cfg_rev: &str,
+    timeout_ms: Option<u64>,
+) -> String {
+    let mut v = serde_json::json!({"p": project, "r": run, "a": action.name(), "t": targets, "params": params, "c": cfg_rev});
+    if let Some(timeout) = timeout_ms {
+        v["timeout_ms"] = timeout.into();
+    }
     crate::util::sha256_hex(v.to_string().as_bytes())
 }
 
@@ -92,9 +107,21 @@ pub struct Internal {
 
 /// Public admission for API requests.
 pub async fn submit(m: &M, req: SubmitReq, source: Source) -> Admission {
-    let Some(action) = parse_action(&req.action) else {
+    let (resolved, resolved_revision) = {
+        let c = m.lock();
+        (super::verbs::resolve(&c.cfg, &req.action), c.candidate.config_revision.clone())
+    };
+    let Some(mut action) = resolved else {
         return reject("invalid_request", format!("unknown action '{}'", req.action));
     };
+    if let Some(mode) = req.stop_mode {
+        if action != Action::Stop {
+            return reject("invalid_request", "stop_mode requires action=stop");
+        }
+        if mode == StopMode::UntilRecovery {
+            action = Action::StopUntilRecovery;
+        }
+    }
     if matches!(action, Action::Tool(_)) {
         return reject("invalid_request", "create tool tasks through the tools endpoint");
     }
@@ -112,6 +139,9 @@ pub async fn submit(m: &M, req: SubmitReq, source: Source) -> Admission {
     let targets = {
         let c = m.lock();
         config_revision = c.candidate.config_revision.clone();
+        if config_revision != resolved_revision {
+            return reject("stale_plan", "configuration changed during name resolution");
+        }
         if let Some(e) = &req.expected_config_revision
             && e != &c.candidate.config_revision
         {
@@ -179,7 +209,7 @@ pub async fn submit(m: &M, req: SubmitReq, source: Source) -> Admission {
                 match p {
                     None => return reject("stale_plan", "unknown or expired plan; preview again"),
                     Some(p) if p.expires_ms <= now_ms() => return reject("stale_plan", "plan expired; preview again"),
-                    Some(p) if p.action != req.action || p.targets != targets => {
+                    Some(p) if p.action != action.name() || p.targets != targets => {
                         return reject("stale_plan", "plan was made for a different action or target set");
                     }
                     Some(p) if p.impact_digest != digest => {
@@ -243,8 +273,13 @@ pub async fn submit(m: &M, req: SubmitReq, source: Source) -> Admission {
 
 /// Core admission: validation, dedupe, claims and intent, persisted atomically.
 pub async fn admit(m: &M, mut int: Internal, request_id: Option<String>, session: Option<String>, timeout_ms: Option<u64>) -> Admission {
-    if matches!(int.action, Action::Sequence(_)) && !int.params.is_empty() {
-        return reject("invalid_request", "sequences do not accept parameters; invoke the declared task directly");
+    if let Action::Sequence(name) = &int.action
+        && !int.params.is_empty()
+    {
+        return reject(
+            "invalid_request",
+            format!("sequence '{name}' does not accept parameters; invoke the declared task directly"),
+        );
     }
     let op_id;
     let before_state;
@@ -284,7 +319,15 @@ pub async fn admit(m: &M, mut int: Internal, request_id: Option<String>, session
         before_state = c.state.clone();
         let cfg = c.cfg.clone();
         let run = m.ident.manager_run_id.clone();
-        let digest = request_digest(&m.ident.project_id, &run, &int.action, &int.targets, &int.params, &c.candidate.config_revision);
+        let digest = request_digest(
+            &m.ident.project_id,
+            &run,
+            &int.action,
+            &int.targets,
+            &int.params,
+            &c.candidate.config_revision,
+            timeout_ms,
+        );
         if let Some(rid) = &request_id
             && let Some(r) = c.state.requests.get(rid)
         {
@@ -299,12 +342,21 @@ pub async fn admit(m: &M, mut int: Internal, request_id: Option<String>, session
         if let Some(r) = &c.restricted {
             return reject("manager_restricted", r.clone());
         }
+        if let Some(owner) = super::drain::blocking_drain(&c, &int.targets) {
+            if !matches!(int.action, Action::Stop | Action::StopUntilRecovery | Action::Exit) && int.source != Source::ManagerExit {
+                return Admission::Rejected {
+                    code: "conflict".into(),
+                    message: "budget reset is draining these targets".into(),
+                    blocking_operation: Some(owner),
+                };
+            }
+        }
         // Capacity is checked before the operation is registered: refusing here keeps the
         // failure explicit instead of turning it into a failed commit later (§6.1, §13.3).
-        if let Some(e) = crate::app::manager::capacity_error_for_locked(&c, matches!(int.action, Action::Stop | Action::Exit)) {
+        if let Some(e) = crate::app::manager::capacity_error_for_locked(&c, matches!(int.action, Action::Stop | Action::StopUntilRecovery | Action::Exit)) {
             return reject("capacity_exceeded", e);
         }
-        if c.exiting.is_some() && !matches!(int.action, Action::Stop | Action::Exit) && int.source != Source::ManagerExit {
+        if c.exiting.is_some() && !matches!(int.action, Action::Stop | Action::StopUntilRecovery | Action::Exit) && int.source != Source::ManagerExit {
             return reject("conflict", "manager is exiting; new mutations are rejected");
         }
         // Capacity is split into independent pools so one overloaded class cannot starve the
@@ -314,14 +366,14 @@ pub async fn admit(m: &M, mut int: Internal, request_id: Option<String>, session
         let (mut ordinary, mut stops, mut tasks) = (0u64, 0u64, 0u64);
         for o in inflight {
             match o.action {
-                Action::Stop | Action::Exit | Action::Apply => stops += 1,
+                Action::Stop | Action::StopUntilRecovery | Action::Exit | Action::Apply => stops += 1,
                 Action::Task(_) | Action::Sequence(_) | Action::Tool(_) => tasks += 1,
                 _ => ordinary += 1,
             }
         }
         match &int.action {
             // preemptive control work may always use its reserved slots
-            Action::Stop | Action::Exit | Action::Apply => {
+            Action::Stop | Action::StopUntilRecovery | Action::Exit | Action::Apply => {
                 if stops >= cfg.limits.stop_reserve.max(1) {
                     return reject(
                         "capacity_exceeded",
@@ -346,14 +398,15 @@ pub async fn admit(m: &M, mut int: Internal, request_id: Option<String>, session
                 return reject("invalid_request", format!("unknown service '{t}'"));
             };
             let rec = c.state.services.get(t).filter(|r| r.included);
-            if !matches!(int.action, Action::Stop | Action::Exit | Action::Apply)
-                && rec.is_some_and(|r| {
-                    c.state
-                        .safety_blocks
-                        .iter()
-                        .any(|b| b.service_uid == r.uid && b.kind == BlockKind::DeclaredCleanup)
-                })
-            {
+            if !matches!(
+                int.action,
+                Action::RecoveryReset | Action::Stop | Action::StopUntilRecovery | Action::Exit | Action::Apply
+            ) && rec.is_some_and(|r| {
+                c.state
+                    .safety_blocks
+                    .iter()
+                    .any(|b| b.service_uid == r.uid && b.kind == BlockKind::DeclaredCleanup)
+            }) {
                 return reject("conflict", format!("'{t}' has unfinished declared cleanup; run recovery retry-cleanup first"));
             }
             match &int.action {
@@ -398,7 +451,7 @@ pub async fn admit(m: &M, mut int: Internal, request_id: Option<String>, session
         }
         // claims & merge
         let mut blocking = None;
-        for t in &int.targets {
+        for t in int.targets.iter().filter(|_| int.action != Action::RecoveryReset) {
             if let Some(cl) = c.rt.get(t).and_then(|r| r.claim.clone()).filter(|cl| c.claim_active(cl)) {
                 let Some(o) = c.state.op(&cl) else {
                     // A service stop cannot cancel a PTY task through op_cancel. The
@@ -437,7 +490,7 @@ pub async fn admit(m: &M, mut int: Internal, request_id: Option<String>, session
                 blocking = Some(o.id.clone());
             }
         }
-        let preempt = matches!(int.action, Action::Stop | Action::Exit) || int.source == Source::ManagerExit;
+        let preempt = matches!(int.action, Action::Stop | Action::StopUntilRecovery | Action::Exit) || int.source == Source::ManagerExit;
 
         if let Some(b) = &blocking
             && !preempt
@@ -462,14 +515,36 @@ pub async fn admit(m: &M, mut int: Internal, request_id: Option<String>, session
         // fences first (stop wins over in-flight starts)
         if preempt {
             bump_fence(&mut c, &int.targets);
-            if let Some(b) = &blocking {
-                if let Some(o) = c.state.op_mut(b)
-                    && (matches!(o.action, Action::Start | Action::Restart) || o.source == Source::Recovery || o.source == Source::PlannedStart)
-                {
+            let interrupted: Vec<_> = c
+                .state
+                .operations
+                .iter()
+                .filter(|o| {
+                    !o.is_terminal()
+                        && o.targets.iter().any(|t| int.targets.contains(&t.service_id))
+                        && (matches!(o.action, Action::Start | Action::Restart | Action::RecoveryReset)
+                            || matches!(o.source, Source::Recovery | Source::PlannedStart))
+                })
+                .map(|o| o.id.clone())
+                .collect();
+            for b in interrupted {
+                if let Some(o) = c.state.op_mut(&b) {
+                    if !o.cancel_requested && int.action == Action::StopUntilRecovery {
+                        let exempt: Vec<_> = o
+                            .targets
+                            .iter()
+                            .filter(|t| int.targets.contains(&t.service_id))
+                            .map(|t| t.uid.clone())
+                            .collect();
+                        if !o.extra.is_object() {
+                            o.extra = serde_json::json!({});
+                        }
+                        o.extra["replaced_by_until_recovery"] = serde_json::json!({"operation_id":op_id,"targets":exempt});
+                    }
                     o.cancel_requested = true;
                 }
-                if let Some(t) = m.op_cancel.lock().unwrap().get(b) {
-                    t.cancel()
+                if let Some(t) = m.op_cancel.lock().unwrap().get(&b) {
+                    t.cancel();
                 }
             }
         }
@@ -526,6 +601,17 @@ pub async fn admit(m: &M, mut int: Internal, request_id: Option<String>, session
         match &int.action {
             Action::Start | Action::Restart if int.source == Source::Manual => {
                 apply_manual_start_intent(&mut c.state, &op.targets);
+            }
+            Action::RecoveryReset | Action::StopUntilRecovery => {
+                let id = c.state.next_id("sup");
+                c.state.suppressions.push(Suppression {
+                    id,
+                    kind: SuppressionKind::TaskPause,
+                    root_operation_id: Some(op.id.clone()),
+                    targets: op.targets.iter().map(|t| t.uid.clone()).collect(),
+                    reason: format!("{} in progress", op.action.name()),
+                    created_ms: now,
+                });
             }
             Action::Sequence(name) if cfg.sequences.get(name).is_some_and(|s| s.pause_recovery) => {
                 let targets: BTreeSet<_> = op.targets.iter().map(|t| t.uid.clone()).filter(|uid| !uid.is_empty()).collect();
@@ -590,7 +676,7 @@ pub async fn admit(m: &M, mut int: Internal, request_id: Option<String>, session
                 },
             );
         }
-        if !preempt || blocking.is_none() {
+        if int.action != Action::RecoveryReset && (!preempt || blocking.is_none()) {
             for t in &int.targets {
                 c.rt(t).claim = Some(op_id.clone());
             }

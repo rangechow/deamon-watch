@@ -49,6 +49,11 @@ pub async fn finalize(m: &M, op_id: &str, forced: Option<Outcome>, error: Option
             if agg == Outcome::Success && o.items.iter().any(|i| i.cleanup.as_deref() == Some("incomplete")) {
                 agg = Outcome::Failed;
             }
+            if o.action == Action::RecoveryReset { agg = super::drain::finish(c, &o, agg); }
+            if o.action == Action::StopUntilRecovery {
+                let results: Vec<_> = o.targets.iter().map(|t| serde_json::json!({"service_id":t.service_id,"desired_after":c.state.services.get(&t.service_id).map(|r| r.desired),"last_observed_recovery_blockers":c.rt.get(&t.service_id).map(|rt| &rt.recovery_blockers)})).collect();
+                if let Some(op) = c.state.op_mut(op_id) { op.extra = serde_json::json!({"stop_mode":"until_recovery","recovery_evaluation":"pending","note":"wait confirms this stop only; recovery may already restart the service","targets":results}); }
+            }
             let now = now_ms();
             // Establish cancellation protection before atomically dropping the task pause.
             record_cancellation(c, &o, false);
@@ -157,17 +162,31 @@ pub async fn cancel(m: &M, op_id: &str) -> Result<(), (String, String)> {
             ));
         }
         let t: Vec<String> = o.targets.iter().map(|t| t.service_id.clone()).collect();
-        bump_fence(&mut c, &t);
+        if o.action != Action::RecoveryReset {
+            bump_fence(&mut c, &t);
+        }
         t
     };
     let _ = targets;
-    m.persist(|c| {
-        if let Some(o) = c.state.op_mut(op_id) {
-            o.cancel_requested = true;
-        }
-    })
-    .await
-    .map_err(|e| ("storage_unavailable".to_string(), e))?;
+    let cancelled = m
+        .persist(|c| {
+            if let Some(o) = c.state.op_mut(op_id) {
+                if o.phase == Phase::Terminal {
+                    return false;
+                }
+                o.cancel_requested = true;
+                if let Some(extra) = o.extra.as_object_mut() {
+                    extra.remove("replaced_by_until_recovery");
+                }
+                return true;
+            }
+            false
+        })
+        .await
+        .map_err(|e| ("storage_unavailable".to_string(), e))?;
+    if !cancelled {
+        return Err(("conflict".into(), "operation already finished".into()));
+    }
     m.op_token(op_id).cancel();
     Ok(())
 }

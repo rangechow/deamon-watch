@@ -25,8 +25,9 @@ pub async fn recovery_control(m: &M, verb: &str, targets: &[String]) -> Result<s
     let verb = verb.to_string();
     let r = m
         .persist(|c| {
+            if verb == "reset" && super::drain::blocking_drain(c, &sel).is_some() { return Err(("conflict".into(), "a draining reset is active".into())); }
             let set: BTreeSet<String> = uids.iter().map(|(_, u)| u.clone()).collect();
-            match verb.as_str() {
+            Ok(match verb.as_str() {
                 "pause" => {
                     let id = c.state.next_id("sup");
                     c.state.suppressions.push(Suppression {
@@ -51,23 +52,14 @@ pub async fn recovery_control(m: &M, verb: &str, targets: &[String]) -> Result<s
                     serde_json::json!({"resumed": uids.iter().map(|(s, _)| s).collect::<Vec<_>>()})
                 }
                 _ => {
-                    let now = now_ms();
-                    for (sid, _) in &uids {
-                        if let Some(r) = c.state.services.get_mut(sid) {
-                            r.budget.epoch += 1;
-                            r.budget.used = 0;
-                            r.budget.next_allowed_ms = 0;
-                            r.budget.last_reset_source = Some(ResetSource::Explicit);
-                            r.budget.last_reset_ms = Some(now);
-                            // pending reservations keep counting
-                        }
-                    }
-                    serde_json::json!({"reset": uids.iter().map(|(s, _)| s).collect::<Vec<_>>()})
+                    let targets: Vec<_> = uids.iter().map(|(sid, _)| sid.clone()).collect();
+                    super::drain::reset(c, &targets);
+                    serde_json::json!({"reset": targets, "reset_applied":true,"drained":false,"accounts":super::drain::accounts(c,&targets),"pending_operations":c.state.operations.iter().filter(|op| !op.is_terminal() && op.targets.iter().any(|t| targets.contains(&t.service_id))).map(|op| op.id.clone()).collect::<Vec<_>>()})
                 }
-            }
+            })
         })
         .await
-        .map_err(|e| ("storage_unavailable".to_string(), e))?;
+        .map_err(|e| ("storage_unavailable".to_string(), e))??;
     spawn_reconsider(m.clone());
     Ok(r)
 }

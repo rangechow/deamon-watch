@@ -1599,63 +1599,65 @@ services:
 /// and the pre-migration file is kept.
 #[test]
 fn older_state_format_is_migrated() {
-    let e = Env::new();
-    let cfg = e.write("c.yaml", &fg_config(""));
-    let c = cfg.to_str().unwrap();
-    e.dw(&["start", "-f", c]);
-    e.wait_for("alive", |e| e.svc("a")["observed_liveness"] == "alive" && e.svc("b")["operation"].is_null());
-    let run1 = e.json(&["status"])["manager_run_id"].as_str().unwrap().to_string();
-    let (code, _, _) = e.dw(&["manager", "shutdown", "--wait"]);
-    assert_eq!(code, 0);
-    // rewrite state.json as "format 0" with a consistent payload hash (as an old dw would have)
-    let sd = e.root.path().join("projects/t");
-    let sp = sd.join("state.json");
-    let v: Value = serde_json::from_slice(&std::fs::read(&sp).unwrap()).unwrap();
-    let payload = v["payload"].to_string();
-    let raw = payload.as_bytes();
-    let sha = {
-        use sha2::Digest as _;
-        let mut h = sha2::Sha256::new();
-        h.update(raw);
-        hex::encode(h.finalize())
-    };
-    let old = json!({
-        "format_version": 0,
-        "project_id": v["project_id"], "store_id": v["store_id"],
-        "revision": v["revision"], "previous_revision": v["previous_revision"],
-        "commit_id": v["commit_id"], "saved_at": v["saved_at"],
-        "payload_bytes": raw.len(), "payload_sha256": sha,
-        "payload": v["payload"],
-    });
-    std::fs::write(&sp, serde_json::to_vec(&old).unwrap()).unwrap();
-    // the marker still says the old version too
-    let mp = sd.join("project.json");
-    let mut m: Value = serde_json::from_slice(&std::fs::read(&mp).unwrap()).unwrap();
-    m["format_version"] = json!(0);
-    std::fs::write(&mp, serde_json::to_vec(&m).unwrap()).unwrap();
-    // state check reports the pending migration instead of pretending it is current
-    let (code, out, _) = e.dw(&["state", "check", "--project", "t"]);
-    assert_eq!(code, 0, "{out}");
-    assert!(out.contains("older format 0"), "{out}");
-    // the next start migrates, keeps running the same project, and writes a backup
-    let (code, out, err) = e.dw(&["start", "-f", c]);
-    assert_eq!(code, 0, "{out}{err}");
-    let backups = std::fs::read_dir(sd.join("backups"))
-        .unwrap()
-        .flatten()
-        .map(|f| f.file_name().to_string_lossy().into_owned())
-        .filter(|n| n.contains("format-0"))
-        .count();
-    assert!(backups >= 1, "pre-migration state must be kept");
-    let st = e.json(&["status"]);
-    assert!(st["manager_status"].as_str().unwrap().contains("serving"), "{st}");
-    assert_ne!(st["manager_run_id"].as_str().unwrap(), run1.as_str());
-    e.wait_for("a alive after migration", |e| e.svc("a")["observed_liveness"] == "alive");
-    // the file now carries the current format
-    let now: Value = serde_json::from_slice(&std::fs::read(&sp).unwrap()).unwrap();
-    assert_eq!(now["format_version"], 1);
-    let (code, _, _) = e.dw(&["manager", "shutdown", "--wait"]);
-    assert_eq!(code, 0);
+    for format in 0..dw::store::FORMAT_VERSION {
+        let e = Env::new();
+        let cfg = e.write("c.yaml", &fg_config(""));
+        let c = cfg.to_str().unwrap();
+        e.dw(&["start", "-f", c]);
+        e.wait_for("alive", |e| e.svc("a")["observed_liveness"] == "alive" && e.svc("b")["operation"].is_null());
+        let run1 = e.json(&["status"])["manager_run_id"].as_str().unwrap().to_string();
+        let (code, _, _) = e.dw(&["manager", "shutdown", "--wait"]);
+        assert_eq!(code, 0);
+        // rewrite state.json as an older format with a consistent payload hash (as an old dw would have)
+        let sd = e.root.path().join("projects/t");
+        let sp = sd.join("state.json");
+        let v: Value = serde_json::from_slice(&std::fs::read(&sp).unwrap()).unwrap();
+        let payload = v["payload"].to_string();
+        let raw = payload.as_bytes();
+        let sha = {
+            use sha2::Digest as _;
+            let mut h = sha2::Sha256::new();
+            h.update(raw);
+            hex::encode(h.finalize())
+        };
+        let old = json!({
+            "format_version": format,
+            "project_id": v["project_id"], "store_id": v["store_id"],
+            "revision": v["revision"], "previous_revision": v["previous_revision"],
+            "commit_id": v["commit_id"], "saved_at": v["saved_at"],
+            "payload_bytes": raw.len(), "payload_sha256": sha,
+            "payload": v["payload"],
+        });
+        std::fs::write(&sp, serde_json::to_vec(&old).unwrap()).unwrap();
+        // the marker still says the old version too
+        let mp = sd.join("project.json");
+        let mut m: Value = serde_json::from_slice(&std::fs::read(&mp).unwrap()).unwrap();
+        m["format_version"] = json!(format);
+        std::fs::write(&mp, serde_json::to_vec(&m).unwrap()).unwrap();
+        // state check reports the pending migration instead of pretending it is current
+        let (code, out, _) = e.dw(&["state", "check", "--project", "t"]);
+        assert_eq!(code, 0, "{out}");
+        assert!(out.contains(&format!("older format {format}")), "{out}");
+        // the next start migrates, keeps running the same project, and writes a backup
+        let (code, out, err) = e.dw(&["start", "-f", c]);
+        assert_eq!(code, 0, "{out}{err}");
+        let backups = std::fs::read_dir(sd.join("backups"))
+            .unwrap()
+            .flatten()
+            .map(|f| f.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains(&format!("format-{format}")))
+            .count();
+        assert!(backups >= 1, "pre-migration state must be kept");
+        let st = e.json(&["status"]);
+        assert!(st["manager_status"].as_str().unwrap().contains("serving"), "{st}");
+        assert_ne!(st["manager_run_id"].as_str().unwrap(), run1.as_str());
+        e.wait_for("a alive after migration", |e| e.svc("a")["observed_liveness"] == "alive");
+        // the file now carries the current format
+        let now: Value = serde_json::from_slice(&std::fs::read(&sp).unwrap()).unwrap();
+        assert_eq!(now["format_version"], dw::store::FORMAT_VERSION);
+        let (code, _, _) = e.dw(&["manager", "shutdown", "--wait"]);
+        assert_eq!(code, 0);
+    }
 }
 
 /// A foreground process group that survives SIGKILL keeps its target occupied with a durable

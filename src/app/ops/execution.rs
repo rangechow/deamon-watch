@@ -87,6 +87,10 @@ pub async fn run_op(m: M, op_id: String) {
     m.budget.commit(crate::app::budget::Class::Completion, &op_id);
     let Some(op) = m.lock().state.op(&op_id).cloned() else { return };
     let targets: Vec<String> = op.targets.iter().map(|t| t.service_id.clone()).collect();
+    if op.action == Action::RecoveryReset {
+        super::drain::run(&m, &op).await;
+        return;
+    }
     if let Err(e) = acquire_claims(&m, &op_id, &targets, op.deadline_ms).await {
         finalize(&m, &op_id, Some(Outcome::TimedOut), Some(e)).await;
         return;
@@ -97,7 +101,7 @@ pub async fn run_op(m: M, op_id: String) {
             run_dag(&m, &op, &targets, Dir::Forward).await;
             None
         }
-        Action::Stop => {
+        Action::Stop | Action::StopUntilRecovery => {
             run_dag(&m, &op, &targets, Dir::Reverse).await;
             None
         }
@@ -210,7 +214,7 @@ pub async fn run_op(m: M, op_id: String) {
             m.budget.finish(crate::app::budget::Class::Completion, &op_id);
             return;
         }
-        Action::Tool(_) => None,
+        Action::Tool(_) | Action::RecoveryReset => None,
     };
     if op.source == Source::Recovery && op.extra.get("trigger").and_then(|v| v.as_str()) == Some("hang") {
         crate::app::observe::confirm_hang_recovery(&m, &op_id, &targets).await;

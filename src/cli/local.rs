@@ -10,7 +10,19 @@ pub(super) fn cmd_validate(files: &[PathBuf], c: &Common) -> i32 {
     let out = Out::new(c);
     match crate::config::load(&crate::config::LoadOptions::from_process_env(files.to_vec())) {
         Ok(cand) => {
-            let v = json!({"output_version": 1, "outcome": "valid", "project_id": cand.config.project_id, "config_revision": cand.config_revision, "candidate_digest": cand.candidate_digest, "services": cand.config.services.keys().collect::<Vec<_>>(), "sources": cand.sources});
+            let warnings: Vec<_> = crate::app::ops::verb_catalog(&cand.config)
+                .into_iter()
+                .filter(|v| v["bare_available"] == false)
+                .collect();
+            if !out.json {
+                for warning in &warnings {
+                    eprintln!(
+                        "warning: action {} is available as {}: {}",
+                        warning["name"], warning["action"], warning["warning"]
+                    );
+                }
+            }
+            let v = json!({"warnings":warnings,"output_version": 1, "outcome": "valid", "project_id": cand.config.project_id, "config_revision": cand.config_revision, "candidate_digest": cand.candidate_digest, "services": cand.config.services.keys().collect::<Vec<_>>(), "sources": cand.sources});
             out.print(&v, |v| {
                 format!(
                     "valid: project {} ({} services), config {}",

@@ -16,12 +16,18 @@ use std::time::Duration;
 #[serde(deny_unknown_fields)]
 pub(super) struct PlanReq {
     action: String,
+    stop_mode: Option<StopMode>,
     targets: Vec<String>,
 }
 
 pub(super) async fn plans(State(ctx): State<Ctx>, ConnectInfo(peer): ConnectInfo<Peer>, h: HeaderMap, Json(r): Json<PlanReq>) -> Result<Json<Value>, ApiError> {
     authorize(&ctx, &peer, &h, Cap::Read)?;
-    let p = ops::plan_for(&ctx.m, &r.action, &r.targets, peer.uid).map_err(|e| err("invalid_request", e))?;
+    let action = match r.stop_mode {
+        Some(_) if r.action != "stop" => return Err(err("invalid_request", "stop_mode requires action=stop")),
+        Some(StopMode::UntilRecovery) => "stop_until_recovery",
+        _ => &r.action,
+    };
+    let p = ops::plan_for(&ctx.m, action, &r.targets, peer.uid).map_err(|e| err("invalid_request", e))?;
     let mut j = envelope(&ctx.m, None, "success", vec![]);
     j.0["plan"] = p;
     Ok(j)
@@ -164,21 +170,55 @@ pub(super) struct TargetsReq {
     targets: Vec<String>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct RecoveryReq {
+    #[serde(default)]
+    targets: Vec<String>,
+    #[serde(default)]
+    drain: bool,
+    timeout_ms: Option<u64>,
+    request_id: Option<String>,
+}
+
 pub(super) async fn recovery(
     State(ctx): State<Ctx>,
     ConnectInfo(peer): ConnectInfo<Peer>,
     h: HeaderMap,
     Path(verb): Path<String>,
-    Json(r): Json<TargetsReq>,
-) -> Result<Json<Value>, ApiError> {
+    Json(r): Json<RecoveryReq>,
+) -> Result<Response, ApiError> {
     authorize(&ctx, &peer, &h, Cap::Control)?;
+    if r.drain {
+        if verb != "reset" {
+            return Err(err("invalid_request", "drain is only valid for reset"));
+        }
+        return admission_response(
+            &ctx.m,
+            ops::submit(
+                &ctx.m,
+                SubmitReq {
+                    action: "recovery_reset".into(),
+                    targets: r.targets,
+                    timeout_ms: r.timeout_ms,
+                    request_id: r.request_id,
+                    ..Default::default()
+                },
+                Source::Manual,
+            )
+            .await,
+        );
+    }
+    if r.timeout_ms.is_some() || r.request_id.is_some() {
+        return Err(err("invalid_request", "timeout_ms and request_id require drain"));
+    }
     let v = match verb.as_str() {
         "pause" | "resume" | "reset" | "retry-cleanup" => ops::recovery_control(&ctx.m, &verb, &r.targets).await,
         "reverify" => ops::reverify(&ctx.m, &r.targets).await,
         _ => return Err(err("not_found", "unknown recovery verb")),
     }
     .map_err(|(c, m)| err(&c, m))?;
-    Ok(envelope(&ctx.m, None, "success", vec![v]))
+    Ok(envelope(&ctx.m, None, "success", vec![v]).into_response())
 }
 
 pub(super) async fn list_suppressions(State(ctx): State<Ctx>, ConnectInfo(peer): ConnectInfo<Peer>, h: HeaderMap) -> Result<Json<Value>, ApiError> {

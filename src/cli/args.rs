@@ -216,9 +216,20 @@ pub struct TargetArgs {
 
 #[derive(Subcommand, Debug)]
 pub enum ServiceCmd {
-    List(CommonOnly),
+    List {
+        #[arg(long)]
+        verbs: bool,
+        #[command(flatten)]
+        c: Common,
+    },
     Start(TargetArgs),
-    Stop(TargetArgs),
+    Stop {
+        #[command(flatten)]
+        target: TargetArgs,
+        /// Stop once, preserving intent and allowing subsequent recovery
+        #[arg(long)]
+        until_recovery: bool,
+    },
     Restart(TargetArgs),
     Reload(TargetArgs),
     /// Include services into management (first inclusion starts enabled services)
@@ -228,6 +239,8 @@ pub enum ServiceCmd {
     /// Show impact plan without changing anything
     Plan {
         action: String,
+        #[arg(long)]
+        until_recovery: bool,
         #[arg(long, short = 's', value_delimiter = ',', required = true)]
         services: Vec<String>,
         #[command(flatten)]
@@ -289,7 +302,16 @@ pub struct WaitArgs {
 pub enum RecoveryCmd {
     Pause(TargetArgs),
     Resume(TargetArgs),
-    Reset(TargetArgs),
+    Reset {
+        #[command(flatten)]
+        target: TargetArgs,
+        /// Drain in-flight work before atomically resetting the budget
+        #[arg(long)]
+        drain: bool,
+        /// Server-side drain deadline (independent of --wait-timeout)
+        #[arg(long, default_value = "600s", requires = "drain")]
+        timeout: String,
+    },
     /// Re-verify safety blocks (executors/orphans) and clear those proven resolved
     Reverify(TargetArgs),
     /// Retry declared cleanup for an interrupted or incomplete maintenance task

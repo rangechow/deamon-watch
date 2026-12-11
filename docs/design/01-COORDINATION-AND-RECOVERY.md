@@ -123,7 +123,7 @@ stop/cancel 保存失败时保留本运行的内存阻断，返回未持久确�
 
 ## 5. 准入矩阵与来源
 
-`source` 固定区分 manual、recovery、planned_start、maintenance 和 manager_exit。退出停止不写人工停服意图；人工 stop 则必须写持续停服。操作来源在受理时冻结，不能在失败后改名来绕过预算或暂停。
+`source` 固定区分 manual、recovery、planned_start、maintenance 和 manager_exit。退出停止不写人工停服意图；普通人工 stop 写持续停服。0.16.0 的显式 stop --until-recovery 保留原运行意图，按本次停止来源记录取消豁免，并在停止完成后按原策略重新评估恢复资格。操作来源在受理时冻结，不能在失败后改名来绕过预算或暂停。
 
 | 当前条件 | 明确人工启停/重启 | 自动恢复 / 计划启动 |
 |---|---|---|

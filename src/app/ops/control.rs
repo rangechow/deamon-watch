@@ -50,6 +50,11 @@ pub(crate) fn record_cancellation(c: &mut Core, op: &Operation, reconciling: boo
     let targets: BTreeSet<String> = op
         .targets
         .iter()
+        .filter(|t| {
+            !op.extra["replaced_by_until_recovery"]["targets"]
+                .as_array()
+                .is_some_and(|targets| targets.iter().any(|uid| uid.as_str() == Some(&t.uid)))
+        })
         .filter(|t| reconciling || kind == SuppressionKind::RecoveryCancel || c.rt.get(&t.service_id).map(|r| r.obs.liveness != Live::Alive).unwrap_or(true))
         .map(|t| t.uid.clone())
         .collect();
@@ -81,6 +86,12 @@ pub(crate) fn record_cancellation(c: &mut Core, op: &Operation, reconciling: boo
 /// Tool pauses have separate task records and are left to the tool lifecycle.
 pub(crate) fn release_finished_task_pauses(state: &mut State) {
     let finished: BTreeSet<_> = state.operations.iter().filter(|o| o.phase == Phase::Terminal).map(|o| o.id.clone()).collect();
+    let drains: BTreeSet<_> = state
+        .operations
+        .iter()
+        .filter(|o| o.action == Action::RecoveryReset)
+        .map(|o| o.id.clone())
+        .collect();
     let unresolved: BTreeSet<_> = state
         .safety_blocks
         .iter()
@@ -89,7 +100,9 @@ pub(crate) fn release_finished_task_pauses(state: &mut State) {
         .collect();
     for suppression in &mut state.suppressions {
         if suppression.kind == SuppressionKind::TaskPause && suppression.root_operation_id.as_ref().is_some_and(|id| finished.contains(id)) {
-            suppression.targets.retain(|uid| unresolved.contains(uid));
+            suppression
+                .targets
+                .retain(|uid| unresolved.contains(uid) && !suppression.root_operation_id.as_ref().is_some_and(|id| drains.contains(id)));
         }
     }
     state.suppressions.retain(|s| !s.targets.is_empty());

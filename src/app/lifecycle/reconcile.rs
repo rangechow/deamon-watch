@@ -61,6 +61,12 @@ pub(super) async fn reconcile(m: &M, opts: &BootOpts, cand: &crate::config::Froz
         }).map(|o| o.id.clone()).collect();
         for id in prev_ops {
             let o = c.state.op(&id).cloned().unwrap();
+            // A terminal reset and its budget boundary were one committed snapshot.
+            // result_pending only meant the old waiter had not received its ACK yet.
+            if o.action == Action::RecoveryReset && o.phase == Phase::Terminal {
+                if let Some(record) = c.state.op_mut(&id) { record.result_pending = false; }
+                continue;
+            }
             let is_handoff_apply = apply_op.as_deref() == Some(id.as_str());
             if is_handoff_apply {
                 continue;

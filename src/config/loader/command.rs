@@ -193,6 +193,7 @@ pub(super) fn decode_command(
     let timeout = o.dur_opt(cx, "timeout", true);
     let nested = decode_steps(cx, &o, steps, default_cwd, &env, res);
     Some(CommandSpec {
+        runtime_template: None,
         argv,
         cwd,
         env,

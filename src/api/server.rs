@@ -4,7 +4,7 @@ use super::logs::{events, log_sources, logs};
 use super::manager::{manager_recover, shutdown, storage_retry};
 use super::operations::{cancel_op, get_op, get_request, list_ops, list_suppressions, plans, recovery, release_suppression, submit};
 use super::sessions::{create_session, end_session, list_sessions, resume_session, session_activity};
-use super::status::{conditions, dependencies, health, hello, services};
+use super::status::{conditions, dependencies, health, hello, services, verbs};
 use super::tools::{attach_tool, get_tool, list_tools, start_tool, stop_tool};
 use crate::app::M;
 use axum::Router;
@@ -56,6 +56,7 @@ fn router(ctx: Ctx) -> Router {
         .route("/v1/hello", get(hello))
         .route("/v1/health", get(health))
         .route("/v1/services", get(services))
+        .route("/v1/service-verbs", get(verbs))
         .route("/v1/dependencies", get(dependencies))
         .route("/v1/config", get(config))
         .route("/v1/config/preview", post(config_preview))

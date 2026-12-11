@@ -13,19 +13,9 @@ use serde_json::json;
 
 pub(super) async fn dispatch(cmd: Cmd) -> i32 {
     match cmd {
-        Cmd::Status(c) | Cmd::Service(ServiceCmd::List(c)) => {
-            let out = Out::new(&c.c);
-            match connect(&c.c, false).await {
-                Ok(cl) => match cl.get("/v1/services").await {
-                    Ok(v) => {
-                        out.print(&v, render_services);
-                        0
-                    }
-                    Err(e) => out.fail(&e),
-                },
-                Err(e) => out.fail(&e),
-            }
-        }
+        Cmd::Service(ServiceCmd::List { verbs: true, c }) => simple_get(&c, "/v1/service-verbs", |v| serde_json::to_string_pretty(&v["items"]).unwrap()).await,
+        Cmd::Service(ServiceCmd::List { verbs: false, c }) => dispatch_status(c).await,
+        Cmd::Status(c) => dispatch_status(c.c).await,
         Cmd::Service(ServiceCmd::Deps(c)) => {
             simple_get(&c.c, "/v1/dependencies", |v| {
                 v["items"]
@@ -48,7 +38,21 @@ pub(super) async fn dispatch(cmd: Cmd) -> i32 {
             })
             .await
         }
-        Cmd::Service(ServiceCmd::Plan { action, services, c }) => {
+        Cmd::Service(ServiceCmd::Plan {
+            action,
+            services,
+            c,
+            until_recovery,
+        }) => {
+            let action = if until_recovery {
+                if action != "stop" {
+                    eprintln!("dw: --until-recovery requires stop");
+                    return 2;
+                }
+                "stop_until_recovery".to_string()
+            } else {
+                action
+            };
             let out = Out::new(&c);
             match connect(&c, false).await {
                 Ok(cl) => match cl.post("/v1/plans", &json!({"action": action, "targets": services})).await {
@@ -64,7 +68,7 @@ pub(super) async fn dispatch(cmd: Cmd) -> i32 {
         Cmd::Service(sc) => {
             let (action, t) = match sc {
                 ServiceCmd::Start(t) => ("start", t),
-                ServiceCmd::Stop(t) => ("stop", t),
+                ServiceCmd::Stop { target, until_recovery } => (if until_recovery { "stop_until_recovery" } else { "stop" }, target),
                 ServiceCmd::Restart(t) => ("restart", t),
                 ServiceCmd::Reload(t) => ("reload", t),
                 ServiceCmd::Include(t) => ("include", t),
@@ -205,11 +209,28 @@ pub(super) async fn dispatch(cmd: Cmd) -> i32 {
                 }
             }
         }
+        Cmd::Recovery(RecoveryCmd::Reset {
+            target: t,
+            drain: true,
+            timeout,
+        }) => {
+            super::request::submit_op_timeout(
+                "recovery_reset",
+                &t.services,
+                Default::default(),
+                &t.c,
+                t.wait,
+                &t.wait_timeout,
+                t.yes,
+                Some(dur(&timeout).as_millis() as u64),
+            )
+            .await
+        }
         Cmd::Recovery(r) => {
             let (verb, t) = match r {
                 RecoveryCmd::Pause(t) => ("pause", t),
                 RecoveryCmd::Resume(t) => ("resume", t),
-                RecoveryCmd::Reset(t) => ("reset", t),
+                RecoveryCmd::Reset { target, .. } => ("reset", target),
                 RecoveryCmd::Reverify(t) => ("reverify", t),
                 RecoveryCmd::RetryCleanup(t) => ("retry-cleanup", t),
             };
@@ -383,5 +404,19 @@ pub(super) async fn dispatch(cmd: Cmd) -> i32 {
             c,
         }) => cmd_reload(files, yes, &wait_timeout, &c).await,
         _ => 2,
+    }
+}
+
+async fn dispatch_status(c: super::args::Common) -> i32 {
+    let out = Out::new(&c);
+    match connect(&c, false).await {
+        Ok(cl) => match cl.get("/v1/services").await {
+            Ok(v) => {
+                out.print(&v, render_services);
+                0
+            }
+            Err(e) => out.fail(&e),
+        },
+        Err(e) => out.fail(&e),
     }
 }

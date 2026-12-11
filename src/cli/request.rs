@@ -35,6 +35,19 @@ pub(super) async fn submit_op(
     wait_timeout: &str,
     yes: bool,
 ) -> i32 {
+    submit_op_timeout(action, services, params, c, wait, wait_timeout, yes, None).await
+}
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn submit_op_timeout(
+    action: &str,
+    services: &[String],
+    params: std::collections::BTreeMap<String, String>,
+    c: &Common,
+    wait: bool,
+    wait_timeout: &str,
+    yes: bool,
+    timeout_ms: Option<u64>,
+) -> i32 {
     let out = Out::new(c);
     let cl = match connect(c, true).await {
         Ok(x) => x,
@@ -51,7 +64,7 @@ pub(super) async fn submit_op(
         Err(code) => return code,
     };
     let rid = cl.new_request_id();
-    let body = json!({"request_id": rid, "project_id": cl.hello["project_id"], "manager_run_id": cl.run_id(), "expected_config_revision": cl.hello["config_revision"], "action": action, "targets": services, "params": params, "confirmed_plan_id": plan_id});
+    let body = json!({"request_id": rid, "project_id": cl.hello["project_id"], "manager_run_id": cl.run_id(), "expected_config_revision": cl.hello["config_revision"], "action": action, "targets": services, "params": params, "timeout_ms": timeout_ms, "confirmed_plan_id": plan_id});
     let v = match cl.post("/v1/operations", &body).await {
         Ok((_, v)) => v,
         Err(ClientError::Connect(e)) => {
