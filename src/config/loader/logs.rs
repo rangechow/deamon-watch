@@ -3,12 +3,12 @@
 use super::diagnostics::Ctx;
 use super::environment::interpolate;
 use super::fields::Obj;
-use super::paths::{Res, normalize};
+use super::paths::{Res, resolve_glob};
 use super::service_template::bind_service_id;
 use crate::config::model::LogSourceConfig;
 use crate::config::yaml::{NodeKind, Scalar};
 use std::collections::BTreeMap;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 pub(super) fn decode_logs(cx: &mut Ctx, service: &Obj<'_>, cwd: &Path, env: &BTreeMap<String, String>, res: &Res, sid: &str) -> Vec<LogSourceConfig> {
     let Some(node) = service.get("logs") else { return Vec::new() };
@@ -94,49 +94,10 @@ fn patterns(cx: &mut Ctx, log: &Obj<'_>, key: &str, cwd: &Path, env: &BTreeMap<S
             continue;
         };
         let Some(value) = expanded(cx, value, &field, env, sid) else { continue };
-        if let Err(error) = glob::Pattern::new(&value) {
-            cx.err("invalid_value", Some(&entry.loc), &field, format!("invalid glob pattern: {error}"));
-            continue;
+        match resolve_glob(cwd, &value) {
+            Ok(pattern) => result.push(pattern),
+            Err(error) => cx.err("invalid_value", Some(&entry.loc), &field, error),
         }
-        if parent_after_glob(Path::new(&value)) {
-            cx.err(
-                "invalid_value",
-                Some(&entry.loc),
-                &field,
-                "'..' is only allowed before the first glob component",
-            );
-            continue;
-        }
-        let pattern = if Path::new(&value).is_absolute() {
-            normalize(Path::new(&value))
-        } else {
-            let Some(cwd) = cwd.to_str() else {
-                cx.err(
-                    "invalid_value",
-                    Some(&entry.loc),
-                    &field,
-                    "glob patterns require a UTF-8 service working directory",
-                );
-                continue;
-            };
-            // The service directory is literal even if it contains '[', '*' or '?'.
-            // Parent components can only occur in the literal prefix, so
-            // normalization cannot erase any wildcard directory constraints.
-            normalize(&PathBuf::from(glob::Pattern::escape(cwd)).join(value))
-        };
-        result.push(pattern);
     }
     result
-}
-
-fn parent_after_glob(path: &Path) -> bool {
-    let mut glob_seen = false;
-    for component in path.components() {
-        match component {
-            Component::ParentDir if glob_seen => return true,
-            Component::Normal(name) if name.to_string_lossy().contains(['*', '?', '[', ']']) => glob_seen = true,
-            _ => {}
-        }
-    }
-    false
 }

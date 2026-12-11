@@ -133,6 +133,13 @@ pub enum Inspector {
         /// The business guarantees "file missing" means not running (see protocol §5.3).
         missing_means_absent: bool,
     },
+    /// A glob locator uses the same PID-file identity checks after resolving candidates.
+    /// Kept separate so existing literal PID-file candidates retain their wire bytes.
+    PidGlob {
+        path: PathBuf,
+        expect_exe: Option<String>,
+        missing_means_absent: bool,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

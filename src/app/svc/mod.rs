@@ -7,6 +7,7 @@ mod daemon;
 mod foreground;
 mod gate;
 mod inspection;
+mod pidfile;
 mod request;
 mod service;
 mod simple;

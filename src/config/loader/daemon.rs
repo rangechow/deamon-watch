@@ -2,9 +2,9 @@
 
 use super::command::{CmdKind, Steps, decode_command};
 use super::diagnostics::Ctx;
-use super::environment::interpolate;
 use super::fields::Obj;
 use super::paths::Res;
+use super::pid_file::decode_pid_file;
 use crate::config::model::*;
 use crate::config::yaml::Node;
 use crate::util::Millis;
@@ -46,16 +46,7 @@ pub(super) fn decode_daemon(
         d.get(k)
             .and_then(|r| decode_command(cx, r, &d.p(k), CmdKind::Script, Steps::Allowed, cwd, senv, res))
     };
-    let pid = d.get("pid_file").and_then(|pn| {
-        let po = Obj::new(cx, pn, &d.p("pid_file"), &["path", "expect_exe", "missing_means_absent"])?;
-        let p = po.str_req(cx, "path")?;
-        let p = interpolate(&p, senv).map_err(|e| cx.err("missing_env", None, &po.p("path"), e)).ok()?;
-        Some(Inspector::PidFile {
-            path: res.path(cwd, &p),
-            expect_exe: po.str_opt(cx, "expect_exe"),
-            missing_means_absent: po.bool_or(cx, "missing_means_absent", false),
-        })
-    });
+    let pid = d.get("pid_file").and_then(|node| decode_pid_file(cx, node, &d.p("pid_file"), cwd, senv, res));
     if let Some(ic) = &inspect_cmd
         && (!cx.partial || d.get("inspect").and_then(|n| n.get("response")).is_some())
         && !ic.response.is_structured()

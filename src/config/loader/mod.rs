@@ -11,6 +11,7 @@ mod load;
 mod logs;
 mod merge;
 mod paths;
+mod pid_file;
 mod project;
 mod sequences;
 mod service;
@@ -44,3 +45,6 @@ mod service_template_tests;
 
 #[cfg(test)]
 mod state_hooks_tests;
+
+#[cfg(test)]
+mod pid_glob_tests;
