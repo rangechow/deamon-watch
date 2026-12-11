@@ -113,6 +113,17 @@ fn confirmation_uses_expanded_preview_targets_even_after_selection_changes() {
     u.on_key(key(KeyCode::Char('y')), &tx);
     assert!(matches!(rx.try_recv().unwrap(),Cmd::Submit { targets,plan_id,.. } if targets==["b","a"] && plan_id.as_deref()==Some("p1")));
 }
+
+#[test]
+fn all_filter_uses_every_service_unless_an_explicit_all_group_exists() {
+    let (mut u, _, _) = ui();
+    u.service_query = "@all".into();
+    assert_eq!(u.services(), u.all_services());
+    u.snap["groups"]["all"] = json!({"members": ["a"]});
+    assert_eq!(u.services().iter().map(|s| s["service_id"].as_str().unwrap()).collect::<Vec<_>>(), ["a"]);
+    u.snap["groups"]["all"] = json!({"members": []});
+    assert!(u.services().is_empty());
+}
 #[test]
 fn unavailable_actions_and_read_only_tools_do_not_send_commands() {
     let (mut u, tx, mut rx) = ui();

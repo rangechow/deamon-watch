@@ -117,6 +117,16 @@ pub(super) fn cmd_start(a: StartArgs) -> i32 {
         eprintln!("dw: configuration declares project '{}', not '{p}'", cand.config.project_id);
         return 2;
     }
+    let selected = match a.services.as_deref() {
+        Some(names) => match cand.config.resolve_selection(names) {
+            Ok(ids) => Some(ids),
+            Err(error) => {
+                eprintln!("dw: service selection: {error}");
+                return 2;
+            }
+        },
+        None => None,
+    };
     // existing manager?
     match rt().block_on(Client::connect(None, false)) {
         Ok(cl) => {
@@ -137,7 +147,7 @@ pub(super) fn cmd_start(a: StartArgs) -> i32 {
                 );
                 return 8;
             }
-            if let Some(sel) = &a.services {
+            if let Some(sel) = &selected {
                 let svc = rt().block_on(cl.get("/v1/services")).unwrap_or(Value::Null);
                 let included: std::collections::BTreeSet<String> = svc["items"]
                     .as_array()
@@ -148,7 +158,7 @@ pub(super) fn cmd_start(a: StartArgs) -> i32 {
                             .collect()
                     })
                     .unwrap_or_default();
-                let want: std::collections::BTreeSet<String> = cand.config.resolve_selection(sel).unwrap_or_default().into_iter().collect();
+                let want: std::collections::BTreeSet<String> = sel.iter().cloned().collect();
                 if want != included {
                     eprintln!("dw: the explicit service scope {want:?} differs from the managed scope {included:?}; use 'dw service include/exclude'");
                     return 8;

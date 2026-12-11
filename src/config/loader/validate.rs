@@ -69,14 +69,6 @@ pub(super) fn validate_references(cx: &mut Ctx, cfg: &ProjectConfig) {
                 format!("resource_key '{k}' also claimed by '{other}'"),
             );
         }
-        if s.recovery.on_hang == OnHang::Restart && s.hang_check.is_none() {
-            cx.err(
-                "invalid_value",
-                None,
-                &format!("services.{sid}.recovery.on_hang"),
-                "on_hang: restart requires checks.hang",
-            );
-        }
     }
 }
 

@@ -136,9 +136,10 @@ impl Ui {
             .filter(|s| {
                 self.service_query.split_whitespace().all(|word| {
                     if let Some(group) = word.strip_prefix('@') {
-                        self.snap["groups"][group]["members"]
-                            .as_array()
-                            .is_some_and(|members| members.iter().any(|m| m == &s["service_id"]))
+                        (group == "all" && self.snap["groups"].get("all").is_none())
+                            || self.snap["groups"][group]["members"]
+                                .as_array()
+                                .is_some_and(|members| members.iter().any(|m| m == &s["service_id"]))
                     } else {
                         let id = s["service_id"].as_str().unwrap_or("");
                         format!(

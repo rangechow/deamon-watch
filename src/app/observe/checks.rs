@@ -168,8 +168,8 @@ pub async fn confirm_hang_recovery(m: &M, op_id: &str, targets: &[String]) {
                     let hs = c.rt(sid).hang.get_or_insert_with(|| HangState::new(true));
                     hs.last_at_ms = now_ms();
                     hs.last_reason = verdict.1;
-                    fold_verdict(hs, verdict.0, check.failure_threshold, check.success_threshold);
-                    hs.confirmed_hung == Some(false) && hs.status == HangStatus::Pass
+                    fold_instance_verdict(hs, &inst.instance_id, verdict.0, check.failure_threshold, check.success_threshold);
+                    hs.confirmed_instance_id.as_deref() == Some(inst.instance_id.as_str()) && hs.confirmed_hung == Some(false) && hs.status == HangStatus::Pass
                 } else {
                     false
                 };
@@ -258,9 +258,9 @@ pub(super) async fn apply_verdict(m: &M, sid: &str, inst: &InstanceRecord, genr:
         }
         hs.last_at_ms = now_ms();
         hs.last_reason = v.1.clone();
-        fold_verdict(hs, v.0, h.failure_threshold, h.success_threshold);
+        fold_instance_verdict(hs, &inst.instance_id, v.0, h.failure_threshold, h.success_threshold);
         let in_grace = now_ms() - started < h.startup_grace.0 as i64;
-        let t = hs.confirmed_hung == Some(true) && !in_grace;
+        let t = hs.confirmed_instance_id.as_deref() == Some(inst.instance_id.as_str()) && hs.confirmed_hung == Some(true) && !in_grace;
         m.touch(&mut c);
         t
     };
@@ -270,6 +270,21 @@ pub(super) async fn apply_verdict(m: &M, sid: &str, inst: &InstanceRecord, genr:
             m.event("hang", &format!("{sid}: business hang confirmed; considering restart"));
             consider_recovery(m, sid, true).await;
         }
+    }
+}
+
+/// Only a threshold-reaching result can transfer the confirmed assessment to an
+/// instance. Replacement resets the streaks, while retaining the old assessment for
+/// diagnostics until the replacement has supplied enough evidence of its own.
+fn fold_instance_verdict(hs: &mut HangState, instance_id: &str, v: Verdict, failure_threshold: u32, success_threshold: u32) {
+    fold_verdict(hs, v, failure_threshold, success_threshold);
+    let confirmed = match v {
+        Verdict::Fail => hs.fail_streak >= failure_threshold,
+        Verdict::Pass => hs.success_streak >= success_threshold,
+        Verdict::Unknown => false,
+    };
+    if confirmed {
+        hs.confirmed_instance_id = Some(instance_id.into());
     }
 }
 
@@ -361,5 +376,49 @@ mod tests {
             }
         }
         assert_eq!(h.confirmed_hung, Some(false));
+    }
+
+    #[test]
+    fn replacement_must_reach_its_own_threshold_before_inheriting_a_confirmation() {
+        let mut h = hs();
+        for _ in 0..3 {
+            fold_instance_verdict(&mut h, "old", Verdict::Fail, 3, 2);
+        }
+        assert_eq!(h.confirmed_hung, Some(true));
+        assert_eq!(h.confirmed_instance_id.as_deref(), Some("old"));
+        // Replacement resets streaks, retaining the old assessment until the new
+        // process supplies a confirmed result of its own.
+        h.fail_streak = 0;
+        h.success_streak = 0;
+        h.status = HangStatus::Checking;
+        for _ in 0..2 {
+            fold_instance_verdict(&mut h, "new", Verdict::Fail, 3, 2);
+            assert_eq!(h.confirmed_instance_id.as_deref(), Some("old"));
+        }
+        fold_instance_verdict(&mut h, "new", Verdict::Fail, 3, 2);
+        assert_eq!(h.confirmed_instance_id.as_deref(), Some("new"));
+        fold_instance_verdict(&mut h, "new", Verdict::Pass, 3, 2);
+        assert_eq!(h.confirmed_hung, Some(true), "partial recovery retains this instance's confirmed hang");
+        assert_eq!(h.confirmed_instance_id.as_deref(), Some("new"));
+        fold_instance_verdict(&mut h, "new", Verdict::Pass, 3, 2);
+        assert_eq!(h.confirmed_hung, Some(false));
+        assert_eq!(h.confirmed_instance_id.as_deref(), Some("new"));
+        assert!(serde_json::to_value(&h).unwrap().get("confirmed_instance_id").is_none());
+    }
+
+    #[test]
+    fn replacement_partial_pass_does_not_transfer_the_old_hang() {
+        let mut h = hs();
+        fold_instance_verdict(&mut h, "old", Verdict::Fail, 1, 3);
+        h.fail_streak = 0;
+        h.success_streak = 0;
+        for _ in 0..2 {
+            fold_instance_verdict(&mut h, "new", Verdict::Pass, 1, 3);
+            assert_eq!(h.confirmed_hung, Some(true));
+            assert_eq!(h.confirmed_instance_id.as_deref(), Some("old"));
+        }
+        fold_instance_verdict(&mut h, "new", Verdict::Pass, 1, 3);
+        assert_eq!(h.confirmed_hung, Some(false));
+        assert_eq!(h.confirmed_instance_id.as_deref(), Some("new"));
     }
 }

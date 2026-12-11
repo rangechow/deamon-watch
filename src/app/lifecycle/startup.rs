@@ -304,7 +304,11 @@ async fn serve_inner(opts: BootOpts, paths: Paths, dep: DeploymentRecord) -> Res
         let r = admit(&m, int, None, None, None).await;
         m.event("manager", &format!("initial start of {initial_starts:?}: {r:?}"));
     }
-    m.lock().bootstrapping = false;
+    {
+        let mut c = m.lock();
+        c.bootstrapping = false;
+        m.touch(&mut c);
+    }
     let disc = Discovery {
         deployment_id: dep.deployment_id.clone(),
         deployment_scope: dep.scope.clone(),
@@ -353,6 +357,9 @@ async fn serve_inner(opts: BootOpts, paths: Paths, dep: DeploymentRecord) -> Res
     m.shutdown.cancelled().await;
     m.event("manager", "shutting down: closing entry points");
     api.stop().await;
+    // In-flight notification scripts must be cancelled and reaped before runtime teardown
+    // or exec handoff; dropping their futures would leave external executors behind.
+    observe::drain_state_hooks(&m).await;
     let _ = std::fs::remove_file(paths.discovery());
     for p in [paths.read_sock(), paths.control_sock()] {
         let _ = std::fs::remove_file(&p);

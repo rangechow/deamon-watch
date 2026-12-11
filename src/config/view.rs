@@ -31,6 +31,17 @@ pub fn redacted(cfg: &ProjectConfig) -> Value {
             if let Some(command) = service.pointer_mut("/hang_check/kind/command") {
                 project_command(command);
             }
+            if let Some(hooks) = service.get_mut("hooks").and_then(Value::as_object_mut) {
+                for hook in hooks.values_mut() {
+                    let Some(object) = hook.as_object_mut() else { continue };
+                    if let Some(mut command) = object.remove("command") {
+                        project_command(&mut command);
+                        if let Some(fields) = command.as_object() {
+                            object.extend(fields.iter().map(|(key, value)| (key.clone(), value.clone())));
+                        }
+                    }
+                }
+            }
         }
     }
     if let Some(tools) = value.get_mut("tools").and_then(Value::as_object_mut) {

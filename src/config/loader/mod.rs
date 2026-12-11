@@ -1,6 +1,9 @@
 //! Explicit file list → presence-aware merge → resolve env/paths → typed validation.
 
+mod checks;
 mod command;
+mod daemon;
+mod defaults;
 mod diagnostics;
 mod environment;
 mod fields;
@@ -11,6 +14,8 @@ mod paths;
 mod project;
 mod sequences;
 mod service;
+mod service_template;
+mod state_hooks;
 mod tools_and_actions;
 mod validate;
 
@@ -26,4 +31,16 @@ mod tests;
 mod logs_tests;
 
 #[cfg(test)]
+mod log_defaults_tests;
+
+#[cfg(test)]
 mod command_schema_tests;
+
+#[cfg(test)]
+mod defaults_tests;
+
+#[cfg(test)]
+mod service_template_tests;
+
+#[cfg(test)]
+mod state_hooks_tests;

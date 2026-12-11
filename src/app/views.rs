@@ -97,6 +97,12 @@ pub fn service_views(c: &Core) -> Vec<ServiceView> {
             for l in &s.logs {
                 log_sources.push(format!("svc:{}:{}", s.id, l.id));
             }
+            if !s.hooks.is_empty() {
+                let source = format!("svc:{}:hooks", s.id);
+                if !log_sources.contains(&source) {
+                    log_sources.push(source);
+                }
+            }
             ServiceView {
                 kind: "service",
                 service_id: s.id.clone(),

@@ -173,9 +173,134 @@ fn old_schema_and_argv_cannot_be_hidden_by_a_valid_override() {
     );
 }
 
+#[test]
+fn defaults_cli_expands_templates_and_keeps_validation_streams_and_exit_codes() {
+    let f = Files::new();
+    let body = r#"schema_version: 2
+project_id: defaults-cli
+defaults:
+  mode: daemon
+  daemon:
+    inspect: {command: [/bin/true], response: dw-script-v2}
+    start: {command: [/bin/true], response: exit_code, timeout: 150s}
+    stop: {command: [/bin/true], response: exit_code}
+    watch_interval: 800ms
+  checks:
+    hang:
+      exec: {command: [/bin/true], response: dw-script-v2}
+      interval: 20s
+  recovery: {on_hang: restart}
+services:
+  a: {}
+  b:
+    daemon: {start: {timeout: 60s}}
+    checks: {hang: {enabled: false}}
+"#;
+    f.write("defaults.yaml", body);
+    let out = f.cli(&["config", "validate", "-f", "defaults.yaml"]);
+    assert_eq!(out.status.code(), Some(0));
+    assert!(out.stderr.is_empty());
+    assert!(String::from_utf8_lossy(&out.stdout).contains("valid: project defaults-cli (2 services)"));
+    let effective = f.json(&["config", "show-effective", "-f", "defaults.yaml"], 0);
+    let services = &effective["config"]["services"];
+    assert_eq!(services["a"]["mode"], "daemon");
+    assert_eq!(services["a"]["daemon"]["start"]["timeout"], 150_000);
+    assert_eq!(services["b"]["daemon"]["start"]["timeout"], 60_000);
+    assert_eq!(services["a"]["daemon"]["start"]["command"][0], "/bin/true");
+    assert!(services["a"]["hang_check"].is_object());
+    assert!(services["b"]["hang_check"].is_null());
+    f.write("defaults.yaml", &body.replace("watch_interval: 800ms", "watch_interval: 0s"));
+    let out = f.cli(&["config", "validate", "-f", "defaults.yaml"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(out.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("defaults.daemon.watch_interval"));
+    let report = f.json(&["config", "validate", "-f", "defaults.yaml"], 2);
+    assert_eq!(report["errors"][0]["field"], "defaults.daemon.watch_interval");
+}
+
 fn assert_public_command(value: &Value, marker: &str) {
     assert_eq!(value["command"][1], marker, "{value}");
     assert!(value.get("argv").is_none(), "command object exposes old key: {value}");
+}
+
+#[test]
+fn service_context_cli_and_subprocess_use_the_resolved_argument() {
+    let f = Files::new();
+    let body = r#"schema_version: 2
+project_id: placeholder-cli
+defaults:
+  mode: daemon
+  daemon:
+    inspect: {command: [/bin/true], response: dw-script-v2}
+    start:
+      command: [/bin/sh, -c, 'printf "%s\n" "$1"; printf stderr >&2; exit 7', script, '/data/${DW_SERVICE_ID}/script/admin.sh']
+      literal_args: [2]
+      response: exit_code
+    stop: {command: [/bin/true], response: exit_code}
+services:
+  zonesvr: {}
+  teamsvr: {}
+"#;
+    let path = f.write("template.yaml", body);
+    let report = f.json(&["config", "validate", "-f", path.to_str().unwrap()], 0);
+    assert_eq!(report["outcome"], "valid");
+    let effective = f.json(&["config", "show-effective", "-f", path.to_str().unwrap()], 0);
+    for sid in ["zonesvr", "teamsvr"] {
+        let argv = effective["config"]["services"][sid]["daemon"]["start"]["command"].as_array().unwrap();
+        let args: Vec<_> = argv.iter().map(|v| v.as_str().unwrap()).collect();
+        let out = Command::new(args[0]).args(&args[1..]).output().unwrap();
+        assert_eq!(out.status.code(), Some(7));
+        assert_eq!(String::from_utf8(out.stdout).unwrap(), format!("/data/{sid}/script/admin.sh\n"));
+        assert_eq!(out.stderr, b"stderr");
+    }
+}
+
+#[test]
+fn service_log_defaults_cli_resolves_paths_and_reports_template_errors() {
+    let f = Files::new();
+    let body = r#"schema_version: 2
+project_id: log-defaults
+defaults:
+  mode: foreground
+  logs:
+    - {id: stderr, paths: ['/data/log/${DW_SERVICE_ID}/*stdoutput*.log'], exclude: ['/data/log/${DW_SERVICE_ID}/*debug*.log']}
+    - {id: admin, path: '/data/${DW_SERVICE_ID}/script/${DW_SERVICE_ID}_admin.log'}
+services:
+  battlesvr:
+    foreground: {run: {command: [/bin/true]}}
+  teamsvr:
+    foreground: {run: {command: [/bin/true]}}
+  silent:
+    foreground: {run: {command: [/bin/true]}}
+    logs: []
+"#;
+    let path = f.write("logs.yaml", body);
+    assert_eq!(f.json(&["config", "validate", "-f", path.to_str().unwrap()], 0)["outcome"], "valid");
+    let effective = f.json(&["config", "show-effective", "-f", path.to_str().unwrap()], 0);
+    for sid in ["battlesvr", "teamsvr"] {
+        let logs = &effective["config"]["services"][sid]["logs"];
+        assert_eq!(logs[0]["paths"][0], format!("/data/log/{sid}/*stdoutput*.log"));
+        assert_eq!(logs[0]["exclude"][0], format!("/data/log/{sid}/*debug*.log"));
+        assert_eq!(logs[1]["path"], format!("/data/{sid}/script/{sid}_admin.log"));
+    }
+    assert_eq!(effective["config"]["services"]["silent"]["logs"], serde_json::json!([]));
+    f.write("logs.yaml", &body.replace("paths: ['/data/log/${DW_SERVICE_ID}/*stdoutput*.log']", "paths: []"));
+    let report = f.json(&["config", "validate", "-f", path.to_str().unwrap()], 2);
+    assert_eq!(report["errors"][0]["field"], "defaults.logs[0].paths");
+}
+
+#[test]
+fn builtin_all_startup_rejects_empty_projects_before_starting_a_manager() {
+    let f = Files::new();
+    let path = f.write("empty.yaml", "schema_version: 2\nproject_id: empty\nservices: {}\n");
+    let out = f.cli(&["start", "-f", path.to_str().unwrap(), "--services", "@all"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(out.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("selection '@all' is empty"));
+    let help = f.cli(&["service", "start", "--help"]);
+    assert_eq!(help.status.code(), Some(0));
+    assert!(help.stderr.is_empty());
+    assert!(String::from_utf8_lossy(&help.stdout).contains("@all"));
 }
 
 #[test]

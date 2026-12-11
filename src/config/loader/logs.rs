@@ -4,12 +4,13 @@ use super::diagnostics::Ctx;
 use super::environment::interpolate;
 use super::fields::Obj;
 use super::paths::{Res, normalize};
+use super::service_template::bind_service_id;
 use crate::config::model::LogSourceConfig;
 use crate::config::yaml::{NodeKind, Scalar};
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 
-pub(super) fn decode_logs(cx: &mut Ctx, service: &Obj<'_>, cwd: &Path, env: &BTreeMap<String, String>, res: &Res) -> Vec<LogSourceConfig> {
+pub(super) fn decode_logs(cx: &mut Ctx, service: &Obj<'_>, cwd: &Path, env: &BTreeMap<String, String>, res: &Res, sid: &str) -> Vec<LogSourceConfig> {
     let Some(node) = service.get("logs") else { return Vec::new() };
     let NodeKind::Seq(entries) = &node.kind else {
         cx.err("invalid_type", Some(&node.loc), &service.p("logs"), "expected list");
@@ -47,11 +48,11 @@ pub(super) fn decode_logs(cx: &mut Ctx, service: &Obj<'_>, cwd: &Path, env: &BTr
             );
         }
         let path = log.str_opt(cx, "path").and_then(|value| {
-            let value = expanded(cx, &value, &log.p("path"), env)?;
+            let value = expanded(cx, &value, &log.p("path"), env, sid)?;
             Some(res.path(cwd, &value))
         });
-        let paths = patterns(cx, &log, "paths", cwd, env);
-        let exclude = patterns(cx, &log, "exclude", cwd, env);
+        let paths = patterns(cx, &log, "paths", cwd, env, sid);
+        let exclude = patterns(cx, &log, "exclude", cwd, env, sid);
         if matches!(log.get("paths").map(|node| &node.kind), Some(NodeKind::Seq(entries)) if entries.is_empty()) {
             cx.err(
                 "invalid_value",
@@ -65,8 +66,8 @@ pub(super) fn decode_logs(cx: &mut Ctx, service: &Obj<'_>, cwd: &Path, env: &BTr
     logs
 }
 
-fn expanded(cx: &mut Ctx, value: &str, field: &str, env: &BTreeMap<String, String>) -> Option<String> {
-    match interpolate(value, env) {
+fn expanded(cx: &mut Ctx, value: &str, field: &str, env: &BTreeMap<String, String>, sid: &str) -> Option<String> {
+    match interpolate(&bind_service_id(value, sid), env) {
         Ok(value) if !value.is_empty() => Some(value),
         Ok(_) => {
             cx.err("invalid_value", None, field, "path or pattern must not be empty");
@@ -79,7 +80,7 @@ fn expanded(cx: &mut Ctx, value: &str, field: &str, env: &BTreeMap<String, Strin
     }
 }
 
-fn patterns(cx: &mut Ctx, log: &Obj<'_>, key: &str, cwd: &Path, env: &BTreeMap<String, String>) -> Vec<PathBuf> {
+fn patterns(cx: &mut Ctx, log: &Obj<'_>, key: &str, cwd: &Path, env: &BTreeMap<String, String>, sid: &str) -> Vec<PathBuf> {
     let Some(node) = log.get(key) else { return Vec::new() };
     let NodeKind::Seq(entries) = &node.kind else {
         cx.err("invalid_type", Some(&node.loc), &log.p(key), "expected list of glob patterns");
@@ -92,7 +93,7 @@ fn patterns(cx: &mut Ctx, log: &Obj<'_>, key: &str, cwd: &Path, env: &BTreeMap<S
             cx.err("invalid_type", Some(&entry.loc), &field, "expected string glob pattern");
             continue;
         };
-        let Some(value) = expanded(cx, value, &field, env) else { continue };
+        let Some(value) = expanded(cx, value, &field, env, sid) else { continue };
         if let Err(error) = glob::Pattern::new(&value) {
             cx.err("invalid_value", Some(&entry.loc), &field, format!("invalid glob pattern: {error}"));
             continue;

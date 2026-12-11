@@ -1,5 +1,5 @@
 use super::diagnostics::ConfigError;
-use crate::config::yaml::{Loc, Node, NodeKind, Scalar};
+use crate::config::yaml::{Node, NodeKind, Scalar};
 
 // Merge
 
@@ -46,37 +46,4 @@ pub fn merge(base: Node, over: Node, path: &str, errs: &mut Vec<ConfigError>) ->
             on
         }
     }
-}
-
-pub(super) fn apply_defaults(defaults: Option<&Node>, svc: &Node) -> Node {
-    // defaults.{recovery, stop_timeout, confirmation} → service-level template
-    let Some(d) = defaults else { return svc.clone() };
-    let mut tmpl: Vec<(String, Loc, Node)> = vec![];
-    if let Some(r) = d.get("recovery") {
-        tmpl.push(("recovery".into(), r.loc.clone(), r.clone()));
-    }
-    let base = Node {
-        kind: NodeKind::Map(tmpl),
-        loc: d.loc.clone(),
-    };
-    let mut errs = vec![];
-    let mut out = merge(base, svc.clone(), "", &mut errs);
-    // foreground.stop_timeout / daemon.confirmation defaults
-    if let NodeKind::Map(m) = &mut out.kind {
-        for (k, _, v) in m.iter_mut() {
-            let (dk, field) = match k.as_str() {
-                "foreground" => ("stop_timeout", "stop_timeout"),
-                "daemon" => ("confirmation", "confirmation"),
-                _ => continue,
-            };
-            if let Some(dv) = d.get(dk) {
-                let b = Node {
-                    kind: NodeKind::Map(vec![(field.into(), dv.loc.clone(), dv.clone())]),
-                    loc: dv.loc.clone(),
-                };
-                *v = merge(b, v.clone(), "", &mut errs);
-            }
-        }
-    }
-    out
 }

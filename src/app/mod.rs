@@ -17,6 +17,7 @@ pub mod ops;
 mod resources;
 pub mod sessions;
 mod state;
+mod state_hooks;
 pub mod svc;
 mod views;
 

@@ -102,7 +102,7 @@ pub struct StartArgs {
     /// Configuration files, applied in order
     #[arg(short = 'f', long = "file", required = true)]
     pub files: Vec<PathBuf>,
-    /// Services/groups to include on first start (comma separated)
+    /// Services/@groups to include on first start; @all selects all configured services (comma separated)
     #[arg(long, value_delimiter = ',')]
     pub services: Option<Vec<String>>,
     /// Startup handshake timeout
@@ -201,7 +201,7 @@ pub enum ConfigCmd {
 pub struct TargetArgs {
     #[command(flatten)]
     pub c: Common,
-    /// Services or @groups (comma separated)
+    /// Services or @groups; @all selects all configured services (comma separated)
     #[arg(long, short = 's', value_delimiter = ',', required = true)]
     pub services: Vec<String>,
     /// Wait for the operation to finish

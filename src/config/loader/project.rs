@@ -1,9 +1,10 @@
+use super::defaults::{apply_defaults, validate_defaults};
 use super::diagnostics::Ctx;
 use super::environment::{env_files, env_layer, interpolate};
 use super::fields::{Obj, as_str, valid_id};
-use super::merge::apply_defaults;
 use super::paths::Res;
 use super::service::decode_service;
+use super::service_template::expand_service_commands;
 use super::tools_and_actions::{decode_action, decode_tool};
 use super::validate::validate_references;
 use crate::config::model::*;
@@ -91,14 +92,7 @@ pub(super) fn decode_project(
     let penv = env_files(cx, &o, &root_dir, base_env, &res, sources);
     let penv = env_layer(cx, &o, "env", &penv);
 
-    if let Some(d) = o.get("defaults")
-        && let Some(dobj) = Obj::new(cx, d, "defaults", &["recovery", "stop_timeout", "confirmation"])
-    {
-        if let Some(r) = dobj.get("recovery") {
-            let _ = decode_recovery(cx, Some(r), "defaults.recovery");
-        }
-        dobj.dur_opt(cx, "stop_timeout", true);
-    }
+    validate_defaults(cx, o.get("defaults"), &root_dir, &penv, &res);
 
     let mut services = BTreeMap::new();
     let mut service_order = Vec::new();
@@ -115,7 +109,9 @@ pub(super) fn decode_project(
         let snode = if partial_layer {
             snode.clone()
         } else {
-            apply_defaults(o.get("defaults"), snode)
+            let mut effective = apply_defaults(o.get("defaults"), snode, &format!("services.{sid}"), &mut cx.errors);
+            expand_service_commands(&mut effective, &sid);
+            effective
         };
         if let Some(s) = decode_service(cx, &sid, &snode, &root_dir, &penv, &res, sources) {
             service_order.push(sid.clone());

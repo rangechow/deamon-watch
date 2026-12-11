@@ -33,37 +33,13 @@ fn resolve_exit_scope(cfg: &crate::config::ProjectConfig, requested: &[String], 
     if requested.is_empty() {
         return Ok(vec![]);
     }
-    let mut out = std::collections::BTreeSet::new();
-    for n in requested {
-        if n.trim().is_empty() {
-            return Err(("invalid_request".into(), "empty entry in --stop-daemons".into()));
-        }
-        let group = n.strip_prefix('@').or_else(|| n.strip_prefix("group:"));
-        if let Some(g) = group {
-            match cfg.groups.get(g) {
-                Some(gr) if !gr.members.is_empty() => {
-                    for m in &gr.members {
-                        out.insert(m.clone());
-                    }
-                }
-                Some(_) => return Err(("invalid_request".into(), format!("group '{g}' is empty"))),
-                None => return Err(("invalid_request".into(), format!("unknown group '{g}'"))),
-            }
-        } else if cfg.services.contains_key(n) {
-            out.insert(n.clone());
-        } else if cfg.groups.contains_key(n) {
-            let members = &cfg.groups[n].members;
-            if members.is_empty() {
-                return Err(("invalid_request".into(), format!("group '{n}' is empty")));
-            }
-            for m in members {
-                out.insert(m.clone());
-            }
-        } else {
-            return Err(("invalid_request".into(), format!("unknown service or group '{n}'")));
-        }
+    if requested.iter().any(|name| name.trim().is_empty()) {
+        return Err(("invalid_request".into(), "empty entry in --stop-daemons".into()));
     }
-    Ok(out.into_iter().collect())
+    let mut out = cfg.resolve_selection(requested).map_err(|message| ("invalid_request".into(), message))?;
+    // Preserve the historical exit-scope ordering; normal selections keep declaration order.
+    out.sort();
+    Ok(out)
 }
 
 /// Begin a normal manager exit (optionally as part of a config apply).
@@ -732,6 +708,9 @@ services:
         // `group:` spelling is accepted too.
         let v = resolve_exit_scope(&cfg, &["group:backend".into()], false).unwrap();
         assert_eq!(v, vec!["cache".to_string(), "db".to_string()]);
+        // Built-in all includes foreground entries; the caller still validates daemon scope.
+        assert_eq!(resolve_exit_scope(&cfg, &["@all".into()], false).unwrap(), ["api", "cache", "db"]);
+        assert_eq!(resolve_exit_scope(&cfg, &["group:all".into()], false).unwrap(), ["api", "cache", "db"]);
         // --all-daemons means every daemon, never a foreground service.
         let v = resolve_exit_scope(&cfg, &[], true).unwrap();
         assert_eq!(v, vec!["cache".to_string(), "db".to_string()]);

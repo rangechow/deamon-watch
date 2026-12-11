@@ -92,9 +92,10 @@ pub(super) fn decode_command(
     let argv_raw = o.command_list(cx);
     let mut argv = Vec::new();
     if let Some(raw) = argv_raw {
-        if raw.is_empty() && !cx.partial {
+        if raw.is_empty() {
             cx.err("invalid_value", o.get("command").map(|n| &n.loc), &o.p("command"), "command must not be empty");
         }
+        let empty_executable = raw.first().is_some_and(String::is_empty);
         for i in &literal {
             if *i >= raw.len() {
                 cx.err("invalid_value", None, &o.p("literal_args"), format!("index {i} out of range"));
@@ -111,7 +112,7 @@ pub(super) fn decode_command(
             }
         }
         if let Some(first) = argv.first_mut() {
-            if first.is_empty() && !cx.partial {
+            if first.is_empty() && (!cx.partial || empty_executable) {
                 cx.err(
                     "invalid_value",
                     o.get("command").map(|n| &n.loc),

@@ -122,6 +122,103 @@ impl Drop for Env {
 const SERVICE: &str = "mode: foreground, foreground: {run: {command: [/bin/sleep, '120']}, stop_timeout: 1s}";
 
 #[test]
+fn builtin_all_selects_startup_scope_runtime_tasks_and_reloaded_services() {
+    let env = Env::new();
+    let body = r#"schema_version: 2
+project_id: builtin-all
+defaults:
+  mode: foreground
+services:
+  zzz:
+    enabled: false
+    foreground: {run: {command: [/bin/sleep, '120']}}
+  aaa:
+    enabled: false
+    foreground: {run: {command: [/bin/sleep, '120']}}
+actions:
+  mark:
+    targets_from: runtime
+    steps:
+      - command: [/bin/sh, -c, 'echo "$DW_SERVICE_ID" >> seen']
+        literal_args: [2]
+"#;
+    let path = env.write("all.yaml", body);
+    env.ok(&["start", "-f", path.to_str().unwrap(), "--services", "@all"]);
+    env.idle();
+    assert_eq!(env.service("zzz")["included"], true);
+    assert_eq!(env.service("aaa")["included"], true);
+    let plan_ids = |selector: &str| {
+        env.json(&["service", "plan", "task:mark", "-s", selector])["targets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["service_id"].as_str().unwrap().to_string())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(plan_ids("@all"), ["zzz", "aaa"]);
+    assert_eq!(plan_ids("aaa,@all,zzz"), ["aaa", "zzz"]);
+    env.ok(&["task", "run", "mark", "-s", "@all", "--yes", "--wait"]);
+    assert_eq!(std::fs::read_to_string(env.dir.path().join("seen")).unwrap(), "zzz\naaa\n");
+    let waited = env.json(&["wait", "-s", "@all", "--condition", "stopped", "--timeout", "5s"]);
+    assert_eq!(waited["outcome"], "satisfied");
+    let (code, stdout, stderr) = env.run(&["service", "plan", "start", "-s", "@missing"]);
+    assert_eq!(code, 2);
+    assert!(stdout.is_empty());
+    assert!(stderr.contains("unknown group"));
+    let over = env.write(
+        "new-service.yaml",
+        "services:\n  mmm: {mode: foreground, enabled: false, foreground: {run: {command: [/bin/true]}}}\n",
+    );
+    env.ok(&["config", "reload", "-f", path.to_str().unwrap(), "-f", over.to_str().unwrap(), "--yes"]);
+    assert_eq!(plan_ids("@all"), ["zzz", "aaa", "mmm"]);
+    assert_eq!(plan_ids("group:all"), ["zzz", "aaa", "mmm"]);
+    env.shutdown();
+}
+
+#[test]
+fn inherited_hang_checks_can_be_disabled_and_reenabled_on_reload() {
+    let env = Env::new();
+    let body = r#"schema_version: 2
+project_id: default-checks
+defaults:
+  mode: foreground
+  checks:
+    hang:
+      exec:
+        command: [/bin/sh, -c, 'echo "$1" >> checks.log; exit 1', check, '${NAME}']
+        literal_args: [2]
+        response: dw-script-v2
+      interval: 50ms
+      timeout: 1s
+  recovery: {on_hang: restart}
+services:
+  active:
+    env: {NAME: active}
+    foreground: {run: {command: [/bin/sleep, '120']}, stop_timeout: 1s}
+  disabled:
+    env: {NAME: disabled}
+    foreground: {run: {command: [/bin/sleep, '120']}, stop_timeout: 1s}
+    checks: {hang: {enabled: false}}
+"#;
+    env.start(body);
+    env.idle();
+    let records = || std::fs::read_to_string(env.dir.path().join("checks.log")).unwrap_or_default();
+    env.wait("active inherited check runs", || records().lines().filter(|l| *l == "active").count() >= 3);
+    assert!(!records().lines().any(|l| l == "disabled"));
+    let config = env.write("reloaded.yaml", &body.replace("enabled: false", "enabled: true"));
+    let over = env.write("override.yaml", "services:\n  active: {checks: {hang: {enabled: false}}}\n");
+    env.ok(&["config", "reload", "-f", config.to_str().unwrap(), "-f", over.to_str().unwrap(), "--yes"]);
+    let active_count = records().lines().filter(|l| *l == "active").count();
+    env.wait("reenabled check runs", || records().lines().filter(|l| *l == "disabled").count() >= 3);
+    assert_eq!(
+        records().lines().filter(|l| *l == "active").count(),
+        active_count,
+        "disabled watcher must be drained on reload"
+    );
+    env.shutdown();
+}
+
+#[test]
 fn planned_start_respects_disabled_recovery_without_charging_enabled_services() {
     let env = Env::new();
     let config =

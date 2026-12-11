@@ -232,6 +232,32 @@ pub struct LogSourceConfig {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct StateHook {
+    /// Notification command; the public YAML keeps its fields beside `repeat_interval`.
+    pub command: CommandSpec,
+    pub repeat_interval: Option<Millis>,
+}
+
+/// Optional service-state notifications, independent of command-level lifecycle steps.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ServiceHooks {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_down: Option<StateHook>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_up: Option<StateHook>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_hang: Option<StateHook>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_recovery_exhausted: Option<StateHook>,
+}
+
+impl ServiceHooks {
+    pub fn is_empty(&self) -> bool {
+        self.on_down.is_none() && self.on_up.is_none() && self.on_hang.is_none() && self.on_recovery_exhausted.is_none()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ServiceConfig {
     pub id: String,
     pub display_name: String,
@@ -245,6 +271,9 @@ pub struct ServiceConfig {
     pub hang_check: Option<HangCheck>,
     pub recovery: RecoveryConfig,
     pub logs: Vec<LogSourceConfig>,
+    // Omission preserves the serialized bytes and digests of existing frozen candidates.
+    #[serde(default, skip_serializing_if = "ServiceHooks::is_empty")]
+    pub hooks: ServiceHooks,
 }
 
 impl ServiceConfig {
@@ -527,48 +556,6 @@ impl ProjectConfig {
     pub fn revision(&self) -> String {
         let bytes = serde_json::to_vec(self).expect("config serializes");
         format!("cfg-{}", &crate::util::sha256_hex(&bytes)[..16])
-    }
-
-    /// Resolve a selection of services and groups, preserving declared and call-site order.
-    /// Duplicates are dropped on first occurrence. Unknown names and empty matches are errors;
-    /// an empty selection is never "all".
-    pub fn resolve_selection(&self, names: &[String]) -> Result<Vec<String>, String> {
-        if names.is_empty() {
-            return Err("empty selection".into());
-        }
-        let mut out: Vec<String> = Vec::new();
-        let mut seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-        for n in names {
-            if let Some(g) = n.strip_prefix('@').or_else(|| n.strip_prefix("group:")) {
-                match self.groups.get(g) {
-                    Some(gr) if !gr.members.is_empty() => {
-                        for id in &gr.members {
-                            if seen.insert(id.clone()) {
-                                out.push(id.clone());
-                            }
-                        }
-                    }
-                    Some(_) => return Err(format!("group '{g}' is empty")),
-                    None => return Err(format!("unknown group '{g}'")),
-                }
-            } else if self.services.contains_key(n) {
-                if seen.insert(n.clone()) {
-                    out.push(n.clone());
-                }
-            } else if let Some(gr) = self.groups.get(n) {
-                if gr.members.is_empty() {
-                    return Err(format!("group '{n}' is empty"));
-                }
-                for id in &gr.members {
-                    if seen.insert(id.clone()) {
-                        out.push(id.clone());
-                    }
-                }
-            } else {
-                return Err(format!("unknown service or group '{n}'"));
-            }
-        }
-        Ok(out)
     }
 }
 

@@ -341,7 +341,7 @@ daemon:
 
 **适用范围**：前台业务启动与停止、后台服务的 `start`/`stop`/`force_stop`/`restart`/`reload`、维护任务的 `steps` 与 `cleanup`。
 
-**禁止范围**：`daemon.inspect`（含脚本式定位）与 `checks.*.exec` 只用于观测。解码器在 `CmdKind::Script` 与 `CmdKind::Check` 下拒绝这四个字段，按配置错误报出，避免观测路径产生副作用。需要告警或采集诊断时写入检查命令自身。
+**禁止范围**：`daemon.inspect`（含脚本式定位）与 `checks.*.exec` 只用于观测。解码器在 `CmdKind::Script` 与 `CmdKind::Check` 下拒绝这四个字段，按配置错误报出。服务告警通过独立的状态通知 hooks 分发，不依赖在检查脚本里执行告警动作。
 
 **与操作的关系**：前后置步骤随命令展开，不随操作类型扩散。单目标且有专用 `daemon.restart` 时，只执行该命令的步骤，`stop` 与 `start` 的步骤不执行；无专用重启命令的联合重启，按 §8 的停止阶段与启动阶段分别执行各自命令的步骤。每个目标每次根操作对同一命令的步骤只展开一次。
 
@@ -349,7 +349,7 @@ daemon:
 
 **上下文**：步骤与主命令共用执行上下文，取得相同的 `DW_SERVICE_ID`、`DW_OPERATION_ID`、`DW_OPERATION_SOURCE`、`DW_ATTEMPT_USED`、`DW_ATTEMPT_LIMIT`，以及 v2 请求 `params` 中的同名字段。
 
-**迁移**：服务级 `hooks`（`prepare`/`after_success`/`on_failure`/`cleanup`）已删除。旧配置中的该字段按未知字段拒绝，不静默忽略；原四相位按需迁移到各命令的同名字段。
+**迁移**：旧服务级 `hooks.prepare/after_success/on_failure/cleanup` 已删除，仍按未知字段拒绝；原四相位按需迁移到各命令的同名字段。0.12.0 新增的服务级 `hooks` 仅用于 `on_down`、`on_up`、`on_hang`、`on_recovery_exhausted` 状态通知，与命令步骤不混用。
 
 不用 YAML 表达任意循环、条件编程或自动补偿语言。参数按声明类型和允许值校验，作为独立参数或环境值传入，不拼接为未声明 shell 文本。
 
@@ -742,6 +742,16 @@ PID 文件内置适配器接受两种内容形态：仅基础定位信息，或�
 dw 每秒独立采集已纳入且存活主进程的 CPU、RSS、运行时长、进程名和有效 UID。Linux 读取 /proc 计数，macOS 使用 PROC_PIDTASKINFO；采样在阻塞工作线程执行，API/CLI/TUI 读取内存投影，不启动业务脚本，不写入控制快照，不聚合子进程。
 
 资源样本前后核对 OS 出生身份。CPU 使用同一实例两次采样的 CPU 时间差除以单调时间差，一个核满载为 100%；首次采样或实例变化时为 null。服务视图新增 process={instance_id,pid,name,uid,cpu_percent,rss_bytes,uptime_ms,sampled_at_ms}；采样失败、实例变化、不再存活或超过 3 秒时 process=null。CLI status 和 TUI 详情显示 CPU、RSS MiB、运行时长；资源指标不参与恢复决策。完整字段与异常规则见脚本协议 §9。
+
+### 9.1.3 服务状态通知
+
+配置可声明服务 `hooks` 或公共 `defaults.hooks`，包含 `on_down`、`on_up`、`on_hang`、`on_recovery_exhausted`。后台 inspect、前台启动确认/退出监听、卡死阈值与恢复预算变化统一进入通知判断；不解析诊断日志文本，也不在每轮检查后无条件执行脚本。
+
+状态更新时同步捕获结构化通知事件，再由有界异步队列执行。同服务保持通知顺序且不并发，跨服务最多 8 个执行器；慢通知不会占用生命周期 Claim 或阻止恢复。下线/耗尽支持从上次执行结束起计算的 `repeat_interval`，状态解除后停止重复；Unknown 不生成虚假的离线或上线周期。耗尽要求实际 used 达到 limit、恢复仍必要且最后恢复操作已结束，不以 reserved 暂满或成功的最后一次尝试生成耗尽告警。
+
+捕获和实际执行前均检查目标 UserPause/TaskPause、Stopped 意图与管理器退出等限制；预期停止/重启不发 down。解除维护暂停后重评估仍存在的异常，避免依赖下一次状态变化而漏报。通知不改意图或预算，执行失败/超时只记录结果。通知继承服务命令上下文，提供 hook 名称、重复标记、服务/实例、原因和恢复次数环境变量，输出写入 `svc:<service>:hooks`。
+
+通知去重/队列仅保存在当前运行中，管理器重启后重新确认状态，不保证恰好一次。热加载和退出取消并等待执行器及进程组清理，不将旧配置通知转移到新配置。无 hooks 的旧冻结配置保持序列化与摘要兼容。完整配置及边界见 [使用说明](USAGE.md#服务状态通知-hooks)。
 
 ### 9.2 恢复决策
 

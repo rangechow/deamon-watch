@@ -145,6 +145,119 @@ dw --root "$HOME/.dw-heartbeat" run -f dw.yaml
 | 环境差异 | 例如 `dw config validate -f dw.yaml -f production.yaml`。文件按顺序合并，同名映射逐键覆盖，列表整体替换。启动和应用时传同一组 `-f` 参数。`dw config show-effective -f dw.yaml -f production.yaml` 可以在启动前查看合并结果。 |
 | 服务依赖与分组 | 示例中的 `api.depends_on` 指向 `db`，`worker` 与 `api` 使用强依赖。同次操作中按依赖顺序启动、反序停止。强依赖组中某一步失败会阻止组内后续步骤。启动时，所选范围外的依赖需要已经存活。`groups.backend: [api, worker]` 让两者可用 `-s @backend` 一起选中。三种耦合与分组阶段的差别见[依赖耦合与分组阶段](#依赖耦合与分组阶段)。 |
 
+### 项目默认配置与服务覆盖
+
+从 0.8.0 起，`defaults` 支持 `mode`、`daemon`、`checks`，并保留原有的 `recovery`、`stop_timeout`、`confirmation`；0.10.0 进一步支持 `logs`。先按 `-f` 顺序合并文件，再把项目默认值补入各服务：**服务显式字段 > 项目默认字段 > 内置默认值**。后一个文件中的项目默认值也不会覆盖服务已经声明的字段。
+
+```yaml
+schema_version: 2
+project_id: example
+
+env:
+  LANG: C.UTF-8
+
+defaults:
+  mode: daemon
+  daemon:
+    inspect: {response: dw-script-v2, timeout: 10s}
+    start: {response: exit_code, timeout: 150s}
+    stop: {response: exit_code, timeout: 45s}
+    confirmation: {interval: 250ms, timeout: 30s}
+    watch_interval: 800ms
+  checks:
+    hang:
+      exec: {response: dw-script-v2}
+      interval: 20s
+      timeout: 25s
+      failure_threshold: 3
+  recovery:
+    max_attempts: 10
+    on_hang: restart
+
+services:
+  dbproxy:
+    daemon:
+      inspect: {command: [/path/admin.sh, dbproxy, inspect]}
+      start: {command: [/path/admin.sh, dbproxy, start]}
+      stop: {command: [/path/admin.sh, dbproxy, stop]}
+    checks:
+      hang:
+        exec: {command: [/path/check.sh, dbproxy]}
+  tconnd:
+    daemon:
+      inspect: {command: [/path/admin.sh, tconnd, inspect]}
+      start: {command: [/path/admin.sh, tconnd, start], timeout: 60s}
+      stop: {command: [/path/admin.sh, tconnd, stop]}
+    checks:
+      hang: {enabled: false}
+```
+
+示例中的脚本路径需替换为实际路径。`daemon` 可以提供完整命令或只提供超时、响应格式及前后步骤；最终服务必须满足对应模式的完整性约束。默认命令在继承服务的 `cwd` 和最终环境中解析，`${VAR}` 仍按既有规则加载期展开。服务上下文插值见下文 `${DW_SERVICE_ID}`，参数数组仍不做隐式 Shell 展开。
+
+嵌套对象逐字段合并，列表整体替换。例如服务只写 `daemon.start.timeout` 时仍继承默认的响应格式和前置步骤；写 `daemon.start.before: []` 会清空默认前置步骤。空对象 `{}` 保留已有默认字段，`null` 不能作为通用的关闭或清空方式。显式选择 `mode: foreground` 的服务不继承 `defaults.daemon`，需要声明自己的 `foreground.run`。
+
+`checks.hang.enabled` 缺省为 `true`。设为 `false` 会关闭检查及对应的卡死恢复，即使继承了 `recovery.on_hang: restart`；进程退出后的普通自动恢复仍由 `recovery.enabled` 控制。关闭的检查仍校验已声明字段的结构和合法值，但不要求完整命令、URL 或执行环境；可在单服务或后续文件中用 `enabled: true` 重新开启，届时必须具备完整检查配置。`config reload` 支持关闭或重新开启检查。
+
+原 `defaults.confirmation` 仍映射到 `daemon.confirmation`，逐字段优先级为服务 `daemon.confirmation` > `defaults.daemon.confirmation` > `defaults.confirmation`。原 `defaults.stop_timeout` 仍映射到 `foreground.stop_timeout`。公共环境变量继续放顶层 `env`，服务 `env` 按变量覆盖；顶层环境也会传给维护动作和工具。
+
+### 服务命令中的 `${DW_SERVICE_ID}`
+
+从 0.9.0 起，服务普通 `command` 参数中的 `${DW_SERVICE_ID}` 在加载时绑定为 `services` 下的服务 ID。它复用运行时上下文名称，相同目录布局的服务可以共用完整命令：
+
+```yaml
+defaults:
+  mode: daemon
+  daemon:
+    start:
+      command: [bash, "/data/home/user00/next/${DW_SERVICE_ID}/script/admin.sh", start]
+      response: exit_code
+      timeout: 150s
+
+services:
+  teamsvr: {}
+  zonesvr:
+    daemon:
+      start: {timeout: 260s}
+```
+
+这是 start 配置片段，完整配置还需声明 inspect 和 stop。展开后 `teamsvr` 使用 `/data/home/user00/next/teamsvr/script/admin.sh`，`zonesvr` 使用 `/data/home/user00/next/zonesvr/script/admin.sh`，两者分别保留 150s、260s 超时。花括号出现在 YAML 行内数组中时，参数要加引号。
+
+此机制适用于服务的 `daemon` 生命周期命令、`foreground.run/stop`、`checks.hang.exec`，以及这些命令的 `before`、`after_success`、`after_failure`、`cleanup` 步骤。所有 `-f` 文件与 defaults 合并后，按最终服务 ID 和 `literal_args` 展开一次，然后进行其他环境插值与路径解析；`display_name` 和同名用户环境变量不会覆盖这里的服务 ID。
+
+| 位置与写法 | 含义 |
+| --- | --- |
+| 普通 command 参数中的 `${DW_SERVICE_ID}` | 加载时绑定为当前服务 ID，例如 `zonesvr` |
+| 普通 command 参数中的 `$${DW_SERVICE_ID}` | 原有 `$$` 转义，产生字面文本 `${DW_SERVICE_ID}` |
+| 普通 command 参数中的 `$DW_SERVICE_ID` | 原样传入；dw 的环境插值需要花括号 |
+| `literal_args` 指定的 Shell 正文 | 原样交给 Shell，执行时由 Shell 展开 `$DW_SERVICE_ID` 或 `${DW_SERVICE_ID}` |
+
+其他 `${VAR}` 保持既有环境插值规则，环境变量展开结果不再次替换。服务名、枚举、cwd、env、HTTP URL 及项目 actions/tools 不自动绑定当前服务；日志路径从 0.10.0 起支持相同的服务 ID 绑定，见下文。维护动作的目标由运行时指定，仍使用显式 Shell 中的 `$DW_SERVICE_ID` 或脚本请求上下文。Shell 正文可继续用 `literal_args: [2]` 保持原样，并通过独立参数 `"${DW_SERVICE_ID}"` 传入服务名。
+
+用 `dw config show-effective -f dw.yaml --format json` 可查看各服务已经展开的 `command`。不引入 `{SERVER}` 等额外模板语法。
+
+### 公共日志规则与服务 ID
+
+从 0.10.0 起，`logs` 的 `path`、`paths`、`exclude` 支持 `${DW_SERVICE_ID}`，可将相同目录布局提取到 `defaults.logs`：
+
+```yaml
+defaults:
+  logs:
+    - id: stderr
+      paths: ["/data/home/user00/next_running/log/${DW_SERVICE_ID}/others/*stdoutput*.log"]
+    - id: admin
+      path: "/data/home/user00/next/${DW_SERVICE_ID}/script/${DW_SERVICE_ID}_admin.log"
+
+services:
+  battlesvr: {}  # 命令等配置已由其他 defaults 字段提供
+  zonesvr: {}
+```
+
+这是日志配置片段。`battlesvr` 展开后读取 `/data/home/user00/next_running/log/battlesvr/others/*stdoutput*.log` 以及 `/data/home/user00/next/battlesvr/script/battlesvr_admin.log`；`zonesvr` 自动使用自己的目录与文件名。日志源 `id`（例如 stderr、admin）保持原文。
+
+服务省略 `logs` 就继承整个默认列表；显式 `logs` 整体替换默认列表，`logs: []` 关闭该服务的文件日志采集。列表不按日志源 ID 合并，因此只改一项时也要写出该服务想保留的全部日志源。多文件先按文件顺序合并列表，再应用 defaults；默认列表中的每项须完整声明 id 和 path/paths，并校验错误，不会因服务覆盖而被忽略。
+
+先绑定真实服务 ID，再做其他 `${VAR}` 环境插值和路径/glob 校验。同名用户环境变量不能改变绑定结果，环境展开结果不二次替换；`$${DW_SERVICE_ID}` 可保留字面文本 `${DW_SERVICE_ID}`。`path` 仍表示单个字面文件，`paths`/`exclude` 仍表示 glob；相对路径以各服务 cwd 为基准，文件轮转与采集规则不变。
+
 ### 多行 Shell 命令
 
 下面是 `daemon.reload` 片段，路径和服务名需替换为实际值，完整服务仍需原有的定位、启动和停止配置：
@@ -166,6 +279,24 @@ daemon:
 `|` 把多行正文作为一个数组元素，Shell 语义来自显式的 `/bin/sh -c`。这里的 `&&` 表示同步成功后才执行 reload；使用 `;` 则会在同步失败后继续执行。需要 Bash 扩展语法时显式使用 `/bin/bash`。
 
 `response` 与命令写法独立：传统脚本可用 `exit_code` 并输出普通日志；`dw-script-v2` 必须在 stdout 输出一个合法 JSON 响应，诊断写 stderr，不能把协议 stdout 全部重定向走。`inspect` 仍须返回结构化响应，或者使用 `pid_file` 定位进程。只需表达“先同步再 reload”时，也可以将同步命令放到 reload 的 `before`，分别配置超时并记录结果，见[命令级前后置步骤](#命令级前后置步骤)。
+
+### 内置全量选择 `@all`
+
+从 0.11.0 起，无需在 YAML 中重复配置 `groups.all`，可以直接选择当前配置中的全部服务：
+
+```bash
+dw start -f dw.yaml --services @all
+dw service plan restart -s @all
+dw service restart -s @all --yes --wait
+dw task run cleartsm -s @all --yes --wait
+dw wait -s @all --condition alive
+```
+
+这里的 `cleartsm` 需在项目 actions 中声明为运行时目标动作。`@all`（或 `group:all`）按 services 的声明顺序展开，覆盖多个 `-f` 文件合并后的服务；与其他 ID 或组混用时按首次出现去重。热加载新增服务后，下一次选择自动包含它们。选择集合包含配置中的禁用、仅观察以及尚未纳入管理的服务，各操作原有的管理范围、模式和权限检查继续适用。现有阶段分组 `groups.*.after` 和服务依赖仍决定实际启动/停止顺序。
+
+为兼容旧配置，显式声明的 `groups.all` 优先，仍按原成员和顺序选择，空组仍报错。删除该分组后才启用内置全量选择。裸 `all` 保留原有服务／组名含义；空项目使用内置 `@all` 会报错，其他命令未提供必需选择也不会自动扩大为全量。内置选择器不写入有效配置中的 groups，也不能用作组成员或 `groups.after` 的隐式引用。
+
+TUI 筛选框支持相同的 `@all` 规则。`manager shutdown --stop-daemons @all` 仍要求展开结果都是已纳入管理的后台服务；混合前后台项目如需退出并停止全部后台服务，使用 `--all-daemons`。`logs --service` 仍是单服务日志入口。
 
 ### 依赖耦合与分组阶段
 
@@ -319,9 +450,77 @@ dw 根据 PID 读取 UID、进程名和 OS 出生身份，生成内部实例 ID�
 
 已有 `response: dw-script-v1` 和退出码启停脚本继续可用；exec 检查未写 response 时保留默认 v1，新接入请显式声明 `response: dw-script-v2`。完整规则见[脚本协议](SCRIPT-PROTOCOL.md)。
 
+### 服务状态通知 hooks
+
+从 dw 0.12.0 起，可在 `services.<服务>.hooks` 声明状态通知，或通过 `defaults.hooks` 为多个服务提供公共通知脚本。它们由服务状态事件触发，与管理命令的前后置步骤独立：
+
+```yaml
+defaults:
+  hooks:
+    on_down:
+      command: [bash, /opt/app/dw_hook.sh, down]
+      timeout: 30s
+      repeat_interval: 30s
+    on_up:
+      command: [bash, /opt/app/dw_hook.sh, up]
+      timeout: 10s
+    on_hang:
+      command: [bash, /opt/app/dw_hook.sh, hang]
+      timeout: 30s
+    on_recovery_exhausted:
+      command: [bash, /opt/app/dw_hook.sh, exhausted]
+      timeout: 30s
+      repeat_interval: 300s
+```
+
+| hook | 触发时机 |
+| --- | --- |
+| `on_down` | 首次确认服务异常离线（Absent 或 Zombie），以及后续新的离线周期。前台由退出监听发现，后台由 inspect 发现。人工停止、受控重启和启动过程的预期空窗不告警。 |
+| `on_up` | 首次确认实例存活（含启动、接管），以及离线后重新上线或实例更换；同一实例持续存活不重复通知。 |
+| `on_hang` | 存活实例达到卡死失败阈值，且已过启动宽限期，每个确认卡死周期通知一次；不依赖 `recovery.on_hang` 是否配置为 `restart`。 |
+| `on_recovery_exhausted` | 恢复开启、服务仍需恢复，最后一次恢复操作已结束且实际消耗的次数达到上限。仅预留最后一次尝试、或最后一次尝试成功恢复服务，都不触发。 |
+
+检查器失败、超时或结果不明得到 Unknown，不等于服务下线；Unknown 后再次确认同一存活实例也不产生额外的上线通知。进程存活和业务卡死分别判断，`on_up` 不表示业务健康检查已经通过。
+
+`repeat_interval` 只允许用于 `on_down` 和 `on_recovery_exhausted`；缺省时每个异常周期只通知一次。声明后，只在对应异常仍持续且允许通知时重复，间隔从上次脚本执行完成起计算，不补发错过的次数。同一服务的通知串行执行，不因脚本运行时间长于间隔而重叠；不同服务最多同时执行 8 个通知。`timeout` 和 `repeat_interval` 都必须为正时长，超时默认 `on_up` 为 10 秒、其余为 30 秒。
+
+四类通知在目标受 `UserPause`／`TaskPause` 抑制、人工持续停服或管理器退出时均不新发。状态观测继续更新，暂停不会撤回已经开始执行的通知；解除暂停后仍然异常会重新评估并通知，已通知上线且实例未变不会再发 `on_up`。`recovery reset` 解除当前耗尽通知周期，但不会解除暂停或人工停服。
+
+通知脚本继承服务的 cwd 和环境，可覆盖命令级 `cwd`／`env`，普通参数支持 `${DW_SERVICE_ID}`。脚本通过退出码报告执行结果，无需输出脚本协议 JSON；不接受命令前后置步骤或 `dw-script-v1/v2` 响应协议。执行时提供以下环境变量，服务上下文不必自行从日志中解析：
+
+| 变量 | 内容 |
+| --- | --- |
+| `DW_SERVICE_ID` / `DW_PROJECT_ID` | 服务 ID / 项目 ID |
+| `DW_HOOK_EVENT` | `on_down`、`on_up`、`on_hang` 或 `on_recovery_exhausted` |
+| `DW_HOOK_EVENT_ID` | 本次通知的标识（含管理器运行 ID），可用于关联事件日志 |
+| `DW_HOOK_REPEAT` | 首次为 `false`，周期重报为 `true` |
+| `DW_HOOK_REASON` | 产生通知的状态原因 |
+| `DW_INSTANCE_ID` | 关联实例 ID，无法取得时为空 |
+| `DW_ATTEMPT_USED` / `DW_ATTEMPT_LIMIT` | 事件对应的恢复已用次数 / 上限 |
+
+通知失败或超时只记录结果，不改变服务状态、操作结果和恢复预算，也不阻塞巡检或自动恢复。stdout/stderr 写入独立通知日志，状态事件与执行结果写入事件日志：
+
+```sh
+dw logs --service <服务ID> --source hooks --follow
+dw logs --source events --follow
+```
+
+通知队列和去重状态属于当前管理器运行，不持久化或承诺恰好一次交付；管理器重启后重新确认当前状态。队列有界，溢出会记录丢弃诊断。配置热加载会取消并回收旧通知脚本，再使用新配置；正常退出也会等待通知脚本清理。如果事件报告 `cleanup_incomplete`，该服务在本次管理器运行中停止派发后续通知，以避免执行器重叠；确认遗留脚本已清理后，重启管理器恢复通知，业务控制不受该通知限制影响。
+
+对标原 fauto 的维护流程时，可在暂停后显式重置预算：
+
+```sh
+dw recovery pause -s @all &&
+dw recovery reset -s @all
+# 维护结束
+dw recovery resume -s @all
+```
+
+如果暂停时已有恢复操作在途，应等其收尾后做最终重置，避免收尾再次写入计数或退避时间。`pause` 本身不清零预算，且仍执行符合条件的巡检；它抑制自动恢复及状态通知，不等价于完全停止检查脚本。
+
 ### 命令级前后置步骤
 
-前后置步骤写在具体命令内部，不设服务级集合（旧的服务级 `hooks` 已删除，配置中出现该字段会被当作未知字段拒绝）。
+前后置步骤写在具体命令内部，不设服务级集合。旧 `hooks.prepare/after_success/on_failure/cleanup` 仍会被拒绝；新的服务级 `hooks` 只接受上节列出的四类状态通知。
 
 ```yaml
 daemon:

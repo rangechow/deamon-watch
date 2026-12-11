@@ -69,6 +69,8 @@ pub struct Manager {
     pub hook_log: Mutex<Vec<String>>,
     /// Test pause points (inactive unless armed).
     hooks_arc: Arc<hooks::Hooks>,
+    /// Service-state notifications, separate from command steps and test pause points.
+    pub(crate) state_hooks: super::state_hooks::Dispatcher,
     pub launch_env: BTreeMap<String, String>,
     /// Rotation bookkeeping for `manager.log` (TECHNICAL-DESIGN §13.4). Only the writer side
     /// (the periodic task below) mutates it; readers of the log never rotate it.
@@ -136,6 +138,7 @@ impl Manager {
             ]),
             hook_log: Mutex::new(Vec::new()),
             hooks_arc: Arc::new(hooks::Hooks::default()),
+            state_hooks: super::state_hooks::Dispatcher::default(),
             launch_env,
             diag: Mutex::new(crate::output::DiagState::default()),
         })
@@ -151,6 +154,7 @@ impl Manager {
 
     /// Bump the view revision (observation or state change) and wake waiters.
     pub fn touch(&self, core: &mut Core) {
+        self.state_hooks.record(core);
         core.view_rev += 1;
         self.view_tx.send_replace(core.view_rev);
     }

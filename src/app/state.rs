@@ -77,6 +77,10 @@ pub struct HangState {
     pub status: HangStatus,
     /// Threshold-confirmed assessment: Some(true)=hung, Some(false)=not hung.
     pub confirmed_hung: Option<bool>,
+    /// The instance whose consecutive checks established `confirmed_hung`. Retained
+    /// assessments must not be attributed to a replacement before its own thresholds.
+    #[serde(skip)]
+    pub confirmed_instance_id: Option<String>,
     pub fail_streak: u32,
     pub success_streak: u32,
     pub last_at_ms: i64,
@@ -89,6 +93,7 @@ impl HangState {
         HangState {
             status: if configured { HangStatus::Checking } else { HangStatus::NotConfigured },
             confirmed_hung: None,
+            confirmed_instance_id: None,
             fail_streak: 0,
             success_streak: 0,
             last_at_ms: 0,

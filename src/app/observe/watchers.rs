@@ -15,6 +15,7 @@ use tokio_util::sync::CancellationToken;
 pub struct Watchers {
     cancel: CancellationToken,
     workers: Vec<JoinHandle<()>>,
+    state_hooks: Option<JoinHandle<()>>,
     tailers: Vec<Tailer>,
 }
 
@@ -38,6 +39,11 @@ pub async fn stop_watchers(m: &M) {
     let previous = m.watchers.lock().unwrap().take();
     if let Some(mut previous) = previous {
         previous.cancel.cancel();
+        if let Some(worker) = previous.state_hooks.take()
+            && let Err(error) = worker.await
+        {
+            m.event("hook", &format!("notification dispatcher ended unexpectedly while draining: {error}"));
+        }
         for worker in previous.workers.drain(..) {
             if let Err(error) = worker.await {
                 m.event("observe", &format!("observer ended unexpectedly while draining: {error}"));
@@ -46,6 +52,17 @@ pub async fn stop_watchers(m: &M) {
         // Keep unchanged tails running through the config transaction, preserving their
         // offsets, decoder state, and file-rotation identity.
         *m.watchers.lock().unwrap() = Some(previous);
+    }
+}
+
+/// After the manager shutdown token is cancelled, join notification cleanup before the
+/// runtime ends. Existing check shutdown timing is independent of notification scripts.
+pub(crate) async fn drain_state_hooks(m: &M) {
+    let worker = m.watchers.lock().unwrap().as_mut().and_then(|w| w.state_hooks.take());
+    if let Some(worker) = worker
+        && let Err(error) = worker.await
+    {
+        m.event("hook", &format!("notification dispatcher ended unexpectedly during shutdown: {error}"));
     }
 }
 
@@ -86,6 +103,7 @@ fn install_watchers(m: &M, mut tailers: Vec<Tailer>) {
     assert!(slot.is_none(), "stop old observers before replacing them");
     let cfg = m.cfg();
     let cancel = m.shutdown.child_token();
+    let state_hooks = Some(crate::app::state_hooks::spawn(m, cancel.child_token()));
     let mut workers = Vec::new();
     let sids: Vec<String> = cfg
         .services
@@ -264,5 +282,10 @@ fn install_watchers(m: &M, mut tailers: Vec<Tailer>) {
             }));
         }
     }
-    *slot = Some(Watchers { cancel, workers, tailers });
+    *slot = Some(Watchers {
+        cancel,
+        workers,
+        state_hooks,
+        tailers,
+    });
 }
