@@ -31,6 +31,7 @@ pub(super) fn decode_service(
             "display_name",
             "mode",
             "enabled",
+            "sidecar",
             "management",
             "resource_key",
             "cwd",
@@ -60,6 +61,7 @@ pub(super) fn decode_service(
         None => None,
     };
     let enabled = o.bool_or(cx, "enabled", true);
+    let sidecar = o.bool_or(cx, "sidecar", false);
     let management = match o.str_opt(cx, "management").as_deref() {
         None | Some("managed") => Management::Managed,
         Some("observe") => Management::Observe,
@@ -73,6 +75,14 @@ pub(super) fn decode_service(
             Management::Managed
         }
     };
+    if !cx.partial && sidecar && management == Management::Observe {
+        cx.err(
+            "invalid_value",
+            o.get("sidecar").map(|n| &n.loc),
+            &o.p("sidecar"),
+            "sidecar requires management: managed",
+        );
+    }
     let senv = env_files(cx, &o, root, penv, res, sources, Some(sid));
     let senv = env_layer(cx, &o, "env", &senv);
     let cwd = match o.str_opt(cx, "cwd") {
@@ -208,6 +218,7 @@ pub(super) fn decode_service(
     Some(ServiceConfig {
         id: sid.to_string(),
         display_name,
+        sidecar,
         mode,
         enabled,
         management,

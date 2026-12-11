@@ -764,7 +764,7 @@ dw status
 
 启停、维护操作或工具尚未结束时，热加载会拒绝并提示稍后重试。切换期间会等待旧检查完成，并暂时拒绝新的执行请求；客户端超时不会取消后台切换，可用 `dw config show-effective` 核对结果。
 
-命令、参数、工作目录和环境的变化用于后续命令执行，已经启动的业务进程不会因此重启或改变环境；需要立即更新业务进程时，另行执行 `dw service restart` 或服务声明的 `dw service reload`。后者调用业务 reload 命令，不会读取 `dw.yaml`。新增服务仍需执行 `dw service include -s <新服务ID> --wait` 才会纳入管理。
+命令、参数、工作目录和环境的变化用于后续命令执行，已经启动的业务进程不会因此重启或改变环境；需要立即更新业务进程时，另行执行 `dw service restart` 或服务声明的 `dw service reload`。后者调用业务 reload 命令，不会读取 `dw.yaml`。普通新增服务仍需执行 `dw service include -s <新服务ID> --wait` 才会纳入管理；0.17.0 起新增的 sidecar 会在热加载时自动纳入并启动。
 
 热加载会拒绝移除仍已纳入、仍有实例记录或存在安全限制／待清理步骤的服务，也拒绝改变这些服务的 `mode`。应先按旧配置停止服务（daemon 也需要停止）、解除管理并解决遗留清理，或改用 `config apply`。已解除管理且无实例及遗留责任的服务允许移除或改模式。
 
@@ -841,3 +841,49 @@ API 既可提交标准动作 recovery_reset，也可 POST `/v1/recovery/reset`�
 连续执行 `service stop --until-recovery` 不再消耗故障恢复额度。每次成功停止只授权一次启动，status 的 recovery.resume 展示待消费资格；恢复关闭、用户暂停、依赖未满足或安全阻塞仍会阻止派发。暂停期间资格可以跨 manager 重启保留。显式 start/restart/普通 stop 或观测到业务侧启动的新实例时，旧资格作废。一次拉起失败后不会反复使用同一资格。
 
 本修复将状态格式升级为 3，启动时自动备份并迁移格式 0/1/2，旧二进制不能直接接续。已有被 0.16.0 误计的 used 不自动回退；确认无在途工作后，可使用 `dw recovery reset -s svc --drain --wait` 显式清零。
+
+
+## Sidecar：加载配置时自动启动的伴随服务
+
+从 0.17.0 起，在服务上设置 `sidecar: true`，即可随 manager 启动自动纳入并启动，无需单独执行 `dw service start`：
+
+```yaml
+schema_version: 2
+project_id: example
+services:
+  app:
+    mode: foreground
+    foreground:
+      run: {command: [./bin/app]}
+  log_agent:
+    sidecar: true
+    mode: foreground
+    foreground:
+      run: {command: [./bin/log-agent]}
+```
+
+```sh
+dw run -f dw.yaml --services app
+# 或后台启动 manager：
+dw start -f dw.yaml --services app
+```
+
+两种入口都会把 log_agent 补入启动范围。原有不指定 --services 的首次启动规则保持不变；普通 `service start/stop/restart` 和分组选择不会因为 sidecar 自动扩大范围。若 app 需要等待 log_agent，再通过 depends_on 声明，启动顺序继续由依赖 DAG 决定。
+
+sidecar 缺省为 false，仅支持服务级布尔字段，支持 foreground 和 daemon，要求 management: managed。`enabled: false` 阻止自动启动；`recovery.enabled: false` 只关闭故障恢复，不阻止配置加载时的初始启动。初始启动来源为 initial，不占恢复预留或递增故障计数；之后崩溃按该服务原有 recovery 配置处理。
+
+配置热加载新增 sidecar、把普通服务首次标记为 sidecar，或重新启用已禁用的 sidecar 时，会自动纳入并尝试初始启动：
+
+```sh
+dw config reload -f dw.yaml --yes
+```
+
+预览的 sidecars_to_activate 列出受影响的服务；JSON 结果的 reload.sidecar_startup.operation_id 可用于 operation get --wait。reload 等待配置持久化和启动受理，业务就绪仍可用 `dw wait -s log_agent --condition alive` 核实。普通新增服务不自动纳入；不变的 sidecar 不因重复 reload 重启或反复获得初始尝试。
+
+已有人工持续停服、UserPause、取消及安全阻塞保留，配置加载不会强行启动这些目标。解除暂停后继续遵循恢复配置；若恢复已关闭，可显式 service start。manager 正常退出后重新启动时，期望 running 的 sidecar 会再次执行初始启动，即使故障恢复关闭；已有 daemon 实例通过 inspect 接管，避免重复进程。foreground sidecar 随 manager 退出停止；daemon 保持既有退出规则，需要退出时也停止可使用 manager shutdown --all-daemons。
+
+把 sidecar 改为 false 不会自动停服或解除管理。service exclude 解除当前管理关系；保留 sidecar: true 时，下一次 manager 启动或配置热加载会重新纳入。需要长期停服可使用 service stop；取消伴随角色可先改为 sidecar: false，再按需 stop/exclude。
+
+config validate/show-effective 仍为只读。重复 dw start 校验显式范围时会同时计算 sidecar；给已有 manager 增加标识或服务请使用 config reload，而配置不一致的 start 仍按原约定退出 8。有效配置和 status JSON 展示 sidecar 标识。
+
+YAML schema 保持 2，状态格式保持 3；启用 sidecar 的冻结候选使用格式 3，旧二进制不能接续。没有启用或显式写 false 的配置保留原有效摘要，历史冻结候选仍可读取。

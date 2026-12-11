@@ -267,10 +267,17 @@ impl ServiceHooks {
     }
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ServiceConfig {
     pub id: String,
     pub display_name: String,
+    /// Automatically include and start with manager startup/config activation.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub sidecar: bool,
     pub mode: Mode,
     pub enabled: bool,
     pub management: Management,
@@ -592,7 +599,9 @@ impl FrozenCandidate {
         let body = serde_json::to_vec(&(&config, &sources)).expect("serialize");
         let candidate_digest = crate::util::sha256_hex(&body);
         FrozenCandidate {
-            format: if config
+            format: if config.services.values().any(|service| service.sidecar) {
+                3
+            } else if config
                 .actions
                 .values()
                 .any(|a| a.steps.iter().chain(&a.cleanup).any(CommandSpec::has_runtime_template))
@@ -609,7 +618,7 @@ impl FrozenCandidate {
     }
 
     pub fn verify(&self) -> Result<(), String> {
-        if !matches!(self.format, 1 | 2) {
+        if !matches!(self.format, 1 | 2 | 3) {
             return Err(format!("unsupported candidate format {}", self.format));
         }
         let body = serde_json::to_vec(&(&self.config, &self.sources)).map_err(|e| e.to_string())?;

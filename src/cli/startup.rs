@@ -119,7 +119,7 @@ pub(super) fn cmd_start(a: StartArgs) -> i32 {
     }
     let selected = match a.services.as_deref() {
         Some(names) => match cand.config.resolve_selection(names) {
-            Ok(ids) => Some(ids),
+            Ok(ids) => Some(cand.config.with_sidecars(ids)),
             Err(error) => {
                 eprintln!("dw: service selection: {error}");
                 return 2;

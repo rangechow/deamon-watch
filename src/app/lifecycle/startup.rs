@@ -289,6 +289,18 @@ async fn serve_inner(opts: BootOpts, paths: Paths, dep: DeploymentRecord) -> Res
         let _ = std::fs::remove_file(&p); // we hold the deployment lock: these are stale
     }
     let api = crate::api::start(m.clone()).await.map_err(|e| berr(7, "socket_error", e))?;
+    // Sidecars also start on later manager runs, respecting persistent control state.
+    let sidecar_intents = super::sidecars::intents(&m.lock(), None);
+    for sid in candidate
+        .config
+        .ordered_services()
+        .filter(|s| sidecar_intents.contains_key(&s.id))
+        .map(|s| &s.id)
+    {
+        if !initial_starts.contains(sid) {
+            initial_starts.push(sid.clone());
+        }
+    }
     // First inclusion is an initial start, even when recovery is explicitly disabled.
     // Bind control sockets first (a bind failure must not leave business processes),
     // but reserve initial claims before publishing discovery or starting observers.
@@ -299,7 +311,7 @@ async fn serve_inner(opts: BootOpts, paths: Paths, dep: DeploymentRecord) -> Res
             targets: initial_starts.clone(),
             attempt: false,
             params: BTreeMap::new(),
-            extra: serde_json::json!({"reason": "first inclusion"}),
+            extra: serde_json::json!({"reason": "first inclusion and sidecars", "sidecar_intent_revisions": sidecar_intents}),
         };
         let r = admit(&m, int, None, None, None).await;
         m.event("manager", &format!("initial start of {initial_starts:?}: {r:?}"));

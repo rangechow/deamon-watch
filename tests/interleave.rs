@@ -1340,3 +1340,65 @@ fn concurrent_temporary_resume_admissions_consume_the_ticket_once() {
     assert_eq!(c.state.services["a"].budget.used, 0);
     assert!(c.state.services["a"].budget.reserved.is_empty());
 }
+
+#[test]
+fn failed_sidecar_reload_rolls_back_inclusion_and_never_spawns_a_process() {
+    let h = Harness::new(&fg_cfg(""));
+    h.wait_alive("a");
+    h.wait_idle();
+    let text = fg_cfg("").replace(
+        "  b:",
+        "  companion:\n    sidecar: true\n    mode: foreground\n    foreground: {run: {command: [/bin/sleep, '120']}}\n    recovery: {enabled: false}\n  b:",
+    );
+    let (path, candidate, revision) = reload_candidate(&h, &text);
+    let failure = h.m.ident.state_dir.join(".fail-commits");
+    std::fs::write(&failure, "fail").unwrap();
+    let result =
+        h.rt.block_on(lifecycle::submit_reload(&h.m, &[path.clone()], &candidate.candidate_digest, &revision));
+    assert_eq!(result.unwrap_err().0, "storage_unavailable");
+    assert!(!h.m.lock().state.services.contains_key("companion"));
+    assert!(!h.m.cfg().services.contains_key("companion"));
+    std::fs::remove_file(failure).unwrap();
+    h.rt.block_on(h.m.storage_retry()).unwrap();
+    let result =
+        h.rt.block_on(lifecycle::submit_reload(&h.m, &[path], &candidate.candidate_digest, &revision))
+            .unwrap();
+    assert_eq!(result["sidecar_startup"]["result"], "accepted");
+    h.wait_alive("companion");
+    h.wait_idle();
+    assert_eq!(h.m.lock().state.services["companion"].budget.used, 0);
+}
+
+#[test]
+fn cancelled_sidecar_initial_start_keeps_cancellation_suppression() {
+    use dw::store::model::*;
+    let h = Harness::new(&fg_cfg(""));
+    h.wait_alive("a");
+    h.wait_idle();
+    let text = fg_cfg("").replace(
+        "  b:",
+        "  companion:\n    sidecar: true\n    mode: foreground\n    foreground: {run: {command: [/bin/sleep, '120']}}\n  b:",
+    );
+    let (path, candidate, revision) = reload_candidate(&h, &text);
+    let hooks = h.hooks();
+    hooks.arm(dw::app::hooks::RUN_OP);
+    let result =
+        h.rt.block_on(lifecycle::submit_reload(&h.m, &[path], &candidate.candidate_digest, &revision))
+            .unwrap();
+    let id = result["sidecar_startup"]["operation_id"].as_str().unwrap();
+    assert!(hooks.wait_arrived(dw::app::hooks::RUN_OP, 1, Duration::from_secs(5)));
+    h.rt.block_on(ops::cancel(&h.m, id)).unwrap();
+    hooks.release(dw::app::hooks::RUN_OP);
+    h.wait_idle();
+    let c = h.m.lock();
+    let record = &c.state.services["companion"];
+    assert_eq!(c.state.op(id).unwrap().outcome, Some(Outcome::Cancelled));
+    assert!(record.instance.is_none());
+    assert!(
+        c.state
+            .suppressions
+            .iter()
+            .any(|s| s.kind == SuppressionKind::Cancel && s.targets.contains(&record.uid))
+    );
+    assert_eq!(record.budget.used, 0);
+}

@@ -285,7 +285,12 @@ pub async fn admit(m: &M, mut int: Internal, request_id: Option<String>, session
     let before_state;
     {
         let mut c = m.lock();
-        if c.reloading {
+        let sidecar_reload = int.source == Source::Initial
+            && int.action == Action::Start
+            && int.extra["sidecar_reload"] == true
+            && int.extra["admission_config_revision"].as_str() == Some(&c.candidate.config_revision)
+            && int.targets.iter().all(|sid| c.cfg.services.get(sid).is_some_and(|s| s.sidecar));
+        if c.reloading && !sidecar_reload {
             return reject("conflict", "configuration reload in progress; retry afterwards");
         }
         for key in ["admission_config_revision", "recovery_config_revision"] {
@@ -306,11 +311,17 @@ pub async fn admit(m: &M, mut int: Internal, request_id: Option<String>, session
             // A raw client may know the socket before discovery is published. Any
             // already accepted manual choice supersedes the startup default.
             int.targets.retain(|sid| {
-                c.state
-                    .services
-                    .get(sid)
-                    .is_some_and(|r| r.included && r.desired == Desired::Running && r.intent_revision == 1)
-                    && !c.rt.get(sid).and_then(|rt| rt.claim.as_ref()).is_some_and(|owner| c.claim_active(owner))
+                c.state.services.get(sid).is_some_and(|r| {
+                    r.included
+                        && r.desired == Desired::Running
+                        && if c.cfg.services.get(sid).is_some_and(|service| service.sidecar) {
+                            int.extra["sidecar_intent_revisions"][sid]
+                                .as_u64()
+                                .is_some_and(|revision| crate::app::lifecycle::sidecar_initial_allowed(&c, sid, revision))
+                        } else {
+                            r.intent_revision == 1
+                        }
+                }) && !c.rt.get(sid).and_then(|rt| rt.claim.as_ref()).is_some_and(|owner| c.claim_active(owner))
             });
             if int.targets.is_empty() {
                 return reject("superseded", "initial startup targets were superseded by explicit control");

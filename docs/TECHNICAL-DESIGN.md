@@ -1166,3 +1166,12 @@ SDK 连接池按 project、run、socket 路径及 capability 隔离，--read-onl
 ### 0.16.1 临时停止的一次启动资格
 
 StopUntilRecovery 的成功目标在确认 absent 且原 desired=running 时，和停止终态同次写入 ResumeTicket，绑定 service_uid 所在记录、intent_revision、instance_generation 与 stop_operation_id。派发使用 source=resume 的 Start，不分配故障 attempt、不占 reserved、不修改 used/next_allowed_ms；一次资格在准入提交中消费，重复派发在锁内重检资格后拒绝。失败的该次启动不重发资格，之后的自动重试走 recovery。人工生命周期变更和新实例观测作废旧资格；暂停、依赖、检查与安全限制仍有效。状态格式 3 明确区分旧版仅保留 desired 的语义。
+
+
+### 0.17.0 Sidecar 配置激活
+
+sidecar 是 ServiceConfig 上缺省 false 的角色，不是新的进程模式。启动范围在显式选择后补入所有 sidecar；运行时服务控制的选择器保持原范围。首次登记与既有登记的期望状态分别处理：新 sidecar 创建管理记录，已登记且 desired=running 的 sidecar 在每个 manager run 的启动阶段以 Source::Initial 受理；人工停服、暂停、执行不确定和必要清理保留。
+
+热加载仅激活新增／新标记／重新启用目标：配置引用与新增管理记录同次保存，失败时恢复原记录；新配置发布后仍持有 reload 围栏，先按冻结的 intent_revision 受理 sidecar 初始启动、保存 claim，再重启观察器和解除围栏。初始准入只对内部 sidecar 激活请求开放 reload 围栏例外，并检查配置 revision、真实角色及运行控制；人工启停更新后的意图不能被迟到初始请求覆盖。结果提供独立启动 operation ID，业务失败不回滚已提交配置。
+
+sidecar=false 跳过序列化以保留旧配置摘要；sidecar=true 的候选采用冻结格式 3，新 reader 支持格式 1/2/3，状态格式与 Source 类型保持原样。

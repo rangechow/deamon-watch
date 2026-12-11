@@ -104,7 +104,7 @@ pub fn preview_reload(m: &M, files: &[PathBuf]) -> Result<(FrozenCandidate, Valu
         .config
         .services
         .keys()
-        .filter(|sid| !c.state.services.get(*sid).is_some_and(|r| r.included))
+        .filter(|sid| !candidate.config.services[*sid].sidecar && !c.state.services.get(*sid).is_some_and(|r| r.included))
         .collect();
     let changed_services: Vec<_> = candidate
         .config
@@ -113,6 +113,7 @@ pub fn preview_reload(m: &M, files: &[PathBuf]) -> Result<(FrozenCandidate, Valu
         .filter(|(sid, service)| c.cfg.services.get(*sid) != Some(*service))
         .map(|(sid, _)| sid)
         .collect();
+    let sidecars = super::sidecars::reload_targets(&c, &candidate.config);
     let preview = json!({
         "candidate_digest": candidate.candidate_digest,
         "config_revision": candidate.config_revision,
@@ -122,9 +123,10 @@ pub fn preview_reload(m: &M, files: &[PathBuf]) -> Result<(FrozenCandidate, Valu
         "restarts_manager": false,
         "restarts_services": false,
         "changed_services": changed_services,
+        "sidecars_to_activate": sidecars,
         "new_services_not_included": new_services,
         "sources": candidate.sources,
-        "note": "reload keeps the manager, sessions and service instances; new launch commands/environment apply on the next service start; newly declared services require explicit include",
+        "note": "reload keeps the manager, sessions and service instances; new launch commands/environment apply on the next service start; new sidecars are included and initially started; other new services require explicit include",
     });
     Ok((candidate, preview))
 }
@@ -156,7 +158,22 @@ async fn replace(m: &M, candidate: FrozenCandidate, expected: &str) -> Result<Va
         m.touch(&mut c);
     }
     observe::stop_watchers(m).await;
-    let result = commit_and_publish(m, candidate).await;
+    let sidecar_targets = {
+        let c = m.lock();
+        super::sidecars::reload_targets(&c, &candidate.config)
+    };
+    let mut result = commit_and_publish(m, candidate).await;
+    if let Ok(value) = &mut result {
+        let admission = super::sidecars::activate(m, &sidecar_targets).await;
+        if let Some(ref admission) = admission {
+            if let crate::app::ops::Admission::Rejected { message, .. } = admission {
+                if let Some(warnings) = value["warnings"].as_array_mut() {
+                    warnings.push(json!(format!("configuration loaded; sidecar startup not admitted: {message}")));
+                }
+            }
+        }
+        value["sidecar_startup"] = serde_json::to_value(admission).unwrap();
+    }
     // Both success and failure resume observation using the actual published config.
     observe::restart_watchers(m).await;
     {
@@ -172,7 +189,7 @@ async fn replace(m: &M, candidate: FrozenCandidate, expected: &str) -> Result<Va
 }
 
 async fn commit_and_publish(m: &M, candidate: FrozenCandidate) -> Result<Value, Error> {
-    let (old_ref, old_metadata) = {
+    let (old_ref, old_metadata, previous_sidecars) = {
         let c = m.lock();
         (
             c.state.current_config.clone(),
@@ -180,6 +197,12 @@ async fn commit_and_publish(m: &M, candidate: FrozenCandidate) -> Result<Value, 
                 .services
                 .iter()
                 .map(|(sid, r)| (sid.clone(), r.budget.limit, r.mode))
+                .collect::<Vec<_>>(),
+            candidate
+                .config
+                .ordered_services()
+                .filter(|s| s.sidecar && !c.state.services.get(&s.id).is_some_and(|r| r.included))
+                .map(|s| (s.id.clone(), c.state.services.get(&s.id).cloned()))
                 .collect::<Vec<_>>(),
         )
     };
@@ -189,6 +212,7 @@ async fn commit_and_publish(m: &M, candidate: FrozenCandidate) -> Result<Value, 
                 candidate_digest: candidate.candidate_digest.clone(),
                 config_revision: candidate.config_revision.clone(),
             });
+            super::sidecars::include(c, &candidate.config);
             for (sid, rec) in &mut c.state.services {
                 if let Some(service) = candidate.config.services.get(sid) {
                     rec.budget.limit = service.recovery.max_attempts;
@@ -204,6 +228,16 @@ async fn commit_and_publish(m: &M, candidate: FrozenCandidate) -> Result<Value, 
         // Keep concurrent facts (e.g. an unexpected process exit) and manual intent.
         let mut c = m.lock();
         c.state.current_config = old_ref;
+        for (sid, old) in previous_sidecars {
+            match old {
+                Some(record) => {
+                    c.state.services.insert(sid, record);
+                }
+                None => {
+                    c.state.services.remove(&sid);
+                }
+            }
+        }
         for (sid, limit, mode) in old_metadata {
             if let Some(rec) = c.state.services.get_mut(&sid) {
                 rec.budget.limit = limit;

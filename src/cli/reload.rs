@@ -49,11 +49,19 @@ pub(super) async fn cmd_reload(files: Vec<PathBuf>, yes: bool, wait_timeout: &st
     match tokio::time::timeout_at(deadline, cl.post_with_timeout("/v1/config/reload", &body, timeout)).await {
         Ok(Ok((_, result))) => {
             out.print(&result, |v| {
+                let sidecar = match &v["reload"]["sidecar_startup"] {
+                    value if value["operation_id"].is_string() => format!("; sidecar startup operation {}", value["operation_id"].as_str().unwrap()),
+                    value if value["result"] == "rejected" => {
+                        format!("; sidecar startup not admitted: {}", value["message"].as_str().unwrap_or("unknown reason"))
+                    }
+                    _ => String::new(),
+                };
                 format!(
-                    "config reloaded: {} (run {}, pid {}; manager and services were not restarted)",
+                    "config reloaded: {} (run {}, pid {}; manager and services were not restarted){}",
                     v["reload"]["config_revision"].as_str().unwrap_or(""),
                     v["manager_run_id"].as_str().unwrap_or(""),
                     cl.discovery.pid,
+                    sidecar,
                 )
             });
             0

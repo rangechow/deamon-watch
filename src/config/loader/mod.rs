@@ -53,3 +53,6 @@ mod state_hooks_tests;
 
 #[cfg(test)]
 mod pid_glob_tests;
+
+#[cfg(test)]
+mod sidecar_tests;

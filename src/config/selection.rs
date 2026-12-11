@@ -3,6 +3,16 @@
 use super::model::ProjectConfig;
 
 impl ProjectConfig {
+    /// Sidecars supplement only manager startup scope, never a service-control selection.
+    pub fn with_sidecars(&self, mut selection: Vec<String>) -> Vec<String> {
+        for service in self.ordered_services().filter(|service| service.sidecar) {
+            if !selection.contains(&service.id) {
+                selection.push(service.id.clone());
+            }
+        }
+        selection
+    }
+
     /// Resolve a selection of services and groups, preserving declared and call-site order.
     /// Duplicates are dropped on first occurrence. Unknown names and empty matches are errors;
     /// an empty selection is never "all". Without an explicit groups.all, @all and

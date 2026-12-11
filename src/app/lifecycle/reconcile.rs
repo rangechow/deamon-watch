@@ -29,6 +29,7 @@ pub(super) async fn reconcile(m: &M, opts: &BootOpts, cand: &crate::config::Froz
     if let Some(e) = sel_err {
         return Err(format!("service selection: {e}"));
     }
+    let selection = Some(cfg.with_sidecars(selection.unwrap_or_default()));
     let apply_op = opts.handoff.as_ref().map(|h| h.apply_op.clone());
     let origin = opts.origin.clone();
     let nonce = opts.nonce.clone();

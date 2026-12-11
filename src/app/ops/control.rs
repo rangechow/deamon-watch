@@ -46,6 +46,9 @@ pub(crate) fn record_cancellation(c: &mut Core, op: &Operation, reconciling: boo
     let kind = match op.source {
         Source::Recovery | Source::Resume | Source::PlannedStart => SuppressionKind::RecoveryCancel,
         Source::Manual if has_started_lifecycle(op) => SuppressionKind::Cancel,
+        Source::Initial if has_started_lifecycle(op) && op.extra["sidecar_intent_revisions"].as_object().is_some_and(|intents| !intents.is_empty()) => {
+            SuppressionKind::Cancel
+        }
         _ => return,
     };
     let targets: BTreeSet<String> = op

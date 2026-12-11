@@ -7,6 +7,7 @@ mod handoff;
 mod reconcile;
 mod reload;
 mod shutdown;
+mod sidecars;
 mod signals;
 mod startup;
 mod tools;
@@ -16,6 +17,7 @@ pub use deployment::{DeploymentRecord, Discovery, Paths, ensure_deployment, init
 pub use handoff::handoff_helper_main;
 pub use reload::{preview_reload, submit_reload};
 pub use shutdown::{begin_exit, recover_from_failed_exit, run_apply, run_exit};
+pub(crate) use sidecars::initial_allowed as sidecar_initial_allowed;
 pub use signals::begin_signal_exit;
 pub use startup::{BootError, BootOpts, Handoff, serve, spawn_detached_manager};
 pub(crate) use tools::reverify_tools;
