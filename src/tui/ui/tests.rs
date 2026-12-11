@@ -5,6 +5,7 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use serde_json::Value;
 use serde_json::json;
 use std::collections::BTreeMap;
+mod layout;
 fn key(c: KeyCode) -> KeyEvent {
     KeyEvent::new(c, KeyModifiers::NONE)
 }
@@ -19,6 +20,28 @@ fn ui() -> (Ui, tokio::sync::mpsc::UnboundedSender<Cmd>, tokio::sync::mpsc::Unbo
     let mut ui = Ui::new(Some("p".into()), false, session());
     ui.apply(Msg::Snapshot(state(&["b", "a"])), &tx);
     (ui, tx, rx)
+}
+fn confirm_action(u: &mut Ui, tx: &tokio::sync::mpsc::UnboundedSender<Cmd>, rx: &mut tokio::sync::mpsc::UnboundedReceiver<Cmd>, action: &str) {
+    let targets = u.targets();
+    u.apply(
+        Msg::Plan {
+            action: action.into(),
+            targets: targets.clone(),
+            params: BTreeMap::new(),
+            plan: json!({"plan_id":"p1"}),
+        },
+        tx,
+    );
+    u.on_key(key(KeyCode::Char('y')), tx);
+    assert!(
+        matches!(rx.try_recv().unwrap(), Cmd::Submit { action: submitted, targets: submitted_targets, .. } if submitted == action && submitted_targets == targets)
+    );
+}
+fn render(u: &mut Ui) -> String {
+    use ratatui::{Terminal, backend::TestBackend};
+    let mut terminal = Terminal::new(TestBackend::new(132, 36)).unwrap();
+    terminal.draw(|frame| u.draw(frame)).unwrap();
+    terminal.backend().buffer().content.iter().map(|c| c.symbol()).collect()
 }
 #[test]
 fn detach_and_explicit_session_end_are_distinct() {
@@ -206,9 +229,9 @@ fn filtering_and_sorting_do_not_silently_replace_selected_or_marked_targets() {
 
 #[test]
 fn terminal_result_arriving_before_first_draw_is_visible_on_the_first_frame() {
-    use ratatui::{Terminal, backend::TestBackend};
     for outcome in ["success", "failed"] {
-        let (mut u, tx, _) = ui();
+        let (mut u, tx, mut rx) = ui();
+        confirm_action(&mut u, &tx, &mut rx, "task:instant");
         u.apply(
             Msg::Operation(json!({
                 "operation_id":"instant-task", "action":"task:instant", "source":"manual", "phase":"terminal", "outcome":outcome,
@@ -216,12 +239,87 @@ fn terminal_result_arriving_before_first_draw_is_visible_on_the_first_frame() {
             })),
             &tx,
         );
-        let mut terminal = Terminal::new(TestBackend::new(132, 36)).unwrap();
-        terminal.draw(|frame| u.draw(frame)).unwrap();
-        let buffer = terminal.backend().buffer();
-        let text: String = buffer.content.iter().map(|c| c.symbol()).collect();
+        let text = render(&mut u);
         assert!(text.contains("instant-task"), "{text}");
         assert!(text.contains(outcome), "{text}");
         assert!(!text.contains("no active operations"), "{text}");
+    }
+}
+
+#[test]
+fn selecting_another_service_after_restart_keeps_live_table_and_logs() {
+    for navigation in [KeyCode::Down, KeyCode::Char('j'), KeyCode::Up, KeyCode::Char('k')] {
+        for phase in ["running", "terminal"] {
+            let (mut u, tx, mut rx) = ui();
+            let (original, selected) = if matches!(navigation, KeyCode::Up | KeyCode::Char('k')) {
+                ("a", "b")
+            } else {
+                ("b", "a")
+            };
+            u.selected = Some(original.into());
+            u.marked.insert(original.into());
+            confirm_action(&mut u, &tx, &mut rx, "restart");
+            u.apply(
+                Msg::Operation(json!({
+                    "operation_id":"op-restart", "action":"restart", "source":"manual", "phase":phase,
+                    "targets":[{"service_id":original}]
+                })),
+                &tx,
+            );
+            assert_eq!(u.focus, Focus::List);
+            u.on_key(key(navigation), &tx);
+            assert_eq!(u.selected.as_deref(), Some(selected));
+            assert_eq!(u.targets(), [original], "navigation must preserve explicit batch marks");
+            assert_eq!(u.current_source(), format!("svc:{selected}:actions"));
+            let mut snapshot = state(&["b", "a"]);
+            let service = snapshot["items"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|s| s["service_id"] == selected)
+                .unwrap();
+            service["observed_liveness"] = json!("absent");
+            service["instance"] = json!({"pid":4242});
+            u.apply(Msg::Snapshot(snapshot), &tx);
+            let text = render(&mut u);
+            assert!(text.contains("NAME") && text.contains("STATE"), "{text}");
+            assert!(text.contains("absent") && text.contains("4242"), "{text}");
+            assert!(!text.contains("operations / last result"), "{text}");
+            assert!(rx.try_recv().is_err(), "navigation must not submit another operation");
+            u.on_key(key(KeyCode::Char('o')), &tx);
+            assert!(render(&mut u).contains("op-restart"), "the previous operation must remain accessible");
+            u.on_key(key(KeyCode::Esc), &tx);
+            u.on_key(key(KeyCode::Enter), &tx);
+            let text = render(&mut u);
+            assert!(text.contains(&format!("{selected} ()  mode")), "{text}");
+            assert!(text.contains("liveness absent  pid 4242"), "{text}");
+        }
+    }
+}
+
+#[test]
+fn delayed_operation_updates_respect_navigation_and_manual_view_changes() {
+    for choice in [KeyCode::Down, KeyCode::Char('o')] {
+        let (mut u, tx, mut rx) = ui();
+        confirm_action(&mut u, &tx, &mut rx, "restart");
+        assert_eq!(u.focus, Focus::List, "submission keeps the table and logs visible");
+        u.on_key(key(choice), &tx);
+        if choice == KeyCode::Char('o') {
+            u.on_key(key(KeyCode::Esc), &tx);
+        }
+        for (phase, outcome) in [("running", "pending"), ("terminal", "success")] {
+            u.apply(
+                Msg::Operation(json!({
+                    "operation_id":"op-delayed", "action":"restart", "source":"manual", "phase":phase, "outcome":outcome,
+                    "targets":[{"service_id":"b"}]
+                })),
+                &tx,
+            );
+            assert_eq!(u.focus, Focus::List, "a late {phase} response must not reopen the operation view");
+            assert!(!render(&mut u).contains("operations / last result"));
+        }
+        u.on_key(key(KeyCode::Char('o')), &tx);
+        let text = render(&mut u);
+        assert!(text.contains("op-delayed restart manual success b"), "{text}");
     }
 }

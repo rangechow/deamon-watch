@@ -7,8 +7,8 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 impl Ui {
     pub(super) fn on_key(&mut self, k: KeyEvent, cmd: &tokio::sync::mpsc::UnboundedSender<Cmd>) -> Option<i32> {
         match self.focus {
-            Focus::Help => {
-                self.focus = Focus::List;
+            Focus::Help | Focus::Detail | Focus::Operations => {
+                self.popup_key(k);
                 None
             }
             Focus::Filter => {
@@ -119,7 +119,8 @@ impl Ui {
                 match k.code {
                     KeyCode::Char('q') => return Some(0),
                     KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => return Some(0),
-                    KeyCode::Char('?') | KeyCode::F(1) => self.focus = Focus::Help,
+                    KeyCode::Char('?') | KeyCode::F(1) => self.open_popup(Focus::Help),
+                    KeyCode::Enter | KeyCode::Char('d') => self.open_popup(Focus::Detail),
                     KeyCode::Down | KeyCode::Char('j') => {
                         let p = pos.map(|p| (p + 1).min(ids.len().saturating_sub(1))).unwrap_or(0);
                         self.selected = ids.get(p).cloned();
@@ -151,7 +152,7 @@ impl Ui {
                         self.log_scroll += 10;
                     }
                     KeyCode::PageDown => self.log_scroll = self.log_scroll.saturating_sub(10),
-                    KeyCode::Char('o') => self.show_ops = !self.show_ops,
+                    KeyCode::Char('o') => self.open_popup(Focus::Operations),
                     KeyCode::Char('/') => {
                         self.filter_input = self.filter.clone().unwrap_or_default();
                         self.focus = Focus::Filter;

@@ -2,6 +2,7 @@ use crate::terminal::{ScreenSnapshot, TermClientFrame, TermFrame};
 use crate::tui::background::{Cmd, Msg};
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
+use ratatui::widgets::TableState;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::collections::VecDeque;
@@ -17,6 +18,8 @@ pub(super) enum Focus {
     Tool,
     Confirm,
     Help,
+    Detail,
+    Operations,
     /// Typing a log filter (`/`); the pattern applies to incoming and stored lines.
     Filter,
     ServiceFilter,
@@ -50,11 +53,12 @@ pub(super) struct Ui {
     pub(super) term_lease: bool,
     pub(super) ctrl_a: bool,
     pub(super) input_seq: u64,
-    pub(super) show_ops: bool,
+    pub(super) table_state: TableState,
+    pub(super) popup_scroll: u16,
     /// Case-insensitive substring filter applied to log lines (`None` = show everything).
     pub(super) filter: Option<String>,
     pub(super) filter_input: String,
-    /// Log zoom: number of extra columns used for the log pane (0 = default layout).
+    /// Log zoom: reduce the service table height; 3 shows only logs.
     pub(super) zoom: u8,
     pub(super) menu: Vec<MenuItem>,
     pub(super) menu_index: usize,
@@ -106,7 +110,8 @@ impl Ui {
             term_lease: false,
             ctrl_a: false,
             input_seq: 0,
-            show_ops: false,
+            table_state: TableState::default(),
+            popup_scroll: 0,
             filter: None,
             filter_input: String::new(),
             zoom: 0,
@@ -257,8 +262,21 @@ impl Ui {
             }
             Msg::SessionEnded(e) => self.session_ended = Some(e),
             Msg::Operation(v) => {
+                // Completion remains visible without replacing the service table or logs.
+                if v["phase"] == "terminal"
+                    && self
+                        .last_operation
+                        .as_ref()
+                        .is_none_or(|last| last["operation_id"] != v["operation_id"] || last["phase"] != "terminal")
+                {
+                    self.notice(format!(
+                        "{} {}: {} (o: result)",
+                        v["operation_id"].as_str().unwrap_or("operation"),
+                        v["action"].as_str().unwrap_or(""),
+                        v["outcome"].as_str().unwrap_or("unknown")
+                    ));
+                }
                 self.last_operation = Some(v);
-                self.show_ops = true;
             }
             Msg::Disconnected(e) => self.stale = Some(e),
             Msg::Notice(n) => self.notice(n),

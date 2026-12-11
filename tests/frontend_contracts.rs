@@ -203,13 +203,22 @@ impl Frontend {
         self.parser.screen().contents()
     }
     fn wait(&mut self, needle: &str) -> i64 {
+        self.wait_visibility(needle, true)
+    }
+    fn wait_absent(&mut self, needle: &str) {
+        self.wait_visibility(needle, false);
+    }
+    fn wait_visibility(&mut self, needle: &str, visible: bool) -> i64 {
         let until = Instant::now() + Duration::from_secs(8);
         loop {
             let screen = self.text();
-            if screen.contains(needle) {
+            if screen.contains(needle) == visible {
                 return dw::util::now_ms();
             }
-            assert!(Instant::now() < until, "TUI never displayed {needle:?}; current screen:\n{screen}");
+            assert!(
+                Instant::now() < until,
+                "TUI did not set visibility of {needle:?} to {visible}; current screen:\n{screen}"
+            );
             if let Ok(b) = self.rx.recv_timeout(Duration::from_millis(20)) {
                 self.parser.process(&b);
             }
@@ -239,9 +248,9 @@ fn real_tui_retains_resumes_ends_sessions_and_routes_tool_input() {
     let e = Env::new();
     let mut tui = Frontend::open(&e, None);
     tui.wait("project frontend-contracts");
-    tui.wait("a (a)");
+    tui.wait("selected: a");
     tui.send(b"j");
-    tui.wait("b (b)");
+    tui.wait("selected: b");
     tui.send(b"q");
     assert_eq!(tui.finish(), 0);
     let list = e.json(&["session", "list"]);
@@ -250,7 +259,7 @@ fn real_tui_retains_resumes_ends_sessions_and_routes_tool_input() {
     assert!(session["ended"].is_null());
     assert_eq!(session["context"]["selected"], "b");
     let mut tui = Frontend::open(&e, Some(id));
-    tui.wait("b (b)");
+    tui.wait("selected: b");
     // Active navigation outlasts the configured idle limit; background state polling alone does not extend it.
     for _ in 0..5 {
         tui.send(b"k");
@@ -272,7 +281,7 @@ fn real_tui_retains_resumes_ends_sessions_and_routes_tool_input() {
     assert_eq!(e.json(&["session", "list"])["items"][0]["ended"], "ended by user");
     let before = e.json(&["status"])["items"][0]["instance"]["pid"].clone();
     let mut tui = Frontend::open(&e, None);
-    tui.wait("a (a)");
+    tui.wait("selected: a");
     tui.send(b"t");
     tui.wait("start tool: beta");
     tui.send(b"j\r");
@@ -299,7 +308,7 @@ fn real_tui_retains_resumes_ends_sessions_and_routes_tool_input() {
         "tool input must not restart the service"
     );
     tui.send(&[1, 27]);
-    tui.wait("a (a)");
+    tui.wait("selected: a");
     tui.send(b"E");
     tui.wait("end tools");
     tui.send(b"\r");
@@ -320,18 +329,59 @@ fn real_tui_retains_resumes_ends_sessions_and_routes_tool_input() {
 fn real_tui_observation_to_display_meets_one_second_target() {
     let e = Env::new();
     let mut tui = Frontend::open(&e, None);
-    tui.wait("a (a)");
-    tui.wait("liveness alive");
+    tui.wait("selected: a");
+    tui.wait("alive");
     let pid = e.json(&["status"])["items"][0]["instance"]["pid"].as_i64().unwrap();
     unsafe {
         libc::kill(pid as i32, libc::SIGKILL);
     }
-    let displayed_ms = tui.wait("liveness absent");
+    let displayed_ms = tui.wait("absent");
     let state = e.json(&["status"]);
     let observed_ms = state["items"][0]["observation"]["at_ms"].as_i64().unwrap();
     let elapsed = displayed_ms - observed_ms;
     println!("real PTY observation_to_display_ms={elapsed}; load=2 foreground services, 1 connected TUI, 132x36 terminal");
     assert!((0..=1000).contains(&elapsed), "observation-to-render exceeded 1s: {elapsed} ms");
+    tui.send(b"q");
+    assert_eq!(tui.finish(), 0);
+}
+
+#[test]
+fn real_tui_table_metrics_popups_and_restart_results_keep_logs_visible() {
+    let e = Env::new();
+    let mut tui = Frontend::open(&e, None);
+    tui.wait("selected: a");
+    tui.wait("MiB");
+    let screen = tui.text();
+    let rows: Vec<_> = screen.lines().collect();
+    let table = rows.iter().position(|row| row.contains("NAME") && row.contains("UPTIME")).unwrap();
+    let log = rows.iter().position(|row| row.contains("log: svc:a")).unwrap();
+    assert!(table < log, "{screen}");
+    assert!(
+        rows[table].contains("PID") && rows[table].contains("CPU%") && rows[table].contains("MEM"),
+        "{screen}"
+    );
+    tui.send(b"d");
+    tui.wait("detail: a");
+    tui.wait("liveness alive");
+    tui.send(b"\x1b");
+    tui.wait_absent("detail: a");
+    tui.wait("selected: a");
+    tui.send(b"r");
+    tui.wait("restart → a");
+    tui.send(b"y");
+    tui.wait("restart: success");
+    let screen = tui.text();
+    assert!(screen.contains("NAME") && screen.contains("log: svc:a"), "{screen}");
+    assert!(!screen.contains("operations / last result"), "{screen}");
+    tui.send(b"o");
+    tui.wait("operations / last result");
+    tui.wait("terminal success");
+    tui.send(b"\x1b");
+    tui.wait_absent("operations / last result");
+    tui.wait("selected: a");
+    tui.send(b"j");
+    tui.wait("selected: b");
+    tui.wait("log: svc:b");
     tui.send(b"q");
     assert_eq!(tui.finish(), 0);
 }
@@ -464,9 +514,9 @@ fn empty_project_and_empty_filter_remain_safe_in_a_real_tui() {
         .map(|s| s["instance"]["pid"].clone())
         .collect();
     let mut tui = Frontend::open(&env, None);
-    tui.wait("a (a)");
+    tui.wait("selected: a");
     tui.send(b"gdefinitely-no-such-service\r");
-    tui.wait("no service selected");
+    tui.wait("selected: none");
     tui.send(b"s");
     tui.wait("select a target first");
     tui.send(b"q");
