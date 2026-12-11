@@ -4,7 +4,7 @@ use super::environment::{env_files, env_layer, interpolate};
 use super::fields::{Obj, as_str, valid_id};
 use super::paths::Res;
 use super::service::decode_service;
-use super::service_template::expand_service_commands;
+use super::service_template::expand_service_context;
 use super::tools_and_actions::{decode_action, decode_tool};
 use super::validate::validate_references;
 use crate::config::model::*;
@@ -110,7 +110,7 @@ pub(super) fn decode_project(
             snode.clone()
         } else {
             let mut effective = apply_defaults(o.get("defaults"), snode, &format!("services.{sid}"), &mut cx.errors);
-            expand_service_commands(&mut effective, &sid);
+            expand_service_context(&mut effective, &sid);
             effective
         };
         if let Some(s) = decode_service(cx, &sid, &snode, &root_dir, &penv, &res, sources) {

@@ -2,7 +2,7 @@
 
 use crate::config::yaml::{Node, NodeKind, Scalar};
 
-pub(super) fn expand_service_commands(service: &mut Node, sid: &str) {
+pub(super) fn expand_service_context(service: &mut Node, sid: &str) {
     for (section, commands) in [
         ("foreground", &["run", "stop"][..]),
         ("daemon", &["inspect", "start", "stop", "force_stop", "restart", "reload"][..]),
@@ -21,6 +21,12 @@ pub(super) fn expand_service_commands(service: &mut Node, sid: &str) {
         .and_then(|n| field_mut(n, "exec"))
     {
         expand_command(command, sid);
+    }
+    if let Some(path) = field_mut(service, "daemon")
+        .and_then(|node| field_mut(node, "pid_file"))
+        .and_then(|node| field_mut(node, "path"))
+    {
+        expand_string(path, sid);
     }
 }
 

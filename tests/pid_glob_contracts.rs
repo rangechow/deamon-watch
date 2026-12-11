@@ -17,7 +17,7 @@ fn daemon_config(managed: bool, missing_absent: bool) -> String {
         ""
     };
     format!(
-        "schema_version: 2\nproject_id: pid-glob\nservices:\n  s:\n    mode: daemon\n    management: {}\n    recovery: {{enabled: {}, max_attempts: 2, interval: 50ms}}\n    daemon:\n      pid_file: {{path: 'run/scenesvr-*.pid', missing_means_absent: {missing_absent}, expect_exe: sleep}}\n      watch_interval: 50ms\n{commands}",
+        "schema_version: 2\nproject_id: pid-glob\ndefaults:\n  daemon:\n    pid_file: {{path: 'run/${{DW_SERVICE_ID}}-*.pid', missing_means_absent: {missing_absent}, expect_exe: sleep}}\nservices:\n  s:\n    mode: daemon\n    management: {}\n    env: {{DW_SERVICE_ID: spoofed}}\n    recovery: {{enabled: {}, max_attempts: 2, interval: 50ms}}\n    daemon:\n      watch_interval: 50ms\n{commands}",
         if managed { "managed" } else { "observe" },
         managed,
     )
@@ -193,22 +193,22 @@ fn watcher_resolves_new_pid_files_each_time_and_preserves_a_known_live_instance(
     let mut process = External::new();
     let h = Harness::new(&daemon_config(false, true), |_| {});
     h.wait("no matches should confirm absent", || h.live() == Live::Absent);
-    h.write("run/scenesvr-1.pid", &process.evidence());
+    h.write("run/s-1.pid", &process.evidence());
     h.wait("new matching pid file was not discovered", || h.live() == Live::Alive);
     h.wait("instance record was not adopted", || {
         h.m.lock().state.services["s"].instance.as_ref().is_some_and(|i| i.pid == process.pid())
     });
     let original = h.m.lock().state.services["s"].instance.clone().unwrap();
     // Two paths are ambiguous even if their contents identify the same process.
-    h.write("run/scenesvr-2.pid", &process.evidence());
+    h.write("run/s-2.pid", &process.evidence());
     h.wait("second match was not noticed", || h.live() == Live::Unknown);
     let inspection = h.inspect();
     assert_eq!(inspection.live, Live::Unknown);
     assert!(inspection.conflict, "ambiguity must prohibit known-instance stop fallback: {inspection:?}");
     assert_eq!(h.m.lock().state.services["s"].instance.as_ref().unwrap().instance_id, original.instance_id);
-    h.remove("run/scenesvr-2.pid");
+    h.remove("run/s-2.pid");
     h.wait("unique match did not recover observation", || h.live() == Live::Alive);
-    h.remove("run/scenesvr-1.pid");
+    h.remove("run/s-1.pid");
     h.wait("missing pid file must not erase a live known instance", || h.live() == Live::Unknown);
     assert!(process.alive());
     assert_eq!(h.m.lock().state.services["s"].instance.as_ref().unwrap().instance_id, original.instance_id);
@@ -222,15 +222,15 @@ fn zero_matches_and_non_regular_matches_remain_unknown_without_reliable_absence(
     let process = External::new();
     let h = Harness::new(&daemon_config(false, false), |_| {});
     h.wait("missing matches should be unknown", || h.live() == Live::Unknown);
-    let path = h.work.path().join("run/scenesvr-directory.pid");
+    let path = h.work.path().join("run/s-directory.pid");
     std::fs::create_dir(&path).unwrap();
     let inspection = h.inspect();
     assert_eq!(inspection.live, Live::Unknown, "a matching directory is not a PID file");
     assert!(inspection.instance.is_none());
     std::fs::remove_dir(path).unwrap();
-    h.write("run/scenesvr-live.pid", &process.pid().to_string());
+    h.write("run/s-live.pid", &process.pid().to_string());
     h.wait("plain PID contents should remain supported", || h.live() == Live::Alive);
-    h.write("run/scenesvr-live.pid", "invalid pid content");
+    h.write("run/s-live.pid", "invalid pid content");
     h.wait("invalid selected contents should be unknown", || h.live() == Live::Unknown);
     assert!(process.alive());
 }
@@ -240,13 +240,13 @@ fn multiple_matches_never_run_managed_start_or_stop_commands() {
     let process = External::new();
     let other = External::new();
     let h = Harness::new(&daemon_config(true, true), |work| {
-        std::fs::write(work.join("run/scenesvr-1.pid"), process.evidence()).unwrap();
+        std::fs::write(work.join("run/s-1.pid"), process.evidence()).unwrap();
     });
     h.wait("initial existing instance was not adopted", || h.live() == Live::Alive);
     h.wait_idle();
     h.assert_no_commands();
     for second_contents in [process.evidence(), other.evidence()] {
-        h.write("run/scenesvr-2.pid", &second_contents);
+        h.write("run/s-2.pid", &second_contents);
         h.wait("ambiguous selection was not observed", || h.live() == Live::Unknown);
         assert!(h.inspect().conflict);
         assert_ne!(h.action(Action::Start), Outcome::Success);
@@ -265,8 +265,8 @@ fn multiple_matches_never_run_managed_start_or_stop_commands() {
         assert_eq!(h.m.lock().state.services["s"].budget.used, 0);
         std::thread::sleep(Duration::from_millis(20));
     }
-    h.remove("run/scenesvr-2.pid");
-    let bad_match = h.work.path().join("run/scenesvr-directory.pid");
+    h.remove("run/s-2.pid");
+    let bad_match = h.work.path().join("run/s-directory.pid");
     std::fs::create_dir(&bad_match).unwrap();
     let inspection = h.inspect();
     assert_eq!(inspection.live, Live::Unknown);
@@ -349,4 +349,38 @@ services:
     let inspect = &shown["config"]["services"]["s"]["daemon"]["inspect"];
     assert_eq!(inspect["type"], "pid_file", "a literal filename keeps its existing locator representation");
     assert_eq!(inspect["path"], cwd.join("run/scenesvr.pid").to_string_lossy().as_ref());
+}
+
+#[test]
+fn cli_expands_service_ids_in_inherited_and_overridden_pid_paths() {
+    let work = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let text = r#"schema_version: 2
+project_id: pid-context
+env: {DW_SERVICE_ID: project-value, PID_DIR: /data/home/user00/bin/pid}
+defaults:
+  mode: daemon
+  daemon:
+    pid_file: {path: '${PID_DIR}/${DW_SERVICE_ID}*.pid', missing_means_absent: true}
+services:
+  scenesvr:
+    management: observe
+    env: {DW_SERVICE_ID: service-value}
+  zonesvr:
+    management: observe
+    daemon:
+      pid_file: {path: '${PID_DIR}/${DW_SERVICE_ID}.pid'}
+"#;
+    std::fs::write(work.path().join("c.yaml"), text).unwrap();
+    assert_eq!(
+        cli_json(work.path(), root.path(), &["config", "validate", "-f", "c.yaml"], 0)["outcome"],
+        "valid"
+    );
+    let shown = cli_json(work.path(), root.path(), &["config", "show-effective", "-f", "c.yaml"], 0);
+    let scene = &shown["config"]["services"]["scenesvr"]["daemon"]["inspect"];
+    assert_eq!(scene["type"], "pid_glob");
+    assert_eq!(scene["path"], "/data/home/user00/bin/pid/scenesvr*.pid");
+    let zone = &shown["config"]["services"]["zonesvr"]["daemon"]["inspect"];
+    assert_eq!(zone["type"], "pid_file");
+    assert_eq!(zone["path"], "/data/home/user00/bin/pid/zonesvr.pid");
 }

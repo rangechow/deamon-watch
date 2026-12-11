@@ -231,7 +231,7 @@ services:
 | 普通 command 参数中的 `$DW_SERVICE_ID` | 原样传入；dw 的环境插值需要花括号 |
 | `literal_args` 指定的 Shell 正文 | 原样交给 Shell，执行时由 Shell 展开 `$DW_SERVICE_ID` 或 `${DW_SERVICE_ID}` |
 
-其他 `${VAR}` 保持既有环境插值规则，环境变量展开结果不再次替换。服务名、枚举、cwd、env、HTTP URL 及项目 actions/tools 不自动绑定当前服务；日志路径从 0.10.0 起支持相同的服务 ID 绑定，见下文。维护动作的目标由运行时指定，仍使用显式 Shell 中的 `$DW_SERVICE_ID` 或脚本请求上下文。Shell 正文可继续用 `literal_args: [2]` 保持原样，并通过独立参数 `"${DW_SERVICE_ID}"` 传入服务名。
+其他 `${VAR}` 保持既有环境插值规则，环境变量展开结果不再次替换。服务名、枚举、cwd、env、HTTP URL 及项目 actions/tools 不自动绑定当前服务；日志路径从 0.10.0 起、`daemon.pid_file.path` 从 0.13.1 起支持相同的服务 ID 绑定，见下文。维护动作的目标由运行时指定，仍使用显式 Shell 中的 `$DW_SERVICE_ID` 或脚本请求上下文。Shell 正文可继续用 `literal_args: [2]` 保持原样，并通过独立参数 `"${DW_SERVICE_ID}"` 传入服务名。
 
 用 `dw config show-effective -f dw.yaml --format json` 可查看各服务已经展开的 `command`。不引入 `{SERVER}` 等额外模板语法。
 
@@ -354,6 +354,22 @@ daemon:
 ```
 
 支持 `*`（路径段内任意字符）、`?`（单字符）、`[0-9]` 等字符组，以及独立路径段 `**`（递归目录）。相对模式以服务的 `cwd` 为基准，也支持既有环境变量展开；`cwd` 本身始终按字面目录处理。配置校验不会扫描磁盘，运行时每次 inspect 重新匹配，因此 PID 文件改名或重建后不需要重载配置。
+
+从 0.13.1 起，精确路径与通配符路径均支持 `${DW_SERVICE_ID}`，可通过默认配置复用：
+
+```yaml
+defaults:
+  daemon:
+    pid_file:
+      path: '/data/home/user00/bin/pid/${DW_SERVICE_ID}*.pid'
+      missing_means_absent: true
+
+services:
+  scenesvr: {}  # mode、start、stop 等由其他配置提供
+  zonesvr: {}
+```
+
+`scenesvr` 使用 `/data/home/user00/bin/pid/scenesvr*.pid`，`zonesvr` 使用 `/data/home/user00/bin/pid/zonesvr*.pid`。不需要设置同名环境变量；服务 ID 取 `services` 下的键名，不受 `display_name`、项目或服务环境中的 `DW_SERVICE_ID` 影响。所有文件与 defaults 合并后先绑定服务 ID，再展开其他 `${VAR}` 环境变量，最后解析路径及 glob。`$${DW_SERVICE_ID}` 保留字面文本 `${DW_SERVICE_ID}`，环境变量的展开结果不再次绑定服务 ID。已有冻结配置仍保存解析后的路径，修改磁盘配置后用 `dw config reload` 生效。
 
 | 匹配结果 | 行为 |
 | --- | --- |
