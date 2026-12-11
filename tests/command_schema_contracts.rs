@@ -226,31 +226,55 @@ fn assert_public_command(value: &Value, marker: &str) {
 #[test]
 fn service_context_cli_and_subprocess_use_the_resolved_argument() {
     let f = Files::new();
+    let install_root = f.work.path().canonicalize().unwrap();
+    std::fs::create_dir(f.work.path().join("env")).unwrap();
+    for sid in ["zonesvr", "teamsvr"] {
+        std::fs::create_dir_all(f.work.path().join(format!("{sid}/script"))).unwrap();
+        f.write(&format!("env/{sid}.env"), "SERVICE_FROM_FILE=${DW_SERVICE_ID}\n");
+    }
     let body = r#"schema_version: 2
 project_id: placeholder-cli
+env: {INSTALL_ROOT: INSTALL_ROOT_VALUE, DW_SERVICE_ID: spoofed}
 defaults:
   mode: daemon
   daemon:
     inspect: {command: [/bin/true], response: dw-script-v2}
     start:
-      command: [/bin/sh, -c, 'printf "%s\n" "$1"; printf stderr >&2; exit 7', script, '/data/${DW_SERVICE_ID}/script/admin.sh']
+      command: [/bin/sh, -c, 'printf "%s|%s|%s|%s\n" "$1" "$PWD" "$CONTEXT" "$SERVICE_FROM_FILE"; printf stderr >&2; exit 7', script, '/data/${DW_SERVICE_ID}/script/admin.sh']
       literal_args: [2]
       response: exit_code
+      cwd: '${INSTALL_ROOT}/${DW_SERVICE_ID}/script'
+      env: {CONTEXT: '${DW_SERVICE_ID}'}
     stop: {command: [/bin/true], response: exit_code}
 services:
-  zonesvr: {}
-  teamsvr: {}
+  zonesvr: {env_files: ['env/${DW_SERVICE_ID}.env']}
+  teamsvr: {env_files: ['env/${DW_SERVICE_ID}.env']}
 "#;
-    let path = f.write("template.yaml", body);
+    let body = body.replace("INSTALL_ROOT_VALUE", &serde_json::to_string(&install_root).unwrap());
+    let path = f.write("template.yaml", &body);
     let report = f.json(&["config", "validate", "-f", path.to_str().unwrap()], 0);
     assert_eq!(report["outcome"], "valid");
     let effective = f.json(&["config", "show-effective", "-f", path.to_str().unwrap()], 0);
+    let candidate = load(&LoadOptions {
+        files: vec![path],
+        base_env: BTreeMap::new(),
+    })
+    .unwrap();
     for sid in ["zonesvr", "teamsvr"] {
-        let argv = effective["config"]["services"][sid]["daemon"]["start"]["command"].as_array().unwrap();
+        let command = &effective["config"]["services"][sid]["daemon"]["start"];
+        let argv = command["command"].as_array().unwrap();
         let args: Vec<_> = argv.iter().map(|v| v.as_str().unwrap()).collect();
-        let out = Command::new(args[0]).args(&args[1..]).output().unwrap();
+        let cwd = install_root.join(format!("{sid}/script"));
+        assert_eq!(command["cwd"], cwd.to_str().unwrap());
+        assert_eq!(command["env"]["CONTEXT"], "***");
+        let private = candidate.config.services[sid].daemon.as_ref().unwrap().start.as_ref().unwrap();
+        assert_eq!(private.cwd, cwd);
+        let out = Command::new(args[0]).args(&args[1..]).envs(&private.env).current_dir(&cwd).output().unwrap();
         assert_eq!(out.status.code(), Some(7));
-        assert_eq!(String::from_utf8(out.stdout).unwrap(), format!("/data/{sid}/script/admin.sh\n"));
+        assert_eq!(
+            String::from_utf8(out.stdout).unwrap(),
+            format!("/data/{sid}/script/admin.sh|{}|{sid}|{sid}\n", cwd.display())
+        );
         assert_eq!(out.stderr, b"stderr");
     }
 }

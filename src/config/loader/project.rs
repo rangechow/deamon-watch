@@ -89,7 +89,7 @@ pub(super) fn decode_project(
     let res = Res { root: root_dir.clone() };
     let _ = &res.root;
     // project env layers
-    let penv = env_files(cx, &o, &root_dir, base_env, &res, sources);
+    let penv = env_files(cx, &o, &root_dir, base_env, &res, sources, None);
     let penv = env_layer(cx, &o, "env", &penv);
 
     validate_defaults(cx, o.get("defaults"), &root_dir, &penv, &res);

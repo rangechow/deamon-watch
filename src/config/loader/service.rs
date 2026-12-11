@@ -73,7 +73,7 @@ pub(super) fn decode_service(
             Management::Managed
         }
     };
-    let senv = env_files(cx, &o, root, penv, res, sources);
+    let senv = env_files(cx, &o, root, penv, res, sources, Some(sid));
     let senv = env_layer(cx, &o, "env", &senv);
     let cwd = match o.str_opt(cx, "cwd") {
         Some(c) => match interpolate(&c, &senv) {

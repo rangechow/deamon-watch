@@ -2,6 +2,7 @@ use super::diagnostics::Ctx;
 use super::fields::{Obj, as_str};
 use super::load::read_bounded;
 use super::paths::Res;
+use super::service_template::bind_service_id;
 use crate::config::model::*;
 use crate::util::sha256_hex;
 use std::collections::{BTreeMap, BTreeSet};
@@ -132,6 +133,7 @@ pub(super) fn env_files(
     lower: &BTreeMap<String, String>,
     res: &Res,
     sources: &mut Vec<SourceEntry>,
+    service_id: Option<&str>,
 ) -> BTreeMap<String, String> {
     let mut out = lower.clone();
     let Some(files) = o.str_list(cx, "env_files") else { return out };
@@ -164,6 +166,10 @@ pub(super) fn env_files(
                             let val = if single {
                                 Ok(v)
                             } else {
+                                let v = match service_id {
+                                    Some(sid) => bind_service_id(&v, sid),
+                                    None => v,
+                                };
                                 interpolate(&v, lower).or_else(|_| interpolate(&v, &snapshot))
                             };
                             match val {

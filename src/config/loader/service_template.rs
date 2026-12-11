@@ -1,8 +1,12 @@
-//! Resolve service context in declared command arguments and supported path fields.
+//! Bind service context only at schema-defined text values after layers/defaults merge.
 
 use crate::config::yaml::{Node, NodeKind, Scalar};
 
 pub(super) fn expand_service_context(service: &mut Node, sid: &str) {
+    expand_execution_context(service, sid);
+    for name in ["display_name", "resource_key"] {
+        expand_literal_field(service, name, sid);
+    }
     for (section, commands) in [
         ("foreground", &["run", "stop"][..]),
         ("daemon", &["inspect", "start", "stop", "force_stop", "restart", "reload"][..]),
@@ -16,17 +20,57 @@ pub(super) fn expand_service_context(service: &mut Node, sid: &str) {
             }
         }
     }
-    if let Some(command) = field_mut(service, "checks")
-        .and_then(|n| field_mut(n, "hang"))
-        .and_then(|n| field_mut(n, "exec"))
-    {
-        expand_command(command, sid);
+    if let Some(hang) = field_mut(service, "checks").and_then(|node| field_mut(node, "hang")) {
+        if let Some(command) = field_mut(hang, "exec") {
+            expand_command(command, sid);
+        }
+        if let Some(http) = field_mut(hang, "http") {
+            expand_field(http, "url", sid);
+            expand_literal_field(http, "body_contains", sid);
+        }
     }
-    if let Some(path) = field_mut(service, "daemon")
-        .and_then(|node| field_mut(node, "pid_file"))
-        .and_then(|node| field_mut(node, "path"))
+    if let Some(pid_file) = field_mut(service, "daemon").and_then(|node| field_mut(node, "pid_file")) {
+        expand_field(pid_file, "path", sid);
+        expand_literal_field(pid_file, "expect_exe", sid);
+    }
+}
+
+fn expand_field(object: &mut Node, name: &str, sid: &str) {
+    if let Some(value) = field_mut(object, name) {
+        expand_string(value, sid);
+    }
+}
+
+/// These values have no general environment interpolation. Only service-context
+/// references and their escapes are interpreted; unrelated text stays literal.
+fn expand_literal_field(object: &mut Node, name: &str, sid: &str) {
+    if let Some(Node {
+        kind: NodeKind::Scalar(Scalar::Str(value)),
+        ..
+    }) = field_mut(object, name)
+        && value.contains("${DW_SERVICE_ID}")
     {
-        expand_string(path, sid);
+        *value = bind(value, sid, true);
+    }
+}
+
+fn expand_execution_context(object: &mut Node, sid: &str) {
+    expand_field(object, "cwd", sid);
+    if let Some(Node {
+        kind: NodeKind::Seq(files), ..
+    }) = field_mut(object, "env_files")
+    {
+        for file in files {
+            expand_string(file, sid);
+        }
+    }
+    if let Some(Node {
+        kind: NodeKind::Map(entries), ..
+    }) = field_mut(object, "env")
+    {
+        for (_, _, value) in entries {
+            expand_string(value, sid);
+        }
     }
 }
 
@@ -42,6 +86,7 @@ fn field_mut<'a>(node: &'a mut Node, key: &str) -> Option<&'a mut Node> {
 }
 
 fn expand_command(command: &mut Node, sid: &str) {
+    expand_execution_context(command, sid);
     let literal: Vec<usize> = match command.get("literal_args").map(|n| &n.kind) {
         Some(NodeKind::Seq(indices)) => indices
             .iter()
@@ -72,13 +117,18 @@ fn expand_command(command: &mut Node, sid: &str) {
 }
 
 pub(super) fn bind_service_id(text: &str, sid: &str) -> String {
+    bind(text, sid, false)
+}
+
+fn bind(text: &str, sid: &str, unescape: bool) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while !rest.is_empty() {
-        // Preserve $$ for the existing environment interpolator; escaped context references
-        // must never bind to the service. Literal command arguments never reach this pass.
+        // Interpolated fields preserve $$ for the environment interpolator. Literal
+        // fields only unescape $${DW_SERVICE_ID}; other dollar text stays untouched.
+        // Literal command arguments never reach this pass.
         if let Some(tail) = rest.strip_prefix("$$") {
-            out.push_str("$$");
+            out.push_str(if unescape && tail.starts_with("{DW_SERVICE_ID}") { "$" } else { "$$" });
             rest = tail;
         } else if let Some(tail) = rest.strip_prefix("${DW_SERVICE_ID}") {
             out.push_str(sid);

@@ -200,7 +200,7 @@ services:
 
 原 `defaults.confirmation` 仍映射到 `daemon.confirmation`，逐字段优先级为服务 `daemon.confirmation` > `defaults.daemon.confirmation` > `defaults.confirmation`。原 `defaults.stop_timeout` 仍映射到 `foreground.stop_timeout`。公共环境变量继续放顶层 `env`，服务 `env` 按变量覆盖；顶层环境也会传给维护动作和工具。
 
-### 服务命令中的 `${DW_SERVICE_ID}`
+### 服务配置中的 `${DW_SERVICE_ID}`
 
 从 0.9.0 起，服务普通 `command` 参数中的 `${DW_SERVICE_ID}` 在加载时绑定为 `services` 下的服务 ID。它复用运行时上下文名称，相同目录布局的服务可以共用完整命令：
 
@@ -210,6 +210,7 @@ defaults:
   daemon:
     start:
       command: [bash, "/data/home/user00/next/${DW_SERVICE_ID}/script/admin.sh", start]
+      cwd: "/data/home/user00/next/${DW_SERVICE_ID}/script"  # 0.14.0 起支持
       response: exit_code
       timeout: 150s
 
@@ -222,7 +223,22 @@ services:
 
 这是 start 配置片段，完整配置还需声明 inspect 和 stop。展开后 `teamsvr` 使用 `/data/home/user00/next/teamsvr/script/admin.sh`，`zonesvr` 使用 `/data/home/user00/next/zonesvr/script/admin.sh`，两者分别保留 150s、260s 超时。花括号出现在 YAML 行内数组中时，参数要加引号。
 
-此机制适用于服务的 `daemon` 生命周期命令、`foreground.run/stop`、`checks.hang.exec`，以及这些命令的 `before`、`after_success`、`after_failure`、`cleanup` 步骤。所有 `-f` 文件与 defaults 合并后，按最终服务 ID 和 `literal_args` 展开一次，然后进行其他环境插值与路径解析；`display_name` 和同名用户环境变量不会覆盖这里的服务 ID。
+从 0.14.0 起，服务 `cwd` 和服务命令的 `cwd` 字段也使用同一套展开规则。所有 `-f` 文件与 defaults 合并后，先按最终服务 ID 绑定原文引用，再进行既有环境插值与路径解析；服务 ID 始终取 `services` 下的键，不受 `display_name` 或同名用户环境变量影响。相对路径保留原来的基准：服务 cwd 相对项目根目录，命令 cwd 相对服务 cwd，服务 env_files 路径相对项目根目录。
+
+| 配置位置 | `${DW_SERVICE_ID}` 支持情况 |
+| --- | --- |
+| 服务 `cwd`、`env_files` 文件名列表、`env` 值 | 支持；环境变量名保持原文 |
+| 服务命令的普通 `command` 参数、`cwd`、`env` 值 | 支持；覆盖 daemon 的 inspect/start/stop/force_stop/restart/reload、foreground.run/stop、checks.hang.exec、四类状态 hook 及 before/after_success/after_failure/cleanup 步骤 |
+| `daemon.pid_file.path`、`logs.path/paths/exclude` | 支持精确路径和通配符路径 |
+| `daemon.pid_file.expect_exe` | 支持服务 ID，其他文本保持字面值 |
+| `checks.hang.http.url` | 支持服务 ID及既有环境插值 |
+| `checks.hang.http.body_contains`、服务 `display_name`、`resource_key` | 支持服务 ID，其他 `${VAR}` 继续作为字面文本 |
+| 服务环境文件的值 | 未加引号、双引号值支持；单引号值原样保留 |
+| `literal_args` 指定的命令参数 | 原样保留，由脚本自身处理变量 |
+| 配置键、服务/日志源 ID、depends_on、分组成员、枚举和类型字段 | 不作为服务模板展开 |
+| 项目 `root_dir/env/env_files`、actions、tools、sequences | 没有唯一的加载期服务上下文，不自动绑定服务 ID |
+
+公共模板仍按各字段既有的 defaults 支持范围声明，例如 `defaults.daemon.start.cwd`、`defaults.checks.hang.exec.cwd`、`defaults.hooks.on_down.cwd`。服务级 `cwd`、`env`、`env_files` 放在具体服务下；本次不新增对应的 defaults 字段。命令对象本身只支持 `env`，不支持 `env_files`。
 
 | 位置与写法 | 含义 |
 | --- | --- |
@@ -231,9 +247,11 @@ services:
 | 普通 command 参数中的 `$DW_SERVICE_ID` | 原样传入；dw 的环境插值需要花括号 |
 | `literal_args` 指定的 Shell 正文 | 原样交给 Shell，执行时由 Shell 展开 `$DW_SERVICE_ID` 或 `${DW_SERVICE_ID}` |
 
-其他 `${VAR}` 保持既有环境插值规则，环境变量展开结果不再次替换。服务名、枚举、cwd、env、HTTP URL 及项目 actions/tools 不自动绑定当前服务；日志路径从 0.10.0 起、`daemon.pid_file.path` 从 0.13.1 起支持相同的服务 ID 绑定，见下文。维护动作的目标由运行时指定，仍使用显式 Shell 中的 `$DW_SERVICE_ID` 或脚本请求上下文。Shell 正文可继续用 `literal_args: [2]` 保持原样，并通过独立参数 `"${DW_SERVICE_ID}"` 传入服务名。
+其他 `${VAR}` 保持所在字段既有的环境插值或字面语义；环境变量展开结果不再次替换服务 ID。所有支持字段中，`$${DW_SERVICE_ID}` 产生字面文本 `${DW_SERVICE_ID}`。展示名、资源键、进程名约束和 HTTP 匹配内容只解释这个服务 ID 引用及其转义，保留其他美元文本。服务环境文件的单引号值完全原样保留，与 YAML 字符串外层引号的含义不同。
 
-用 `dw config show-effective -f dw.yaml --format json` 可查看各服务已经展开的 `command`。不引入 `{SERVER}` 等额外模板语法。
+维护动作的目标由运行时指定，仍使用显式 Shell 中的 `$DW_SERVICE_ID` 或脚本请求上下文。Shell 正文可继续用 `literal_args: [2]` 保持原样，并通过独立参数 `"${DW_SERVICE_ID}"` 传入服务名。新支持字段中原来依赖用户自定义 `DW_SERVICE_ID` 的配置，升级后改用真实服务 ID；若需要用户值，请改用自定义变量名。
+
+用 `dw config show-effective -f dw.yaml --format json` 可查看各服务已经展开的命令、cwd 和路径；环境值继续脱敏。候选存储最终值，热加载后用于后续命令，不自动重启已有实例。不引入 `{SERVER}` 等额外模板语法。
 
 ### 公共日志规则与服务 ID
 

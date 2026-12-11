@@ -44,6 +44,9 @@ mod defaults_tests;
 mod service_template_tests;
 
 #[cfg(test)]
+mod service_context_tests;
+
+#[cfg(test)]
 mod state_hooks_tests;
 
 #[cfg(test)]
