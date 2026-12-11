@@ -339,6 +339,7 @@ pub async fn record_inspection(m: &M, sid: &str, ins: &Inspected, op: Option<&st
                 match (&ins.live, &ins.instance) {
                     (Live::Alive | Live::Zombie, Some(w)) => {
                         r.instance_generation += 1;
+                        r.resume = None;
                         r.instance = Some(InstanceRecord {
                             instance_id: w.instance_id.clone(),
                             generation: r.instance_generation,

@@ -449,6 +449,24 @@ pub async fn admit(m: &M, mut int: Internal, request_id: Option<String>, session
                 }
             }
         }
+        if matches!(int.source, Source::Recovery | Source::PlannedStart)
+            && int.extra["trigger"] != "hang"
+            && int.targets.iter().any(|sid| {
+                c.state.services.get(sid).is_some_and(|r| {
+                    r.desired == Desired::Running
+                        && r.resume
+                            .as_ref()
+                            .is_some_and(|ticket| ticket.intent_revision == r.intent_revision && ticket.instance_generation == r.instance_generation)
+                })
+            })
+        {
+            return reject("superseded", "temporary-start ticket takes precedence; reconsider recovery");
+        }
+        if int.source == Source::Resume {
+            if let Err(reason) = super::resume::validate(&c, &int) {
+                return reject("superseded", reason);
+            }
+        }
         // claims & merge
         let mut blocking = None;
         for t in int.targets.iter().filter(|_| int.action != Action::RecoveryReset) {
@@ -523,7 +541,7 @@ pub async fn admit(m: &M, mut int: Internal, request_id: Option<String>, session
                     !o.is_terminal()
                         && o.targets.iter().any(|t| int.targets.contains(&t.service_id))
                         && (matches!(o.action, Action::Start | Action::Restart | Action::RecoveryReset)
-                            || matches!(o.source, Source::Recovery | Source::PlannedStart))
+                            || matches!(o.source, Source::Recovery | Source::Resume | Source::PlannedStart))
                 })
                 .map(|o| o.id.clone())
                 .collect();
@@ -596,6 +614,13 @@ pub async fn admit(m: &M, mut int: Internal, request_id: Option<String>, session
             error: None,
             extra: int.extra.clone(),
         };
+        if int.source == Source::Resume {
+            for target in &op.targets {
+                if let Some(service) = c.state.services.get_mut(&target.service_id) {
+                    service.resume = None;
+                }
+            }
+        }
         // durable intent changes in the same snapshot
         let mut op = op;
         match &int.action {
@@ -603,6 +628,13 @@ pub async fn admit(m: &M, mut int: Internal, request_id: Option<String>, session
                 apply_manual_start_intent(&mut c.state, &op.targets);
             }
             Action::RecoveryReset | Action::StopUntilRecovery => {
+                if int.action == Action::StopUntilRecovery {
+                    for target in &op.targets {
+                        if let Some(service) = c.state.services.get_mut(&target.service_id) {
+                            service.resume = None;
+                        }
+                    }
+                }
                 let id = c.state.next_id("sup");
                 c.state.suppressions.push(Suppression {
                     id,
@@ -630,6 +662,7 @@ pub async fn admit(m: &M, mut int: Internal, request_id: Option<String>, session
             Action::Stop if int.source == Source::Manual => {
                 for t in &op.targets {
                     if let Some(r) = c.state.services.get_mut(&t.service_id) {
+                        r.resume = None;
                         r.desired = Desired::Stopped;
                         r.intent_revision += 1;
                     }
@@ -725,6 +758,7 @@ fn trim_history(c: &mut Core) {
                     .values()
                     .filter_map(|r| r.planned.as_ref().map(|t| t.exit_operation_id.clone())),
             )
+            .chain(c.state.services.values().filter_map(|r| r.resume.as_ref().map(|t| t.stop_operation_id.clone())))
             .chain(c.state.pending_cleanups.iter().map(|p| p.operation_id.clone()))
             .collect();
         c.state.operations.retain(|o| {

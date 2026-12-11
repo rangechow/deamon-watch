@@ -10,6 +10,7 @@ use std::collections::BTreeSet;
 pub(super) fn apply_manual_start_intent(state: &mut State, targets: &[TargetRef]) {
     for target in targets {
         if let Some(service) = state.services.get_mut(&target.service_id) {
+            service.resume = None;
             service.desired = Desired::Running;
             service.intent_revision += 1;
         }
@@ -43,7 +44,7 @@ pub(crate) fn record_cancellation(c: &mut Core, op: &Operation, reconciling: boo
         return;
     }
     let kind = match op.source {
-        Source::Recovery | Source::PlannedStart => SuppressionKind::RecoveryCancel,
+        Source::Recovery | Source::Resume | Source::PlannedStart => SuppressionKind::RecoveryCancel,
         Source::Manual if has_started_lifecycle(op) => SuppressionKind::Cancel,
         _ => return,
     };

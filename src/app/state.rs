@@ -190,6 +190,7 @@ pub fn register_service(state: &mut State, sid: &str, mode: Mode, limit: u32) ->
         instance_generation: 0,
         budget: Budget::new(limit),
         planned: None,
+        resume: None,
         registered_ms: now_ms(),
         mode,
     }

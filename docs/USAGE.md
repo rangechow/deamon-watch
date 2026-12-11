@@ -814,7 +814,7 @@ dw service stop -s svc --until-recovery --wait
 dw service plan stop -s svc --until-recovery
 ```
 
-`--until-recovery` 不保证停服窗口，`--wait` 只确认本次停止；恢复可能在返回前后已经发生。它不解除原有暂停，不清预算或退避，也不把原先 stopped 的目标改成 running。API 可提交 `action: stop, stop_mode: until_recovery`（缺省 persistent），计划接口使用同样字段；标准动作身份为 stop_until_recovery。
+`--until-recovery` 不保证停服窗口，`--wait` 只确认本次停止；恢复可能在返回前后已经发生。从 0.16.1 起，成功且确认 absent 的目标获得一次不消耗故障恢复预算的启动资格，操作来源为 resume。资格在拉起操作受理时持久消费；这次启动失败后的重试以及后续真实故障仍按普通预算处理。它不解除原有暂停，不清预算或已有退避，也不把原先 stopped 的目标改成 running；这一次显式拉起可以越过已用预算和故障退避，旧额度与退避值保持不变。API 可提交 `action: stop, stop_mode: until_recovery`（缺省 persistent），计划接口使用同样字段；标准动作身份为 stop_until_recovery。
 
 维护期间可先 recovery pause，再 stop --until-recovery，完成后 recovery resume。业务脚本直接启动服务后，原运行意图仍有效。`service start` 不解除 UserPause，`recovery resume` 不改写持续停服意图。
 
@@ -834,3 +834,10 @@ API 既可提交标准动作 recovery_reset，也可 POST `/v1/recovery/reset`�
 `deployment init` 可以重复执行，会补目录并读取已有部署记录。`start` 仅在项目、有效配置与显式管理范围一致时返回 existing；配置变化使用 config reload，需替换管理器的变更使用 config apply。start 冲突仍退出 8，JSON error.code 分别为 config_mismatch/project_mismatch/scope_mismatch。start、reload、apply 均过滤继承的路由变量 DW_ROOT；YAML/env_files 显式声明仍有效，其他继承环境仍参与配置摘要。reload/apply 使用 manager 启动时捕获的基础环境。
 
 升级到 0.16.0 时状态格式升为 2，首次启动会备份并迁移旧状态，旧二进制拒绝读取新格式。含 action 动态模板的冻结候选使用格式 2；旧候选不重新解释，无动态模板的候选保持原格式和摘要。启用后不要用旧二进制直接接续新状态。
+
+
+### 0.16.1 临时停服预算修复
+
+连续执行 `service stop --until-recovery` 不再消耗故障恢复额度。每次成功停止只授权一次启动，status 的 recovery.resume 展示待消费资格；恢复关闭、用户暂停、依赖未满足或安全阻塞仍会阻止派发。暂停期间资格可以跨 manager 重启保留。显式 start/restart/普通 stop 或观测到业务侧启动的新实例时，旧资格作废。一次拉起失败后不会反复使用同一资格。
+
+本修复将状态格式升级为 3，启动时自动备份并迁移格式 0/1/2，旧二进制不能直接接续。已有被 0.16.0 误计的 used 不自动回退；确认无在途工作后，可使用 `dw recovery reset -s svc --drain --wait` 显式清零。

@@ -172,8 +172,19 @@ pub struct ServiceRecord {
     pub instance_generation: u64,
     pub budget: Budget,
     pub planned: Option<PlannedTicket>,
+    /// One explicit start authorized by a successful temporary stop; not failure recovery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume: Option<ResumeTicket>,
     pub registered_ms: i64,
     pub mode: Mode,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ResumeTicket {
+    pub stop_operation_id: String,
+    pub intent_revision: u64,
+    pub instance_generation: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -357,6 +368,7 @@ pub enum Source {
     Manual,
     Initial,
     Recovery,
+    Resume,
     PlannedStart,
     Maintenance,
     ManagerExit,
@@ -373,6 +385,7 @@ impl Source {
             Source::Manual => "manual",
             Source::Initial => "initial",
             Source::Recovery => "recovery",
+            Source::Resume => "resume",
             Source::PlannedStart => "planned",
             Source::Maintenance => "maintenance",
             Source::ManagerExit => "exit",

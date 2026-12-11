@@ -310,3 +310,125 @@ fn api_stop_modes_share_canonical_request_identity_and_reset_endpoint_returns_op
     let reset = e.api("/v1/recovery/reset", json!({"targets":["a"],"drain":true,"timeout_ms":10000}));
     assert_eq!(e.terminal(reset["operation_id"].as_str().unwrap())["extra"]["drained"], true);
 }
+
+fn recovering_config() -> String {
+    config().replacen("enabled: false", "enabled: true", 1).replacen(
+        "recovery: {enabled: false}",
+        "recovery: {enabled: true, max_attempts: 2, interval: 100ms}",
+        1,
+    )
+}
+fn service_a(e: &Env) -> Value {
+    e.json(&["status"])["items"][0].clone()
+}
+fn kill_service_a(e: &Env) {
+    let pid = service_a(e)["instance"]["pid"].as_i64().unwrap() as i32;
+    let dw::platform::ProcLookup::Found(process) = dw::platform::proc_lookup(pid) else {
+        panic!("service missing");
+    };
+    dw::platform::signal_verified(pid, &process.identity, libc::SIGKILL).unwrap();
+}
+#[test]
+fn repeated_temporary_stops_do_not_spend_or_reset_the_failure_budget() {
+    let e = Env::new();
+    e.start(&recovering_config());
+    e.wait(|| service_a(&e)["observed_liveness"] == "alive" && service_a(&e)["operation"].is_null());
+    for _ in 0..12 {
+        let before = service_a(&e)["instance"]["pid"].clone();
+        e.ok(&["service", "stop", "-s", "a", "--until-recovery", "--wait"]);
+        e.wait(|| {
+            let s = service_a(&e);
+            s["observed_liveness"] == "alive" && s["instance"]["pid"] != before && s["operation"].is_null()
+        });
+        let s = service_a(&e);
+        assert_eq!(s["recovery"]["used"], 0);
+        assert_eq!(s["recovery"]["reserved"], 0);
+        assert_eq!(s["recovery"]["next_allowed_ms"], 0);
+    }
+    for used in 1..=2 {
+        let before = service_a(&e)["instance"]["pid"].clone();
+        kill_service_a(&e);
+        e.wait(|| {
+            let s = service_a(&e);
+            s["observed_liveness"] == "alive" && s["instance"]["pid"] != before && s["operation"].is_null()
+        });
+        assert_eq!(service_a(&e)["recovery"]["used"], used);
+        // A requested stop/start must preserve prior genuine failure accounting.
+        e.ok(&["service", "stop", "-s", "a", "--until-recovery", "--wait"]);
+        e.wait(|| {
+            let s = service_a(&e);
+            s["observed_liveness"] == "alive" && s["operation"].is_null()
+        });
+        assert_eq!(service_a(&e)["recovery"]["used"], used);
+    }
+    kill_service_a(&e);
+    e.wait(|| service_a(&e)["observed_liveness"] == "absent");
+    assert_eq!(service_a(&e)["recovery"]["state"], "exhausted");
+}
+
+#[test]
+fn failed_temporary_resume_is_one_attempt_then_normal_recovery_is_bounded() {
+    let e = Env::new();
+    let body = recovering_config().replacen(
+        "command: [/bin/sleep, '120']",
+        "command: [/bin/sh, -c, 'if [ -f fail ]; then exit 1; fi; exec /bin/sleep 120']",
+        1,
+    );
+    e.start(&body);
+    e.wait(|| {
+        let s = service_a(&e);
+        s["observed_liveness"] == "alive" && s["operation"].is_null()
+    });
+    e.write("fail", "yes");
+    e.ok(&["service", "stop", "-s", "a", "--until-recovery", "--wait"]);
+    e.wait(|| {
+        let s = service_a(&e);
+        s["observed_liveness"] == "absent" && s["recovery"]["used"] == 2 && s["operation"].is_null()
+    });
+    let operations = e.json(&["operation", "list"]);
+    assert_eq!(operations["items"].as_array().unwrap().iter().filter(|o| o["source"] == "resume").count(), 1);
+    assert_eq!(service_a(&e)["recovery"]["state"], "exhausted");
+}
+
+#[test]
+fn temporary_resume_survives_pause_and_manager_restart_but_manual_start_supersedes_it() {
+    let e = Env::new();
+    e.start(&recovering_config());
+    e.wait(|| {
+        let s = service_a(&e);
+        s["observed_liveness"] == "alive" && s["operation"].is_null()
+    });
+    e.ok(&["recovery", "pause", "-s", "a"]);
+    e.ok(&["service", "stop", "-s", "a", "--until-recovery", "--wait"]);
+    assert!(!service_a(&e)["recovery"]["resume"].is_null());
+    let discovery: Value = serde_json::from_slice(&std::fs::read(e.root.join("run/discovery.json")).unwrap()).unwrap();
+    let pid = discovery["pid"].as_i64().unwrap() as i32;
+    let dw::platform::ProcLookup::Found(process) = dw::platform::proc_lookup(pid) else {
+        panic!("manager missing")
+    };
+    dw::platform::signal_verified(pid, &process.identity, libc::SIGKILL).unwrap();
+    e.wait(|| matches!(dw::platform::verify(pid, &process.identity), dw::platform::ProcLookup::Absent));
+    e.ok(&["start", "-f", "config.yaml"]);
+    let paused = service_a(&e);
+    assert_eq!(paused["recovery"]["state"], "paused");
+    assert!(!paused["recovery"]["resume"].is_null());
+    e.ok(&["recovery", "resume", "-s", "a"]);
+    e.wait(|| {
+        let s = service_a(&e);
+        s["observed_liveness"] == "alive" && s["operation"].is_null()
+    });
+    assert_eq!(service_a(&e)["recovery"]["used"], 0);
+    e.ok(&["recovery", "pause", "-s", "a"]);
+    e.ok(&["service", "stop", "-s", "a", "--until-recovery", "--wait"]);
+    assert!(!service_a(&e)["recovery"]["resume"].is_null());
+    e.ok(&["service", "start", "-s", "a", "--wait"]);
+    assert!(service_a(&e)["recovery"]["resume"].is_null());
+    kill_service_a(&e);
+    e.wait(|| service_a(&e)["observed_liveness"] == "absent");
+    e.ok(&["recovery", "resume", "-s", "a"]);
+    e.wait(|| {
+        let s = service_a(&e);
+        s["observed_liveness"] == "alive" && s["operation"].is_null()
+    });
+    assert_eq!(service_a(&e)["recovery"]["used"], 1);
+}

@@ -62,6 +62,7 @@ pub fn service_views(c: &Core) -> Vec<ServiceView> {
             });
             let budget = rec.map(|r| &r.budget);
             let recovery = serde_json::json!({
+                "resume": rec.and_then(|r| r.resume.as_ref()),
                 "enabled": s.recovery.enabled,
                 "max_attempts": s.recovery.max_attempts,
                 "used": budget.map(|b| b.used),
@@ -158,6 +159,12 @@ fn recovery_state(c: &Core, s: &crate::config::ServiceConfig, rec: Option<&Servi
     }
     if !sups.is_empty() {
         return "suppressed";
+    }
+    if r.resume
+        .as_ref()
+        .is_some_and(|ticket| ticket.intent_revision == r.intent_revision && ticket.instance_generation == r.instance_generation)
+    {
+        return "pending_resume";
     }
     if r.budget.exhausted() {
         return "exhausted";

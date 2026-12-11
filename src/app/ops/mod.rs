@@ -8,6 +8,7 @@ mod drain;
 mod execution;
 mod plan;
 mod recovery;
+mod resume;
 mod sequences;
 mod tasks;
 mod verbs;

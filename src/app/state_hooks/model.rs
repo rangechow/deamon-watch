@@ -47,12 +47,14 @@ impl Kind {
 #[derive(Clone, Copy, Default)]
 struct ActiveFlags {
     recovery_active: bool,
+    resume_active: bool,
     lifecycle_busy: bool,
     recovery_restart: bool,
 }
 
 impl ActiveFlags {
     fn include(&mut self, op: &Operation) {
+        self.resume_active |= op.source == Source::Resume;
         if op.source == Source::Recovery {
             self.recovery_active = true;
             self.recovery_restart |= op.action == Action::Restart;
@@ -168,22 +170,28 @@ impl Snapshot {
                 _ => Some(false),
             }
         };
-        let exhausted =
-            if !cfg.enabled || cfg.management != Management::Managed || !cfg.recovery.enabled || r.budget.used < r.budget.limit || active.recovery_active {
-                Some(false)
-            } else {
-                match live {
-                    Live::Absent | Live::Zombie => Some(true),
-                    Live::Alive => {
-                        if cfg.recovery.on_hang == OnHang::Restart {
-                            hung
-                        } else {
-                            Some(false)
-                        }
+        let exhausted = if !cfg.enabled
+            || cfg.management != Management::Managed
+            || !cfg.recovery.enabled
+            || r.budget.used < r.budget.limit
+            || r.resume.is_some()
+            || active.recovery_active
+            || active.resume_active
+        {
+            Some(false)
+        } else {
+            match live {
+                Live::Absent | Live::Zombie => Some(true),
+                Live::Alive => {
+                    if cfg.recovery.on_hang == OnHang::Restart {
+                        hung
+                    } else {
+                        Some(false)
                     }
-                    _ => None,
                 }
-            };
+                _ => None,
+            }
+        };
         Some(Self {
             sid: sid.into(),
             uid: r.uid.clone(),

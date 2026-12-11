@@ -60,6 +60,7 @@ pub(super) async fn start_foreground(m: &M, op_id: &str, s: &ServiceConfig, mut 
             let uid = platform::current_uid();
             if let Some(r) = c.state.services.get_mut(sid) {
                 r.instance_generation += 1;
+                r.resume = None;
                 r.instance = Some(InstanceRecord {
                     instance_id: instance_id.clone(),
                     generation: r.instance_generation,

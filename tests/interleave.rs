@@ -1299,3 +1299,44 @@ fn cancelling_a_draining_reset_does_not_fence_the_old_attempt() {
     assert_eq!(c.state.op(&drain).unwrap().outcome, Some(Outcome::Cancelled));
     assert_eq!(c.state.op(&drain).unwrap().extra["reset_applied"], false);
 }
+
+#[test]
+fn concurrent_temporary_resume_admissions_consume_the_ticket_once() {
+    use dw::store::model::*;
+    let h = Harness::new(&fg_cfg(""));
+    h.wait_alive("a");
+    h.wait_idle();
+    h.rt.block_on(ops::recovery_control(&h.m, "pause", &["a".into()])).unwrap();
+    accepted(h.submit(Action::StopUntilRecovery, &["a"], Source::Manual));
+    h.wait_idle();
+    let ticket = h.m.lock().state.services["a"].resume.clone().expect("successful stop grants a resume");
+    // A stale absence decision made before stop completion cannot bypass the new ticket.
+    assert!(matches!(h.submit(Action::Start, &["a"], Source::Recovery), ops::Admission::Rejected { code, .. } if code == "superseded"));
+    h.rt.block_on(h.m.persist(|c| c.state.suppressions.retain(|s| s.kind != SuppressionKind::UserPause)))
+        .unwrap();
+    let request = || ops::Internal {
+        action: Action::Start,
+        source: Source::Resume,
+        targets: vec!["a".into()],
+        attempt: false,
+        params: Default::default(),
+        extra: serde_json::json!({"resume_stop_operation_id":ticket.stop_operation_id}),
+    };
+    let (first, second) = h.rt.block_on(async {
+        tokio::join!(
+            ops::admit(&h.m, request(), None, None, Some(20_000)),
+            ops::admit(&h.m, request(), None, None, Some(20_000))
+        )
+    });
+    assert!(
+        !matches!((&first, &second), (ops::Admission::Accepted { .. }, ops::Admission::Accepted { .. })),
+        "{first:?} {second:?}"
+    );
+    h.wait_alive("a");
+    h.wait_idle();
+    let c = h.m.lock();
+    assert_eq!(c.state.operations.iter().filter(|o| o.source == Source::Resume).count(), 1);
+    assert!(c.state.services["a"].resume.is_none());
+    assert_eq!(c.state.services["a"].budget.used, 0);
+    assert!(c.state.services["a"].budget.reserved.is_empty());
+}

@@ -357,7 +357,7 @@ daemon:
 
 | 注入项 | 语义 | 未提供时 |
 |---|---|---|
-| 操作来源 | manual / recovery / planned / hang / exit / task 之一，与 Operation.source 及 trigger 一致 | 不注入，动作必须显式区分而不是默认按 manual 处理 |
+| 操作来源 | manual / recovery / resume / planned / hang / exit / task 之一，与 Operation.source 及 trigger 一致 | 不注入，动作必须显式区分而不是默认按 manual 处理 |
 | 已用恢复次数 | 本次操作开始时该服务 budget.used 的持久值；恢复来源时为本次预留后的计次 | 不注入 |
 | 恢复上限 | 该服务的 budget.limit | 不注入 |
 
@@ -1161,3 +1161,8 @@ SDK 连接池按 project、run、socket 路径及 capability 隔离，--read-onl
 - 服务执行、计划与提交共用有效配置动词解析，标准 Action 身份参与计划摘要、请求去重与合并。裸维护名称和 task:/sequence: 别名指向同一身份；重名 action 继续通过显式任务入口调用。生命周期与维护任务的执行语义保持区分。
 - `StopUntilRecovery` 是独立标准动作，CLI 为 `service stop --until-recovery`，API 可使用 stop_mode。保留原 desired、停止 fence/claim/清理及确认；准入暂停防止旧操作释放 claim 后新恢复抢入。抢占记录绑定 stop ID 与交集 service_uid，只豁免该来源产生的取消抑制。它不保证停服窗口或重置预算。
 - 状态格式升级为 2，业务启动前备份迁移旧格式。旧版本拒绝新状态；包含新模板的候选也不能由旧二进制接续。start/reload/apply 共用基础环境过滤，继承的 DW_ROOT 仅用于路由，显式配置值仍有效。
+
+
+### 0.16.1 临时停止的一次启动资格
+
+StopUntilRecovery 的成功目标在确认 absent 且原 desired=running 时，和停止终态同次写入 ResumeTicket，绑定 service_uid 所在记录、intent_revision、instance_generation 与 stop_operation_id。派发使用 source=resume 的 Start，不分配故障 attempt、不占 reserved、不修改 used/next_allowed_ms；一次资格在准入提交中消费，重复派发在锁内重检资格后拒绝。失败的该次启动不重发资格，之后的自动重试走 recovery。人工生命周期变更和新实例观测作废旧资格；暂停、依赖、检查与安全限制仍有效。状态格式 3 明确区分旧版仅保留 desired 的语义。

@@ -218,6 +218,7 @@ pub(super) fn undo_admission(c: &mut Core, before: &State, op_id: &str, targets:
             (Some(b), Some(r)) => {
                 r.desired = b.desired;
                 r.intent_revision = b.intent_revision;
+                r.resume = b.resume.clone();
                 if let Some(a) = &attempt {
                     r.budget.reserved.retain(|x| x != a);
                     if let Some(tk) = r.planned.as_mut()

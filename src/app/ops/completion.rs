@@ -51,6 +51,7 @@ pub async fn finalize(m: &M, op_id: &str, forced: Option<Outcome>, error: Option
             }
             if o.action == Action::RecoveryReset { agg = super::drain::finish(c, &o, agg); }
             if o.action == Action::StopUntilRecovery {
+                super::resume::grant(c, &o);
                 let results: Vec<_> = o.targets.iter().map(|t| serde_json::json!({"service_id":t.service_id,"desired_after":c.state.services.get(&t.service_id).map(|r| r.desired),"last_observed_recovery_blockers":c.rt.get(&t.service_id).map(|rt| &rt.recovery_blockers)})).collect();
                 if let Some(op) = c.state.op_mut(op_id) { op.extra = serde_json::json!({"stop_mode":"until_recovery","recovery_evaluation":"pending","note":"wait confirms this stop only; recovery may already restart the service","targets":results}); }
             }

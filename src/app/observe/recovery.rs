@@ -160,11 +160,19 @@ pub async fn consider_recovery(m: &M, sid: &str, hang: bool) {
                 why.push(format!("waiting for dependency '{d}' ({})", dl.as_str()));
             }
         }
+        let resume = !hang
+            && r.resume
+                .as_ref()
+                .is_some_and(|ticket| ticket.intent_revision == r.intent_revision && ticket.instance_generation == r.instance_generation);
         let planned = r.planned.as_ref().map(|t| t.state == TicketState::Available).unwrap_or(false) && !hang;
         if !s.recovery.enabled {
             why.push("recovery disabled".into());
         }
-        if !planned {
+        if resume {
+            if !r.budget.reserved.is_empty() {
+                why.push("recovery attempt still reserved".into());
+            }
+        } else if !planned {
             if r.budget.exhausted() {
                 why.push(format!(
                     "recovery budget exhausted ({}/{}; reserved {})",
@@ -180,7 +188,13 @@ pub async fn consider_recovery(m: &M, sid: &str, hang: bool) {
             why.push("recovery budget exhausted".into());
         }
         if why.is_empty() {
-            Ok(if planned { Source::PlannedStart } else { Source::Recovery })
+            Ok(if resume {
+                Source::Resume
+            } else if planned {
+                Source::PlannedStart
+            } else {
+                Source::Recovery
+            })
         } else {
             Err(why)
         }
@@ -213,17 +227,33 @@ pub async fn consider_recovery(m: &M, sid: &str, hang: bool) {
             } else {
                 Action::Start
             };
+            let resume_stop = if source == Source::Resume {
+                m.lock()
+                    .state
+                    .services
+                    .get(sid)
+                    .and_then(|r| r.resume.as_ref())
+                    .map(|t| t.stop_operation_id.clone())
+            } else {
+                None
+            };
             let int = Internal {
                 action,
                 source,
                 targets: vec![sid.to_string()],
-                attempt: true,
+                attempt: source != Source::Resume,
                 params: BTreeMap::new(),
-                extra: serde_json::json!({"trigger": if hang {"hang"} else {"absent"}, "recovery_config_revision": config_revision}),
+                extra: serde_json::json!({"trigger": if hang {"hang"} else {"absent"}, "recovery_config_revision": config_revision, "resume_stop_operation_id": resume_stop}),
             };
             match admit(m, int, None, None, Some(s.recovery.confirm_timeout.0 + 120_000)).await {
                 Admission::Accepted { operation_id } => m.event("recovery", &format!("{sid}: {:?} operation {operation_id} accepted", source)),
-                other => m.event("recovery", &format!("{sid}: recovery not admitted: {other:?}")),
+                other => {
+                    let reconsider = matches!(&other, Admission::Rejected { code, .. } if code == "superseded");
+                    m.event("recovery", &format!("{sid}: recovery not admitted: {other:?}"));
+                    if reconsider {
+                        crate::app::ops::spawn_reconsider(m.clone());
+                    }
+                }
             }
         }
     }
