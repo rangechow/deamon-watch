@@ -18,6 +18,12 @@ impl ProjectConfig {
     /// an empty selection is never "all". Without an explicit groups.all, @all and
     /// group:all select every service in declaration order.
     pub fn resolve_selection(&self, names: &[String]) -> Result<Vec<String>, String> {
+        self.resolve_selection_with_all_filter(names, |_| true)
+    }
+
+    /// Scope only the built-in @all expansion. Explicit IDs and declared groups
+    /// must still reach validation, even when mixed with @all.
+    pub(crate) fn resolve_selection_with_all_filter(&self, names: &[String], include_in_all: impl Fn(&str) -> bool) -> Result<Vec<String>, String> {
         if names.is_empty() {
             return Err("empty selection".into());
         }
@@ -39,7 +45,7 @@ impl ProjectConfig {
                             return Err("selection '@all' is empty (no configured services)".into());
                         }
                         for service in self.ordered_services() {
-                            if seen.insert(service.id.clone()) {
+                            if include_in_all(&service.id) && seen.insert(service.id.clone()) {
                                 out.push(service.id.clone());
                             }
                         }
@@ -62,6 +68,9 @@ impl ProjectConfig {
             } else {
                 return Err(format!("unknown service or group '{n}'"));
             }
+        }
+        if out.is_empty() {
+            return Err("selection '@all' is empty (no included services)".into());
         }
         Ok(out)
     }

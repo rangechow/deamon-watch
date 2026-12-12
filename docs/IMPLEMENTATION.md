@@ -1,6 +1,6 @@
 # dw implementation status
 
-This map covers **dw 1.0.0** and the [PRD](PRD.md).
+This map covers **dw 1.0.1** and the [PRD](PRD.md).
 The per-scenario evidence and remaining environment-specific checks are recorded in
 [PRD acceptance](PRD-ACCEPTANCE.md). Test names below describe coverage, not an assertion
 that every platform or every clause of a scenario has passed.
@@ -89,6 +89,8 @@ and never overrides a manual stop already accepted during bootstrap.
   the latest committed snapshot, and storage-retry updates the same accounting. Writer enqueue
   revisions are independent of async ACK arrival order; manager-owned ACK tasks complete
   accounting even if a waiter disconnects, and retry waits for prior ACKs to drain.
+- Stop previews and submissions expand the built-in `@all` selector to included services
+  before deduplication. Explicit service IDs and configured groups retain their full scope.
 - Task runtime targets use the same ordered expansion in preview and submission. Different
   parameter values are not merged into one in-flight maintenance operation. High-impact tasks
   and tools participate in server-side plan confirmation; CLI automation can use `--yes`.

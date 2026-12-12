@@ -206,6 +206,50 @@ fn start_existing_run_conflict_and_shutdown() {
 }
 
 #[test]
+fn stop_all_after_scoped_start_only_stops_included_services() {
+    let e = Env::new();
+    let extra = r#"  c:
+    mode: foreground
+    foreground:
+      run: {command: [/bin/sleep, "3600"]}
+"#;
+    let cfg = e.write("c.yaml", &fg_config(extra));
+    let (code, out, err) = e.dw(&["start", "-f", cfg.to_str().unwrap(), "--services", "a,b"]);
+    assert_eq!(code, 0, "{out}{err}");
+    e.wait_for("a,b alive", |e| {
+        e.svc("a")["observed_liveness"] == "alive" && e.svc("b")["observed_liveness"] == "alive"
+    });
+    assert_eq!(e.svc("c")["included"], false);
+
+    for selection in ["c", "@all,c"] {
+        let (code, out, err) = e.dw(&["service", "stop", "-s", selection, "--yes", "--wait"]);
+        assert_eq!(code, 2, "{out}{err}");
+        assert!(err.contains("'c' is not included in management"), "{err}");
+    }
+    for args in [
+        &["service", "plan", "stop", "-s", "@all"][..],
+        &["service", "plan", "stop", "-s", "group:all", "--until-recovery"],
+    ] {
+        let plan = e.json(args);
+        let targets: Vec<_> = plan["targets"].as_array().unwrap().iter().map(|t| t["service_id"].as_str().unwrap()).collect();
+        assert_eq!(targets, ["a", "b"]);
+        assert_eq!(plan["requires_confirmation"], true);
+    }
+    let start = e.json(&["service", "plan", "start", "-s", "@all"]);
+    assert_eq!(start["targets"][2]["service_id"], "c");
+    let (code, out, err) = e.dw(&["service", "stop", "-s", "@all", "--yes", "--wait"]);
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(out.contains("outcome=success"), "{out}");
+    assert!(err.lines().any(|line| line == "stop affects: a, b"), "{err}");
+    for id in ["a", "b"] {
+        let svc = e.svc(id);
+        assert_eq!(svc["desired_state"], "stopped");
+        assert_eq!(svc["observed_liveness"], "absent");
+    }
+    assert_eq!(e.svc("c")["included"], false);
+}
+
+#[test]
 fn recovery_budget_and_manual_stop_intent() {
     let e = Env::new();
     let cfg = e.write("c.yaml", &fg_config(""));

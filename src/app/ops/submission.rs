@@ -169,7 +169,7 @@ pub async fn submit(m: &M, req: SubmitReq, source: Source) -> Admission {
                 Err(e) => return reject("invalid_request", e),
             }
         } else {
-            match c.cfg.resolve_selection(&req.targets) {
+            match super::verbs::resolve_service_targets(&c, &action, &req.targets) {
                 Ok(t) => t,
                 Err(e) => return reject("invalid_request", e),
             }

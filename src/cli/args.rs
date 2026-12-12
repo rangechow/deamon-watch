@@ -201,7 +201,7 @@ pub enum ConfigCmd {
 pub struct TargetArgs {
     #[command(flatten)]
     pub c: Common,
-    /// Services or @groups; @all selects all configured services (comma separated)
+    /// Services or @groups (comma separated). Built-in @all selects all configured services, limited to included services for stop
     #[arg(long, short = 's', value_delimiter = ',', required = true)]
     pub services: Vec<String>,
     /// Wait for the operation to finish

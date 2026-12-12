@@ -1,4 +1,4 @@
-use super::{runtime_args, verbs::resolve};
+use super::{runtime_args, verbs};
 use crate::app::{Core, Live, Manager};
 use crate::config::{Coupling, Management, ProjectConfig, TargetsFrom};
 use crate::store::model::*;
@@ -65,14 +65,10 @@ pub(crate) fn plan_for_args(
     args: Option<&[String]>,
 ) -> Result<serde_json::Value, String> {
     let c = m.lock();
-    let act = resolve(&c.cfg, action).ok_or_else(|| {
+    let act = verbs::resolve(&c.cfg, action).ok_or_else(|| {
         format!(
             "unknown verb '{action}'; available: {}",
-            super::verbs::catalog(&c.cfg)
-                .iter()
-                .filter_map(|v| v["name"].as_str())
-                .collect::<Vec<_>>()
-                .join(", ")
+            verbs::catalog(&c.cfg).iter().filter_map(|v| v["name"].as_str()).collect::<Vec<_>>().join(", ")
         )
     })?;
     let sel = match &act {
@@ -96,7 +92,7 @@ pub(crate) fn plan_for_args(
             c.cfg.resolve_selection(targets)?
         }
         Action::Tool(t) => c.cfg.tools.get(t).ok_or("unknown tool")?.targets.clone(),
-        _ => c.cfg.resolve_selection(targets)?,
+        _ => verbs::resolve_service_targets(&c, &act, targets)?,
     };
     let launch = runtime_args::snapshot(&c, &act, &sel, args)?;
     let groups = strong_groups(&c.cfg, &sel);
@@ -177,7 +173,7 @@ pub(crate) fn plan_for_args(
 /// Check the same frozen impact for service operations and interactive tools.
 pub fn validate_plan(m: &Manager, action: &str, targets: &[String], plan_id: Option<&str>) -> Result<(), (String, String)> {
     let c = m.lock();
-    let act = resolve(&c.cfg, action).ok_or_else(|| ("invalid_request".into(), "unknown action".into()))?;
+    let act = verbs::resolve(&c.cfg, action).ok_or_else(|| ("invalid_request".into(), "unknown action".into()))?;
     let launch = runtime_args::snapshot(&c, &act, targets, None).map_err(|e| ("invalid_request".into(), e))?;
     let (digest, requires) = impact(&c, &act, targets, &launch);
     drop(c);

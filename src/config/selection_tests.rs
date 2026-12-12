@@ -61,6 +61,23 @@ fn builtin_all_preserves_declaration_and_call_site_order_without_filtering_servi
 }
 
 #[test]
+fn scoped_all_filters_only_implicit_members_before_deduplication() {
+    let cfg = config(&[BASE]);
+    let included = |id: &str| id == "aaa";
+    for all in ["@all", "group:all"] {
+        let names = [all.into(), "@pair".into(), "aaa".into()];
+        assert_eq!(cfg.resolve_selection_with_all_filter(&names, included).unwrap(), ["aaa", "mmm", "zzz"]);
+        assert!(
+            cfg.resolve_selection_with_all_filter(&[all.into()], |_| false)
+                .unwrap_err()
+                .contains("no included services")
+        );
+    }
+    let explicit = config(&[BASE, "groups:\n  all: [mmm, zzz]\n"]);
+    assert_eq!(explicit.resolve_selection_with_all_filter(&["@all".into()], included).unwrap(), ["mmm", "zzz"]);
+}
+
+#[test]
 fn builtin_all_follows_layered_service_order_and_newly_added_services() {
     let overlay = r#"
 services:
