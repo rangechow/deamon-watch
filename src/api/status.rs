@@ -163,7 +163,7 @@ pub(super) async fn conditions(
     authorize(&ctx, &peer, &h, Cap::Read)?;
     let m = &ctx.m;
     let names: Vec<String> = q.services.split(',').filter(|s| !s.is_empty()).map(String::from).collect();
-    let sel = m.lock().cfg.resolve_selection(&names).map_err(|e| err("invalid_request", e))?;
+    let sel = m.lock().resolve_included_selection(&names).map_err(|e| err("invalid_request", e))?;
     if q.condition != "alive" && q.condition != "stopped" {
         return Err(err("invalid_request", "condition must be 'alive' or 'stopped' (no 'ready' condition exists)"));
     }

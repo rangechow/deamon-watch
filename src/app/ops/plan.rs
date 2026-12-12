@@ -80,7 +80,7 @@ pub(crate) fn plan_for_args(
                     if targets.is_empty() {
                         return Err(format!("task '{t}' takes its targets at call time; pass at least one"));
                     }
-                    c.cfg.resolve_selection(targets)?
+                    c.resolve_included_selection(targets)?
                 }
             }
         }
@@ -89,7 +89,7 @@ pub(crate) fn plan_for_args(
             if targets.is_empty() {
                 return Err(format!("sequence '{n}' takes its targets at call time; pass at least one"));
             }
-            c.cfg.resolve_selection(targets)?
+            c.resolve_included_selection(targets)?
         }
         Action::Tool(t) => c.cfg.tools.get(t).ok_or("unknown tool")?.targets.clone(),
         _ => verbs::resolve_service_targets(&c, &act, targets)?,

@@ -175,6 +175,14 @@ impl Core {
     pub fn svc(&self, sid: &str) -> Option<&ServiceRecord> {
         self.state.services.get(sid)
     }
+
+    /// Resolve a runtime selection against this snapshot. Only the built-in
+    /// @all is scoped by membership, regardless of liveness or startup policy.
+    pub(crate) fn resolve_included_selection(&self, names: &[String]) -> Result<Vec<String>, String> {
+        self.cfg
+            .resolve_selection_with_all_filter(names, |sid| self.svc(sid).is_some_and(|r| r.included))
+    }
+
     pub fn rt(&mut self, sid: &str) -> &mut SvcRt {
         self.rt.entry(sid.to_string()).or_default()
     }

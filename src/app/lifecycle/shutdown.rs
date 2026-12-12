@@ -18,7 +18,12 @@ use std::time::Duration;
 /// `--stop-daemons` accepts stable ids and `@group` names; `--all-daemons` means every
 /// included background service. The two are mutually exclusive. Errors are returned as
 /// `(code, message)` so the caller rejects the exit instead of degrading it to "stop all".
-fn resolve_exit_scope(cfg: &crate::config::ProjectConfig, requested: &[String], all: bool) -> Result<Vec<String>, (String, String)> {
+fn resolve_exit_scope(
+    cfg: &crate::config::ProjectConfig,
+    requested: &[String],
+    all: bool,
+    included: impl Fn(&str) -> bool,
+) -> Result<Vec<String>, (String, String)> {
     if all && !requested.is_empty() {
         return Err(("invalid_request".into(), "--stop-daemons and --all-daemons are mutually exclusive".into()));
     }
@@ -26,7 +31,7 @@ fn resolve_exit_scope(cfg: &crate::config::ProjectConfig, requested: &[String], 
         return Ok(cfg
             .services
             .iter()
-            .filter(|(_, s)| s.mode == Mode::Daemon)
+            .filter(|(sid, s)| s.mode == Mode::Daemon && included(sid))
             .map(|(sid, _)| sid.clone())
             .collect());
     }
@@ -36,7 +41,12 @@ fn resolve_exit_scope(cfg: &crate::config::ProjectConfig, requested: &[String], 
     if requested.iter().any(|name| name.trim().is_empty()) {
         return Err(("invalid_request".into(), "empty entry in --stop-daemons".into()));
     }
-    let mut out = cfg.resolve_selection(requested).map_err(|message| ("invalid_request".into(), message))?;
+    let mut out = cfg
+        .resolve_selection_with_all_filter(requested, included)
+        .map_err(|message| ("invalid_request".into(), message))?;
+    if let Some(d) = out.iter().find(|d| !cfg.services.contains_key(*d)) {
+        return Err(("invalid_request".into(), format!("unknown service '{d}'")));
+    }
     // Preserve the historical exit-scope ordering; normal selections keep declaration order.
     out.sort();
     Ok(out)
@@ -75,34 +85,23 @@ pub(super) async fn try_begin_exit(
     request_id: Option<String>,
     next_config: Option<&crate::config::ProjectConfig>,
 ) -> Result<Admission, ()> {
-    let cfg = m.cfg();
-    // Resolve the requested scope *here*, once, before anything is committed: the request may
-    // name stable ids, `@group` names or ask for every included background service. A bad
-    // scope is rejected rather than silently widened to "all daemons" (PRD F10 / A69).
-    let requested = match resolve_exit_scope(&cfg, &stop_daemons, all_daemons) {
-        Ok(v) => v,
-        Err((code, message)) => {
-            return Ok(Admission::Rejected {
-                code,
-                message,
-                blocking_operation: None,
-            });
-        }
-    };
-    for d in &requested {
-        if !cfg.services.contains_key(d) {
-            return Ok(Admission::Rejected {
-                code: "invalid_request".into(),
-                message: format!("unknown service '{d}'"),
-                blocking_operation: None,
-            });
-        }
-    }
     let response = {
         let mut c = m.lock();
-        if c.reloading || !Arc::ptr_eq(&cfg, &c.cfg) {
+        if c.reloading {
             return Err(());
         }
+        // Expand and validate against the same configuration and membership as the exit reservation.
+        let cfg = &c.cfg;
+        let requested = match resolve_exit_scope(cfg, &stop_daemons, all_daemons, |sid| c.svc(sid).is_some_and(|r| r.included)) {
+            Ok(v) => v,
+            Err((code, message)) => {
+                return Ok(Admission::Rejected {
+                    code,
+                    message,
+                    blocking_operation: None,
+                });
+            }
+        };
         let (targets, keep, stop_list) = {
             let mut t = vec![];
             let mut keep = vec![];
@@ -708,35 +707,55 @@ services:
     #[test]
     fn expands_groups_ids_and_all() {
         let cfg = cfg_of(YAML);
+        let resolve = |names: &[String], all| resolve_exit_scope(&cfg, names, all, |_| true);
         // Explicit ids and @group union, deduplicated and sorted.
-        let v = resolve_exit_scope(&cfg, &["db".into(), "@backend".into()], false).unwrap();
+        let v = resolve(&["db".into(), "@backend".into()], false).unwrap();
         assert_eq!(v, vec!["cache".to_string(), "db".to_string()]);
         // `group:` spelling is accepted too.
-        let v = resolve_exit_scope(&cfg, &["group:backend".into()], false).unwrap();
+        let v = resolve(&["group:backend".into()], false).unwrap();
         assert_eq!(v, vec!["cache".to_string(), "db".to_string()]);
         // Built-in all includes foreground entries; the caller still validates daemon scope.
-        assert_eq!(resolve_exit_scope(&cfg, &["@all".into()], false).unwrap(), ["api", "cache", "db"]);
-        assert_eq!(resolve_exit_scope(&cfg, &["group:all".into()], false).unwrap(), ["api", "cache", "db"]);
+        assert_eq!(resolve(&["@all".into()], false).unwrap(), ["api", "cache", "db"]);
+        assert_eq!(resolve(&["group:all".into()], false).unwrap(), ["api", "cache", "db"]);
         // --all-daemons means every daemon, never a foreground service.
-        let v = resolve_exit_scope(&cfg, &[], true).unwrap();
+        let v = resolve(&[], true).unwrap();
         assert_eq!(v, vec!["cache".to_string(), "db".to_string()]);
         // Neither flag: nothing extra is stopped.
-        assert!(resolve_exit_scope(&cfg, &[], false).unwrap().is_empty());
+        assert!(resolve(&[], false).unwrap().is_empty());
         // The two forms are mutually exclusive.
-        assert!(resolve_exit_scope(&cfg, &["db".into()], true).is_err());
+        assert!(resolve(&["db".into()], true).is_err());
+    }
+
+    #[test]
+    fn partial_scope_filters_only_implicit_targets() {
+        let cfg = cfg_of(YAML);
+        let included = |sid: &str| sid != "cache";
+        assert_eq!(resolve_exit_scope(&cfg, &[], true, included).unwrap(), ["db"]);
+        assert!(resolve_exit_scope(&cfg, &[], true, |sid| sid == "api").unwrap().is_empty());
+        for all in ["@all", "group:all"] {
+            // The included foreground service still reaches the caller's daemon check.
+            assert_eq!(resolve_exit_scope(&cfg, &[all.into()], false, included).unwrap(), ["api", "db"]);
+            assert_eq!(resolve_exit_scope(&cfg, &[all.into()], false, |sid| sid == "db").unwrap(), ["db"]);
+            assert!(resolve_exit_scope(&cfg, &[all.into()], false, |_| false).is_err());
+        }
+        assert_eq!(resolve_exit_scope(&cfg, &["@backend".into()], false, included).unwrap(), ["cache", "db"]);
+        assert_eq!(
+            resolve_exit_scope(&cfg, &["@all".into(), "cache".into()], false, included).unwrap(),
+            ["api", "cache", "db"]
+        );
     }
 
     #[test]
     fn bad_scopes_are_rejected_not_degraded() {
         let cfg = cfg_of(YAML);
+        let resolve = |name: &str| resolve_exit_scope(&cfg, &[name.into()], false, |_| true);
         // Unknown group, unknown service, empty group: all explicit errors.
-        assert!(resolve_exit_scope(&cfg, &["@nope".into()], false).is_err());
-        assert!(resolve_exit_scope(&cfg, &["nope".into()], false).is_err());
-        assert!(resolve_exit_scope(&cfg, &["@empty".into()], false).is_err());
-        assert!(resolve_exit_scope(&cfg, &["".into()], false).is_err());
+        for name in ["@nope", "nope", "@empty", ""] {
+            assert!(resolve(name).is_err());
+        }
         // A group may name a foreground service; expansion still returns it, and the caller
         // rejects it because it is not an included background service (no silent widening).
-        let v = resolve_exit_scope(&cfg, &["@mixed".into()], false).unwrap();
+        let v = resolve("@mixed").unwrap();
         assert!(v.contains(&"api".to_string()));
     }
 }

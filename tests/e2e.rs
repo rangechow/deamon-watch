@@ -206,7 +206,7 @@ fn start_existing_run_conflict_and_shutdown() {
 }
 
 #[test]
-fn stop_all_after_scoped_start_only_stops_included_services() {
+fn builtin_all_limits_service_control_and_wait_to_included_services() {
     let e = Env::new();
     let extra = r#"  c:
     mode: foreground
@@ -235,8 +235,13 @@ fn stop_all_after_scoped_start_only_stops_included_services() {
         assert_eq!(targets, ["a", "b"]);
         assert_eq!(plan["requires_confirmation"], true);
     }
-    let start = e.json(&["service", "plan", "start", "-s", "@all"]);
-    assert_eq!(start["targets"][2]["service_id"], "c");
+    for verb in ["start", "restart", "reload", "exclude"] {
+        let plan = e.json(&["service", "plan", verb, "-s", "@all"]);
+        let ids: Vec<_> = plan["targets"].as_array().unwrap().iter().map(|t| t["service_id"].as_str().unwrap()).collect();
+        assert_eq!(ids, ["a", "b"], "{verb}");
+    }
+    let include = e.json(&["service", "plan", "include", "-s", "@all"]);
+    assert_eq!(include["targets"][2]["service_id"], "c");
     let (code, out, err) = e.dw(&["service", "stop", "-s", "@all", "--yes", "--wait"]);
     assert_eq!(code, 0, "{out}{err}");
     assert!(out.contains("outcome=success"), "{out}");
@@ -246,7 +251,32 @@ fn stop_all_after_scoped_start_only_stops_included_services() {
         assert_eq!(svc["desired_state"], "stopped");
         assert_eq!(svc["observed_liveness"], "absent");
     }
+    let wait = |condition: &str| {
+        let (code, out, err) = e.dw(&["wait", "-s", "@all", "--condition", condition, "--timeout", "5s"]);
+        assert_eq!(code, 0, "{out}{err}");
+        assert_eq!(out.lines().count(), 2, "{out}");
+        assert!(err.is_empty(), "{err}");
+    };
+    wait("stopped");
+    for verb in ["start", "restart"] {
+        let (code, out, err) = e.dw(&["service", verb, "-s", "group:all", "--yes", "--wait"]);
+        assert_eq!(code, 0, "{verb}: {out}{err}");
+        wait("alive");
+    }
     assert_eq!(e.svc("c")["included"], false);
+    let (code, out, err) = e.dw(&["wait", "-s", "@all,c", "--condition", "alive", "--timeout", "100ms"]);
+    assert_eq!(code, 4, "{out}{err}");
+    assert!(out.contains("c: not satisfied (not included in management)"), "{out}");
+    for verb in ["stop", "exclude"] {
+        let (code, out, err) = e.dw(&["service", verb, "-s", "@all", "--yes", "--wait"]);
+        assert_eq!(code, 0, "{verb}: {out}{err}");
+    }
+    let (code, out, err) = e.dw(&["service", "start", "-s", "@all", "--wait"]);
+    assert_eq!(code, 2, "{out}{err}");
+    assert!(err.contains("no included services"), "{err}");
+    let (code, out, err) = e.dw(&["service", "include", "-s", "@all", "--wait"]);
+    assert_eq!(code, 0, "{out}{err}");
+    assert_eq!(e.svc("c")["included"], true);
 }
 
 #[test]
@@ -2272,8 +2302,9 @@ fn shutdown_scope_expands_groups_and_rejects_bad_ones() {
     e.wait_for("daemons alive", |e| {
         e.svc("a")["observed_liveness"] == "alive" && e.svc("b")["observed_liveness"] == "alive"
     });
-    // Unknown group, unknown service and an empty group are refused, and nothing is stopped.
-    for bad in ["@nope", "nosuch", "@empty"] {
+    let _kept = KillOnDrop(ObservedProcess::capture(pid_of(&e, "b").unwrap() as i32));
+    // A mixed selection including the foreground service is also invalid.
+    for bad in ["@nope", "nosuch", "@empty", "@all"] {
         let (code, out, err) = e.dw(&["manager", "shutdown", "--stop-daemons", bad, "--wait", "--wait-timeout", "10s"]);
         assert_ne!(code, 0, "scope '{bad}' must be rejected: {out}{err}");
         assert!(
@@ -2293,7 +2324,7 @@ fn shutdown_scope_expands_groups_and_rejects_bad_ones() {
 }
 
 #[test]
-fn shutdown_all_daemons_stops_every_background_service() {
+fn builtin_all_limits_reload_and_shutdown_to_included_daemons() {
     let e = Env::new();
     let start_script = e.write("st.sh", "#!/bin/sh\nsleep 3600 &\necho $! > \"$1\"\n");
     let _ = std::fs::set_permissions(&start_script, std::os::unix::fs::PermissionsExt::from_mode(0o755));
@@ -2305,6 +2336,7 @@ fn shutdown_all_daemons_stops_every_background_service() {
     daemon:
       pid_file: {{path: {pidf}, missing_means_absent: true}}
       start: {{command: [/bin/sh, {script}, {pidf}], timeout: 5s, response: exit_code}}
+      reload: {{command: [/bin/sh, -c, "test -s {pidf}"], response: exit_code}}
       stop: {{command: [/bin/sh, -c, "kill $(cat {pidf}) 2>/dev/null || true; rm -f {pidf}"], timeout: 5s, response: exit_code}}
     recovery: {{max_attempts: 1, interval: 100ms}}
 "#,
@@ -2314,13 +2346,19 @@ fn shutdown_all_daemons_stops_every_background_service() {
     };
     let cfg = e.write(
         "c.yaml",
-        &format!("schema_version: 2\nproject_id: t\nservices:\n{}{}", daemon("a"), daemon("b")),
+        &format!("schema_version: 2\nproject_id: t\nservices:\n{}{}{}", daemon("a"), daemon("b"), daemon("c")),
     );
     let (code, out, err) = e.dw(&["start", "-f", cfg.to_str().unwrap(), "--services", "a,b"]);
     assert_eq!(code, 0, "{out}{err}");
     e.wait_for("both alive", |e| {
-        e.svc("a")["observed_liveness"] == "alive" && e.svc("b")["observed_liveness"] == "alive"
+        e.svc("a")["observed_liveness"] == "alive" && e.svc("b")["observed_liveness"] == "alive" && e.svc("b")["operation"].is_null()
     });
+    assert_eq!(e.svc("c")["included"], false);
+    let (code, out, err) = e.dw(&["service", "reload", "-s", "@all", "--wait"]);
+    assert_eq!(code, 0, "{out}{err}");
+    let (code, out, err) = e.dw(&["manager", "shutdown", "--stop-daemons", "@all,c", "--wait"]);
+    assert_eq!(code, 2, "{out}{err}");
+    assert!(err.contains("'c' is not an included background service"), "{err}");
     let (code, out, err) = e.dw(&["manager", "shutdown", "--all-daemons", "--wait", "--wait-timeout", "30s"]);
     assert_eq!(code, 0, "{out}{err}");
     // Both daemons were asked to stop: each script removed its own pid file.

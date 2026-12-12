@@ -353,30 +353,32 @@ daemon:
 
 ### 内置全量选择 `@all`
 
-从 0.11.0 起，无需在 YAML 中重复配置 `groups.all`，可以直接选择当前配置中的全部服务：
+`@all` 和 `group:all` 含义相同。自 1.0.2 起，**对已有服务执行操作时，内置全选只选择已纳管的服务**。用 `dw status` 查看纳管范围，`INTENT` 为 `excluded` 的服务不会被选中。
+
+| 命令 | 内置 `@all` 的选择范围 |
+|---|---|
+| `dw start` / `dw run` 的 `--services`、`dw service include` | 配置中的全部服务，允许纳入新服务 |
+| `dw service start/stop/restart/reload/exclude`、运行时指定目标的任务和序列 | 已纳管服务。对应的 `service plan` 使用相同范围 |
+| `dw wait`、`dw recovery` 各子命令、`dw suppression release -s @all` | 已纳管服务。省略 `suppression release` 的 `-s` 仍会解除整条抑制 |
+| `dw manager shutdown --stop-daemons @all` | 已纳管服务，要求选中的每一项都是后台服务。前后台混合时请用 `--all-daemons`，它只选已纳管的后台服务作为额外停止目标 |
+
+假设项目配置了 a、b、c，首次启动只纳管 a、b。以下命令都不会启动或等待 c。
 
 ```bash
-dw start -f dw.yaml --services @all
+dw start -f dw.yaml --services a,b
+dw wait -s @all --condition alive
 dw service plan restart -s @all
 dw service restart -s @all --yes --wait
-dw task run cleartsm -s @all --yes --wait
-dw wait -s @all --condition alive
-```
-
-这里的 `cleartsm` 需在项目 actions 中声明为运行时目标动作。`@all`（或 `group:all`）按 services 的声明顺序展开，覆盖多个 `-f` 文件合并后的服务，与其他 ID 或组混用时按首次出现去重。默认选择范围包含禁用、仅观察以及尚未纳入管理的服务。热加载后，下一次选择使用新配置。各操作仍检查管理范围、模式和权限，阶段分组 `groups.*.after` 和服务依赖决定实际启动、停止顺序。
-
-从 1.0.1 起，**停服时内置 `@all` 只选择已纳管的服务**，包括已纳管但当前未运行的服务。假设配置了 a、b、c，首次启动用 `dw start -f dw.yaml --services a,b`，c 未纳管。以下两条命令都只选中 a、b。
-
-```bash
-dw service plan stop -s @all
 dw service stop -s @all --yes --wait
+dw wait -s @all --condition stopped
+dw service start -s @all --wait
 ```
 
-同一规则也适用于 `--until-recovery`。如果没有已纳管的服务，命令会提示选择为空。显式点名或通过自定义组选择的服务仍须通过校验，例如 `-s @all,c` 仍会因 c 未纳管而整批拒绝。
+已纳管但停止或禁用的服务仍在范围内，`wait --condition alive` 也会等待它们。权限、仅观察模式、`reload` 能力及依赖检查继续生效。要加入 c，可执行 `dw service include -s c --wait`。热加载新增的普通服务也需要先纳管。若没有已纳管服务，运行时内置全选会提示目标为空。
 
-为兼容旧配置，显式声明的 `groups.all` 优先，仍按原成员和顺序选择，空组仍报错。删除该分组后才启用内置全量选择。裸 `all` 保留原有服务／组名含义；空项目使用内置 `@all` 会报错，其他命令未提供必需选择也不会自动扩大为全量。内置选择器不写入有效配置中的 groups，也不能用作组成员或 `groups.after` 的隐式引用。
+选择按合并后的服务声明顺序展开，与其他 ID 或组混用时按首次出现去重。显式指定的目标保留原有校验。例如 c 未纳管时，`dw service restart -s @all,c --yes --wait` 仍会整批拒绝。静态任务使用配置中声明的目标。
 
-TUI 筛选框支持相同的 `@all` 规则。`manager shutdown --stop-daemons @all` 仍要求展开结果都是已纳入管理的后台服务；混合前后台项目如需退出并停止全部后台服务，使用 `--all-daemons`。`logs --service` 仍是单服务日志入口。
+显式声明的 `groups.all` 优先，保留其成员、顺序和空组错误。裸 `all` 仍按服务或组名处理。内置选择器不写入有效配置的 groups，也不能用作组成员或 `groups.after` 的隐式引用。TUI 筛选框里的内置 `@all` 仍显示全部配置，方便查看未纳管服务。`logs --service` 只接受单个服务 ID。
 
 ### 依赖耦合与分组阶段
 

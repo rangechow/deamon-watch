@@ -107,7 +107,11 @@ fn maintenance_before_failure_skips_main_and_runs_its_failure_and_cleanup() {
 #[test]
 fn failed_cleanup_blocks_changes_and_explicit_retry_does_not_replay_main() {
     let e = Env::new(
-        r#"actions:
+        r#"  unused:
+    mode: foreground
+    enabled: false
+    foreground: {run: {command: [/bin/sleep, '120']}}
+actions:
   work:
     targets: [s]
     steps: [{command: [/bin/sh, -c, "echo main >> trace"]}]
@@ -118,6 +122,7 @@ fn failed_cleanup_blocks_changes_and_explicit_retry_does_not_replay_main() {
       - command: [/bin/sh, -c, "echo independent-cleanup >> trace"]
 "#,
     );
+    assert_eq!(e.dw(&["service", "exclude", "-s", "unused", "--wait"]).0, 0);
     let (code, result) = e.json(&["task", "run", "work", "--yes", "--wait"]);
     assert_ne!(code, 0, "{result}");
     assert_eq!(result["items"][0]["items"][0]["cleanup"], "incomplete");
@@ -133,7 +138,9 @@ fn failed_cleanup_blocks_changes_and_explicit_retry_does_not_replay_main() {
         "executor exit must not erase declared cleanup failure"
     );
     std::fs::write(e.work.path().join("ready"), "ok").unwrap();
-    assert_eq!(e.dw(&["recovery", "retry-cleanup", "-s", "s"]).0, 0);
+    let (code, retry) = e.json(&["recovery", "retry-cleanup", "-s", "@all"]);
+    assert_eq!(code, 0, "{retry}");
+    assert_eq!(retry["items"][0]["targets"], serde_json::json!(["s"]));
     e.wait(|| e.json(&["suppression", "list"]).1["items"].as_array().unwrap().is_empty());
     let trace = e.trace();
     assert_eq!(trace.lines().filter(|x| *x == "main").count(), 1, "{trace}");

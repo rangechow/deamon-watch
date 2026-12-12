@@ -2,13 +2,12 @@
 use crate::{app::Core, config::ProjectConfig, store::model::Action};
 use serde_json::{Value, json};
 
-/// Preview and submission must agree on the scope of a bulk stop. Included
-/// services still receive stop intent even when they have no running instance.
+/// Include must be able to reach services outside the current management scope.
 pub(super) fn resolve_service_targets(c: &Core, action: &Action, names: &[String]) -> Result<Vec<String>, String> {
-    if matches!(action, Action::Stop | Action::StopUntilRecovery) {
-        c.cfg.resolve_selection_with_all_filter(names, |id| c.svc(id).is_some_and(|r| r.included))
-    } else {
+    if *action == Action::Include {
         c.cfg.resolve_selection(names)
+    } else {
+        c.resolve_included_selection(names)
     }
 }
 

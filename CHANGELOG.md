@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.0.2 - 2026-12-12
+
+- 将 1.0.1 的停服修复扩展到其他运行时命令。内置 `@all` 和 `group:all` 只选择已纳管服务，避免 `service start/restart/reload/exclude`、运行时任务和序列、恢复控制因未纳管服务被整批拒绝，或 `wait` 一直等到超时。预览和执行采用相同范围。
+- `manager shutdown --all-daemons` 只停止已纳管的后台服务。`--stop-daemons @all` 也跳过未纳管服务，仍会拒绝包含前台服务的选择。
+- `dw start/run --services @all` 和 `service include -s @all` 仍选择全部配置。显式服务、自定义分组、固定任务目标及原有权限检查保持不变。
+
 ## 1.0.1 - 2026-12-12
 
 - 修复只纳管部分服务时，`dw service stop -s @all` 因其他服务未纳管而整批失败的问题。停服预览和执行都只将已纳管服务纳入内置 `@all`，同样适用于 `group:all` 和 `--until-recovery`。

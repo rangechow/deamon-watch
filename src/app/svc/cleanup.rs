@@ -47,8 +47,11 @@ pub(crate) async fn remember_failures(m: &M, op_id: &str, sid: &str, failures: V
 /// temporarily marked Cleaning, so callers can query it while this request runs detached.
 /// Its original action outcome remains historical even after cleanup succeeds.
 pub async fn retry_cleanup(m: &M, targets: &[String]) -> Result<serde_json::Value, (String, String)> {
-    let cfg = m.cfg();
-    let selected = cfg.resolve_selection(targets).map_err(|e| ("invalid_request".into(), e))?;
+    let (cfg, selected) = {
+        let c = m.lock();
+        let selected = c.resolve_included_selection(targets).map_err(|e| ("invalid_request".to_string(), e))?;
+        (c.cfg.clone(), selected)
+    };
     let mut activated = BTreeMap::new();
     let accepted = m
         .persist(|c| {

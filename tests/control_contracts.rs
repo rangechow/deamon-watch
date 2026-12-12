@@ -122,7 +122,7 @@ impl Drop for Env {
 const SERVICE: &str = "mode: foreground, foreground: {run: {command: [/bin/sleep, '120']}, stop_timeout: 1s}";
 
 #[test]
-fn builtin_all_selects_startup_scope_runtime_tasks_and_reloaded_services() {
+fn builtin_all_tracks_included_services_for_runtime_tasks_and_sequences_after_reload() {
     let env = Env::new();
     let body = r#"schema_version: 2
 project_id: builtin-all
@@ -141,24 +141,24 @@ actions:
     steps:
       - command: [/bin/sh, -c, 'echo "$DW_SERVICE_ID" >> seen']
         literal_args: [2]
+sequences:
+  mark_batch:
+    stages: [{task: mark}]
 "#;
     let path = env.write("all.yaml", body);
     env.ok(&["start", "-f", path.to_str().unwrap(), "--services", "@all"]);
     env.idle();
     assert_eq!(env.service("zzz")["included"], true);
     assert_eq!(env.service("aaa")["included"], true);
-    let plan_ids = |selector: &str| {
-        env.json(&["service", "plan", "task:mark", "-s", selector])["targets"]
+    let plan_ids = |action: &str, selector: &str| {
+        env.json(&["service", "plan", action, "-s", selector])["targets"]
             .as_array()
             .unwrap()
             .iter()
             .map(|s| s["service_id"].as_str().unwrap().to_string())
             .collect::<Vec<_>>()
     };
-    assert_eq!(plan_ids("@all"), ["zzz", "aaa"]);
-    assert_eq!(plan_ids("aaa,@all,zzz"), ["aaa", "zzz"]);
-    env.ok(&["task", "run", "mark", "-s", "@all", "--yes", "--wait"]);
-    assert_eq!(std::fs::read_to_string(env.dir.path().join("seen")).unwrap(), "zzz\naaa\n");
+    assert_eq!(plan_ids("task:mark", "aaa,@all,zzz"), ["aaa", "zzz"]);
     let waited = env.json(&["wait", "-s", "@all", "--condition", "stopped", "--timeout", "5s"]);
     assert_eq!(waited["outcome"], "satisfied");
     let (code, stdout, stderr) = env.run(&["service", "plan", "start", "-s", "@missing"]);
@@ -170,8 +170,17 @@ actions:
         "services:\n  mmm: {mode: foreground, enabled: false, foreground: {run: {command: [/bin/true]}}}\n",
     );
     env.ok(&["config", "reload", "-f", path.to_str().unwrap(), "-f", over.to_str().unwrap(), "--yes"]);
-    assert_eq!(plan_ids("@all"), ["zzz", "aaa", "mmm"]);
-    assert_eq!(plan_ids("group:all"), ["zzz", "aaa", "mmm"]);
+    assert_eq!(env.service("mmm")["included"], false);
+    assert_eq!(plan_ids("task:mark", "@all"), ["zzz", "aaa"]);
+    assert_eq!(plan_ids("sequence:mark_batch", "group:all"), ["zzz", "aaa"]);
+    env.ok(&["task", "run", "mark", "-s", "@all", "--yes", "--wait"]);
+    env.ok(&["service", "mark_batch", "-s", "group:all", "--yes", "--wait"]);
+    assert_eq!(std::fs::read_to_string(env.dir.path().join("seen")).unwrap(), "zzz\naaa\nzzz\naaa\n");
+
+    env.ok(&["service", "include", "-s", "mmm", "--wait"]);
+    assert_eq!(env.service("mmm")["included"], true);
+    assert_eq!(plan_ids("mark", "group:all"), ["zzz", "aaa", "mmm"]);
+    assert_eq!(plan_ids("mark_batch", "@all"), ["zzz", "aaa", "mmm"]);
     env.shutdown();
 }
 

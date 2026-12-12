@@ -135,7 +135,7 @@ pub async fn submit(m: &M, req: SubmitReq, source: Source) -> Admission {
                         if req.targets.is_empty() {
                             return reject("invalid_request", format!("task '{t}' takes its targets at call time; pass at least one"));
                         }
-                        match c.cfg.resolve_selection(&req.targets) {
+                        match c.resolve_included_selection(&req.targets) {
                             Ok(t) if !t.is_empty() => t,
                             Ok(_) => {
                                 return reject("invalid_request", format!("task '{t}' takes its targets at call time; pass at least one"));
@@ -158,7 +158,7 @@ pub async fn submit(m: &M, req: SubmitReq, source: Source) -> Admission {
                     format!("sequence '{name}' takes its targets at call time; pass at least one"),
                 );
             }
-            match c.cfg.resolve_selection(&req.targets) {
+            match c.resolve_included_selection(&req.targets) {
                 Ok(t) if !t.is_empty() => t,
                 Ok(_) => {
                     return reject(

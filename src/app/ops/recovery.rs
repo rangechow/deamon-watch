@@ -10,9 +10,9 @@ pub async fn recovery_control(m: &M, verb: &str, targets: &[String]) -> Result<s
     if verb == "retry-cleanup" {
         return crate::app::svc::retry_cleanup(m, targets).await;
     }
-    let sel = m.lock().cfg.resolve_selection(targets).map_err(|e| ("invalid_request".to_string(), e))?;
-    let uids: Vec<(String, String)> = {
+    let (sel, uids) = {
         let c = m.lock();
+        let sel = c.resolve_included_selection(targets).map_err(|e| ("invalid_request".to_string(), e))?;
         let mut v = vec![];
         for s in &sel {
             match c.state.services.get(s).filter(|r| r.included) {
@@ -20,7 +20,7 @@ pub async fn recovery_control(m: &M, verb: &str, targets: &[String]) -> Result<s
                 None => return Err(("invalid_request".into(), format!("'{s}' is not included"))),
             }
         }
-        v
+        (sel, v)
     };
     let verb = verb.to_string();
     let r = m
@@ -70,7 +70,7 @@ pub async fn release_suppression(m: &M, id: &str, targets: &[String]) -> Result<
         None
     } else {
         let c = m.lock();
-        let s = c.cfg.resolve_selection(targets).map_err(|e| ("invalid_request".to_string(), e))?;
+        let s = c.resolve_included_selection(targets).map_err(|e| ("invalid_request".to_string(), e))?;
         Some(s.iter().filter_map(|x| c.state.services.get(x).map(|r| r.uid.clone())).collect())
     };
     {
@@ -113,10 +113,11 @@ pub async fn release_suppression(m: &M, id: &str, targets: &[String]) -> Result<
 
 /// Re-verify and clear safety blocks whose recorded executor is gone.
 pub async fn reverify(m: &M, targets: &[String]) -> Result<serde_json::Value, (String, String)> {
-    let sel = m.lock().cfg.resolve_selection(targets).map_err(|e| ("invalid_request".to_string(), e))?;
-    let uids: BTreeSet<String> = {
+    let (sel, uids) = {
         let c = m.lock();
-        sel.iter().filter_map(|s| c.state.services.get(s).map(|r| r.uid.clone())).collect()
+        let sel = c.resolve_included_selection(targets).map_err(|e| ("invalid_request".to_string(), e))?;
+        let uids: BTreeSet<_> = sel.iter().filter_map(|s| c.state.services.get(s).map(|r| r.uid.clone())).collect();
+        (sel, uids)
     };
     let blocks: Vec<SafetyBlock> = m.lock().state.safety_blocks.iter().filter(|b| uids.contains(&b.service_uid)).cloned().collect();
     let mut cleared = vec![];

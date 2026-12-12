@@ -201,7 +201,7 @@ pub enum ConfigCmd {
 pub struct TargetArgs {
     #[command(flatten)]
     pub c: Common,
-    /// Services or @groups (comma separated). Built-in @all selects all configured services, limited to included services for stop
+    /// Services or @groups (comma separated). Built-in @all selects included services, or all configured services for include
     #[arg(long, short = 's', value_delimiter = ',', required = true)]
     pub services: Vec<String>,
     /// Wait for the operation to finish
@@ -267,6 +267,7 @@ pub enum ServiceCmd {
         args: LaunchArgs,
         #[arg(long)]
         until_recovery: bool,
+        /// Services or @groups. Built-in @all uses the same scope as the planned command
         #[arg(long, short = 's', value_delimiter = ',', required = true)]
         services: Vec<String>,
         #[command(flatten)]
@@ -316,6 +317,7 @@ pub enum OpCmd {
 pub struct WaitArgs {
     #[command(flatten)]
     pub c: Common,
+    /// Services or @groups. Built-in @all waits for included services
     #[arg(long, short = 's', value_delimiter = ',', required = true)]
     pub services: Vec<String>,
     #[arg(long, value_parser = ["alive", "stopped"])]
@@ -349,6 +351,7 @@ pub enum SupCmd {
     List(CommonOnly),
     Release {
         id: String,
+        /// Services or @groups. Built-in @all selects included services. Omit to release the entire suppression
         #[arg(long, short = 's', value_delimiter = ',')]
         services: Vec<String>,
         #[command(flatten)]
@@ -391,7 +394,7 @@ pub enum TaskCmd {
         /// Confirm the manager's impact preview without prompting
         #[arg(long, short = 'y')]
         yes: bool,
-        /// Targets for a task declared with `targets_from: runtime`.
+        /// Targets for a task declared with `targets_from: runtime`. Built-in @all selects included services
         #[arg(short = 's', long = "services", value_delimiter = ',')]
         services: Vec<String>,
         #[arg(long = "param", value_parser = parse_kv)]
@@ -459,7 +462,7 @@ pub enum SessionCmd {
 #[derive(Subcommand, Debug)]
 pub enum ManagerCmd {
     Shutdown {
-        /// Stop these background services too: stable ids and/or `@group` names
+        /// Stop background services by ID or @group. Built-in @all requires every included service to be a daemon
         #[arg(long = "stop-daemons", value_delimiter = ',', conflicts_with = "all_daemons")]
         stop_daemons: Vec<String>,
         /// Stop every included background service as well (not combinable with --stop-daemons)

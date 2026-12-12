@@ -186,6 +186,34 @@ fn templates_verbs_plan_aliases_and_reload_start_share_configuration() {
     assert_eq!(serde_json::from_str::<Value>(&out).unwrap()["error"]["code"], "config_mismatch");
 }
 #[test]
+fn builtin_all_limits_recovery_and_suppression_to_included_services() {
+    let e = Env::new();
+    e.write("config.yaml", &config());
+    e.ok(&["start", "-f", "config.yaml", "--services", "a"]);
+    let (code, out, err) = e.run(&["recovery", "pause", "-s", "@all,b"]);
+    assert_eq!(code, 2, "{out}{err}");
+    assert!(err.contains("'b' is not included"), "{err}");
+
+    let pause = e.json(&["recovery", "pause", "-s", "@all"]);
+    let id = pause["items"][0]["suppression_id"].as_str().unwrap();
+    let suppressions = e.json(&["suppression", "list"]);
+    assert_eq!(suppressions["items"][0]["detail"]["targets"], json!([service_a(&e)["service_uid"]]));
+    let released = e.json(&["suppression", "release", id, "-s", "@all"]);
+    assert_eq!(released["items"][0]["still_active"], json!([]));
+
+    e.ok(&["recovery", "pause", "-s", "a"]);
+    assert_eq!(e.json(&["recovery", "resume", "-s", "group:all"])["items"][0]["resumed"], json!(["a"]));
+    assert_eq!(e.json(&["recovery", "reset", "-s", "@all"])["items"][0]["reset"], json!(["a"]));
+    let drain = e.json(&["recovery", "reset", "-s", "@all", "--drain", "--wait"]);
+    let extra = &drain["items"][0]["extra"];
+    assert_eq!(extra["reset_applied"], true);
+    assert_eq!(extra["accounts"].as_array().unwrap().len(), 1);
+    assert_eq!(extra["accounts"][0]["service_id"], "a");
+    e.ok(&["recovery", "reverify", "-s", "@all"]);
+    assert_eq!(e.json(&["status"])["items"][1]["included"], false);
+}
+
+#[test]
 fn draining_reset_waits_fences_conflicts_and_preserves_user_pause() {
     let e = Env::new();
     e.write(
