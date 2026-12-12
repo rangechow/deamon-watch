@@ -19,11 +19,11 @@ use std::sync::mpsc::{SyncSender, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+mod cache;
 mod read;
 mod retention;
 pub use read::{read_persisted, read_persisted_at, read_persisted_page};
 
-const MAX_OPEN_FILES: usize = 64;
 const IDLE_CLOSE: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -168,7 +168,7 @@ impl DiskSink {
         let last_error = Arc::new(Mutex::new(None));
         let (st, le, d) = (stats.clone(), last_error.clone(), dir.to_path_buf());
         std::thread::Builder::new().name("dw-output-disk".into()).spawn(move || {
-            let mut files: HashMap<String, (std::fs::File, u64, Instant)> = HashMap::new();
+            let mut files: HashMap<String, cache::Writer> = HashMap::new();
             // Writer failures must carry forward in receive order, including
             // when more records have already been accepted by the channel.
             let mut unwritten = HashMap::<String, u64>::new();
@@ -193,7 +193,7 @@ impl DiskSink {
                         }
                     }
                 }
-                files.retain(|_, (_, _, used)| used.elapsed() < IDLE_CLOSE);
+                files.retain(|_, writer| writer.used.elapsed() < IDLE_CLOSE);
                 st.open_files.store(files.len() as u64, Ordering::Relaxed);
                 let mut m = match rx.recv_timeout(Duration::from_secs(1)) {
                     Ok(m) => m,
@@ -226,30 +226,21 @@ impl DiskSink {
                     let bytes = m.encode()?;
                     let path = d.join(format!("{name}.ndjson"));
                     if !files.contains_key(&name) {
-                        if files.len() >= MAX_OPEN_FILES
-                            && let Some(oldest) = files.iter().min_by_key(|(_, (_, _, used))| *used).map(|(name, _)| name.clone())
-                        {
-                            files.remove(&oldest);
-                        }
-                        let f = std::fs::OpenOptions::new().create(true).append(true).open(&path)?;
-                        let len = f.metadata()?.len();
-                        files.insert(name.clone(), (f, len, Instant::now()));
+                        let writer = cache::open(&path, &mut files)?;
+                        files.insert(name.clone(), writer);
                     }
-                    let needs_rotate = files
-                        .get(&name)
-                        .map(|(_, len, _)| *len + bytes.len() as u64 > limits.max_file_bytes)
-                        .unwrap_or(false);
+                    let needs_rotate = files[&name].len + bytes.len() as u64 > limits.max_file_bytes;
                     if needs_rotate {
                         files.remove(&name);
                         rotate(&d, &name, limits.keep_files)?;
                         prune_by_age(&d, limits.max_age_secs);
-                        let f = std::fs::OpenOptions::new().create(true).append(true).open(&path)?;
-                        files.insert(name.clone(), (f, 0, Instant::now()));
+                        let writer = cache::open(&path, &mut files)?;
+                        files.insert(name.clone(), writer);
                     }
-                    let (f, len, used) = files.get_mut(&name).expect("open");
-                    f.write_all(&bytes)?;
-                    *len += bytes.len() as u64;
-                    *used = Instant::now();
+                    let writer = files.get_mut(&name).expect("open");
+                    writer.file.write_all(&bytes)?;
+                    writer.len += bytes.len() as u64;
+                    writer.used = Instant::now();
                     Ok(())
                 })();
                 match r {
@@ -506,7 +497,7 @@ mod tests {
             assert!(Instant::now() < deadline);
             std::thread::sleep(Duration::from_millis(10));
         }
-        assert!(sink.stats.open_files.load(Ordering::Relaxed) <= MAX_OPEN_FILES as u64);
+        assert!(sink.stats.open_files.load(Ordering::Relaxed) <= crate::output::fd_budget::limits().writer_limit as u64);
         // The oldest source was evicted. Reopening must append to its existing file.
         sink.record(&rec(2, "op:0"));
         let deadline = Instant::now() + Duration::from_secs(8);

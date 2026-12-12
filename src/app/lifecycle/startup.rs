@@ -269,6 +269,10 @@ async fn serve_inner(opts: BootOpts, paths: Paths, dep: DeploymentRecord) -> Res
     let mut initial_starts = vec![];
     if restricted.is_none() {
         initial_starts = reconcile(&m, &opts, &candidate).await.map_err(|e| berr(1, "storage_unavailable", e))?;
+        let log_fds = super::log_limits::preflight(&m.lock(), &candidate.config);
+        if let Some(warning) = log_fds.warning {
+            m.event("output", &warning);
+        }
         super::tools::reconcile_tools(&m).await;
     } else {
         m.event("manager", &format!("RESTRICTED: {}", restricted.clone().unwrap_or_default()));

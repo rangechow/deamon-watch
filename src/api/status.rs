@@ -63,6 +63,7 @@ pub(super) async fn health(State(ctx): State<Ctx>, ConnectInfo(peer): ConnectInf
     Ok(Json(json!({
         "ok": restricted.is_none(),
         "commits": commits,
+        "log_fds": crate::output::fd_budget::status(),
         "restricted": restricted,
         "core_lock_ms": t0.elapsed().as_millis(),
         "loop_progress_age_ms": now_ms() - m.loop_progress_ms.load(std::sync::atomic::Ordering::Relaxed),

@@ -6,7 +6,7 @@ use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
 use super::scan::Selection;
-use super::tailer::spawn;
+use super::tailer::{LIMITS, ReaderLimits, spawn};
 use crate::output::{LogLimits, LogRecord, LogSource, StreamKind};
 
 const POLL: Duration = Duration::from_millis(10);
@@ -44,17 +44,115 @@ async fn wait_status(source: &LogSource, expected: &str) {
 }
 
 fn start(selection: Selection) -> (Arc<LogSource>, CancellationToken, tokio::task::JoinHandle<()>) {
+    start_with_limit(selection, LIMITS, GRACE)
+}
+
+fn start_with_limit(selection: Selection, limit: ReaderLimits, grace: Duration) -> (Arc<LogSource>, CancellationToken, tokio::task::JoinHandle<()>) {
     let source = LogSource::new("files", LogLimits::default());
     // LogSource defaults to `open`; use a distinct test-only state so waiting
     // for `open` actually waits for the initial discovery pass to finish.
     source.set_status("starting");
     let cancel = CancellationToken::new();
-    let handle = spawn(source.clone(), selection, 1024, POLL, cancel.clone(), GRACE);
+    let handle = spawn(source.clone(), selection, 1024, POLL, cancel.clone(), grace, limit);
     (source, cancel, handle)
 }
 
 fn append(path: &Path, text: &str) {
     std::fs::OpenOptions::new().append(true).open(path).unwrap().write_all(text.as_bytes()).unwrap();
+}
+
+#[tokio::test]
+async fn archives_do_not_take_reader_slots_and_older_files_can_resume() {
+    let dir = tempfile::tempdir().unwrap();
+    for i in 0..1_025 {
+        std::fs::write(dir.path().join(format!("{i:04}.log")), "historical\n").unwrap();
+    }
+    let selection = Selection::patterns(vec![pattern(dir.path(), "*.log")], vec![]).unwrap();
+    let (source, cancel, handle) = start(selection);
+    wait_status(&source, "open").await;
+    assert!(records(&source).is_empty());
+    append(&dir.path().join("1024.log"), "late-append\n");
+    std::fs::write(dir.path().join("0001.log"), "short\n").unwrap();
+    std::fs::write(dir.path().join("latest.log"), "new\n").unwrap();
+    wait(&source, |rows| {
+        ["late-append", "short", "new"].iter().all(|text| rows.iter().any(|r| r.text == *text))
+    })
+    .await;
+    cancel.cancel();
+    handle.await.unwrap();
+    let rows = records(&source);
+    assert_eq!(rows.iter().filter(|r| r.stream == StreamKind::File).count(), 3);
+    assert!(!rows.iter().any(|r| r.text == "historical" || r.text.contains("limit reached")));
+}
+
+#[tokio::test]
+async fn a_single_slot_rotates_between_pending_readers_and_preserves_fragments() {
+    let dir = tempfile::tempdir().unwrap();
+    let selection = Selection::patterns(vec![pattern(dir.path(), "*.log")], vec![]).unwrap();
+    let (source, cancel, handle) = start_with_limit(selection, ReaderLimits { open: 1, ..LIMITS }, Duration::from_secs(60));
+    wait_status(&source, "waiting_for_file").await;
+    for i in 0..3 {
+        std::fs::write(dir.path().join(format!("{i}.log")), format!("start{i}\npart{i}")).unwrap();
+    }
+    wait(&source, |rows| rows.iter().filter(|r| r.text.starts_with("start")).count() == 3).await;
+    for i in 0..3 {
+        append(&dir.path().join(format!("{i}.log")), "-end\n");
+    }
+    wait(&source, |rows| (0..3).all(|i| rows.iter().any(|r| r.text == format!("part{i}-end")))).await;
+    cancel.cancel();
+    handle.await.unwrap();
+    let rows = records(&source);
+    assert!(rows.iter().any(|r| r.text.contains("descriptor limit")));
+    assert_eq!(rows.iter().filter(|r| r.stream == StreamKind::File).count(), 6);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn one_invalid_candidate_does_not_hide_the_start_of_later_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let fifo = dir.path().join("skip.log");
+    let name = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+    let selection = Selection::patterns(vec![pattern(dir.path(), "*.log")], vec![]).unwrap();
+    let (source, cancel, handle) = start(selection);
+    wait_status(&source, "read_failed").await;
+    std::fs::write(dir.path().join("later.log"), "first-line\n").unwrap();
+    wait(&source, |rows| rows.iter().any(|r| r.text == "first-line")).await;
+    cancel.cancel();
+    handle.await.unwrap();
+}
+
+#[tokio::test]
+async fn tracked_limit_reclaims_idle_slots_without_forgetting_generations_or_fragments() {
+    let dir = tempfile::tempdir().unwrap();
+    let selection = Selection::patterns(vec![pattern(dir.path(), "*.log")], vec![]).unwrap();
+    let (source, cancel, handle) = start_with_limit(selection, ReaderLimits { tracked: 3, ..LIMITS }, GRACE);
+    wait_status(&source, "waiting_for_file").await;
+    let a = dir.path().join("a.log");
+    let b = dir.path().join("b.log");
+    let c = dir.path().join("c.log");
+    std::fs::write(&a, "original\n").unwrap();
+    std::fs::write(&b, "old\n").unwrap();
+    std::fs::write(&c, "first\npart").unwrap();
+    wait(&source, |rows| rows.iter().filter(|r| r.stream == StreamKind::File).count() == 3).await;
+    tokio::time::sleep(GRACE * 2).await;
+    std::fs::write(dir.path().join("d.log"), "fourth\n").unwrap();
+    wait(&source, |rows| rows.iter().any(|r| r.text == "fourth")).await;
+    append(&a, "continuation\n");
+    std::fs::write(&b, "new\n").unwrap();
+    append(&c, "ial\n");
+    wait(&source, |rows| {
+        ["continuation", "new", "partial"].iter().all(|text| rows.iter().any(|r| r.text == *text))
+    })
+    .await;
+    cancel.cancel();
+    handle.await.unwrap();
+    let rows = records(&source);
+    let generation = |text: &str| rows.iter().find(|r| r.text == text).unwrap().generation.clone();
+    assert_eq!(generation("original"), generation("continuation"));
+    assert_ne!(generation("old"), generation("new"));
+    assert_eq!(generation("first"), generation("partial"));
+    assert_eq!(rows.iter().filter(|r| r.stream == StreamKind::File).count(), 7);
 }
 
 #[tokio::test]

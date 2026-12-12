@@ -1,6 +1,6 @@
 # dw implementation status
 
-This map covers **dw 1.0.2** and the [PRD](PRD.md).
+This map covers **dw 1.0.3** and the [PRD](PRD.md).
 The per-scenario evidence and remaining environment-specific checks are recorded in
 [PRD acceptance](PRD-ACCEPTANCE.md). Test names below describe coverage, not an assertion
 that every platform or every clause of a scenario has passed.
@@ -51,6 +51,12 @@ writer receives requests directly through a bounded channel. New work can receiv
 A saturated writer coalesces recovery rechecks into one wakeup when a shared permit
 becomes available. Exit signals retry on transient writer saturation or a reload race.
 `/v1/health` includes commit counts, an estimated byte count and recent wait/ACK times.
+
+File log collection follows service inclusion. Glob scans record an initial EOF cursor
+without opening historical files. The process shares reader and writer quotas derived
+from its descriptor soft limit, reported as `log_fds` in health. Startup and reload
+estimate peak log demand before installing watchers. The discovery listener retries
+transient descriptor exhaustion with bounded backoff.
 
 The store verifies the identity and digest of an uncertain replacement before rebasing
 a new full-state retry. A successful retry must also cover any facts that arrived while

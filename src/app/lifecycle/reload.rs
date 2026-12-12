@@ -126,6 +126,7 @@ pub fn preview_reload(m: &M, files: &[PathBuf]) -> Result<(FrozenCandidate, Valu
         "changed_services": changed_services,
         "sidecars_to_activate": sidecars,
         "new_services_not_included": new_services,
+        "log_fds": super::log_limits::preflight(&c, &candidate.config),
         "sources": candidate.sources,
         "note": "reload keeps the manager, sessions and service instances; new launch commands/environment apply on the next service start; new sidecars are included and initially started; other new services require explicit include",
     });
@@ -159,12 +160,14 @@ async fn replace(m: &M, candidate: FrozenCandidate, expected: &str) -> Result<Va
     // Recheck everything after the unlocked write, including concurrent reloads.
     let candidate = super::config_io::publish(m, candidate).await?;
     m.hooks().point("reload_candidate_written").await;
-    {
+    let log_fds = {
         let mut c = m.lock();
         validate(&c, &candidate)?;
+        let log_fds = super::log_limits::preflight(&c, &candidate.config);
         c.reloading = true;
         m.touch(&mut c);
-    }
+        log_fds
+    };
     observe::stop_watchers(m).await;
     let sidecar_targets = {
         let c = m.lock();
@@ -172,6 +175,12 @@ async fn replace(m: &M, candidate: FrozenCandidate, expected: &str) -> Result<Va
     };
     let mut result = commit_and_publish(m, candidate).await;
     if let Ok(value) = &mut result {
+        if let Some(warning) = log_fds.warning
+            && let Some(warnings) = value["warnings"].as_array_mut()
+        {
+            m.event("output", &warning);
+            warnings.push(json!(warning));
+        }
         let admission = super::sidecars::activate(m, &sidecar_targets).await;
         if let Some(crate::app::ops::Admission::Rejected { message, .. }) = &admission
             && let Some(warnings) = value["warnings"].as_array_mut()

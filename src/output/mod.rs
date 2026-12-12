@@ -13,6 +13,7 @@
 mod decode;
 pub mod diag;
 pub mod disk;
+pub(crate) mod fd_budget;
 mod file_tail;
 mod reader;
 mod record;

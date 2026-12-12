@@ -2,9 +2,9 @@
 //! before installing a new generation, so old checks cannot publish into the new config.
 
 use super::checks::{apply_verdict, run_check};
+use super::file_logs::FileLogs;
 use super::recovery::{maybe_reset_stable_window, reconsider};
 use crate::app::{HangState, HangStatus, Live, M, svc};
-use crate::config::model::LogSourceConfig;
 use crate::protocol::script::Verdict;
 use crate::util::now_ms;
 use std::sync::Arc;
@@ -16,21 +16,13 @@ pub struct Watchers {
     cancel: CancellationToken,
     workers: Vec<JoinHandle<()>>,
     state_hooks: Option<JoinHandle<()>>,
-    tailers: Vec<Tailer>,
-}
-
-struct Tailer {
-    source: String,
-    config: LogSourceConfig,
-    max_line_bytes: usize,
-    cancel: CancellationToken,
-    worker: JoinHandle<()>,
+    pub(super) file_logs: FileLogs,
 }
 
 /// Start the run-wide sampler once, then its replaceable configuration observers.
 pub fn spawn_watchers(m: &M) {
     crate::app::resources::spawn_sampler(m);
-    install_watchers(m, Vec::new());
+    install_watchers(m, FileLogs::default());
 }
 
 /// Stop scheduling checks and wait for any running script to finish and be reaped.
@@ -70,35 +62,17 @@ pub(crate) async fn drain_state_hooks(m: &M) {
 /// removed log sources are restarted; their old task finishes before its replacement opens.
 pub async fn restart_watchers(m: &M) {
     let previous = m.watchers.lock().unwrap().take();
-    let cfg = m.cfg();
-    let mut retained = Vec::new();
-    if let Some(previous) = previous {
+    let file_logs = if let Some(mut previous) = previous {
         assert!(previous.workers.is_empty(), "stop old observers before replacing them");
-        let mut removed = Vec::new();
-        for tailer in previous.tailers {
-            let unchanged = cfg.services.iter().any(|(sid, service)| {
-                service
-                    .logs
-                    .iter()
-                    .any(|log| format!("svc:{sid}:{}", log.id) == tailer.source && log == &tailer.config)
-            }) && cfg.limits.max_line_bytes as usize == tailer.max_line_bytes;
-            if unchanged {
-                retained.push(tailer);
-            } else {
-                tailer.cancel.cancel();
-                removed.push(tailer.worker);
-            }
-        }
-        for worker in removed {
-            if let Err(error) = worker.await {
-                m.event("observe", &format!("log tailer ended unexpectedly while draining: {error}"));
-            }
-        }
-    }
-    install_watchers(m, retained);
+        previous.file_logs.retain_unchanged(m).await;
+        previous.file_logs
+    } else {
+        FileLogs::default()
+    };
+    install_watchers(m, file_logs);
 }
 
-fn install_watchers(m: &M, mut tailers: Vec<Tailer>) {
+fn install_watchers(m: &M, mut file_logs: FileLogs) {
     let mut slot = m.watchers.lock().unwrap();
     assert!(slot.is_none(), "stop old observers before replacing them");
     let cfg = m.cfg();
@@ -133,38 +107,8 @@ fn install_watchers(m: &M, mut tailers: Vec<Tailer>) {
         }));
     }
     let permits = Arc::new(tokio::sync::Semaphore::new(cfg.limits.check_concurrency.max(1) as usize));
+    file_logs.install(m, &cfg);
     for (sid, service) in &cfg.services {
-        for log in &service.logs {
-            let source = format!("svc:{sid}:{}", log.id);
-            if tailers.iter().any(|tailer| tailer.source == source) {
-                continue;
-            }
-            let token = m.shutdown.child_token();
-            let worker = match &log.path {
-                Some(path) => crate::output::spawn_file_tailer(
-                    m.logs.source(&source),
-                    path.clone(),
-                    cfg.limits.max_line_bytes as usize,
-                    Duration::from_millis(500),
-                    token.clone(),
-                ),
-                None => crate::output::spawn_file_set_tailer(
-                    m.logs.source(&source),
-                    log.paths.clone(),
-                    log.exclude.clone(),
-                    cfg.limits.max_line_bytes as usize,
-                    Duration::from_millis(500),
-                    token.clone(),
-                ),
-            };
-            tailers.push(Tailer {
-                source,
-                config: log.clone(),
-                max_line_bytes: cfg.limits.max_line_bytes as usize,
-                cancel: token,
-                worker,
-            });
-        }
         if let Some(daemon) = &service.daemon {
             let (manager, sid, daemon) = (m.clone(), sid.clone(), daemon.clone());
             let token = cancel.child_token();
@@ -292,6 +236,6 @@ fn install_watchers(m: &M, mut tailers: Vec<Tailer>) {
         cancel,
         workers,
         state_hooks,
-        tailers,
+        file_logs,
     });
 }

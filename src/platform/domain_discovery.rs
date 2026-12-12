@@ -15,6 +15,8 @@ use std::time::{Duration, Instant};
 
 const MAX_RECORD: usize = 16 * 1024;
 const IO_TIMEOUT: Duration = Duration::from_millis(250);
+const ACCEPT_POLL: Duration = Duration::from_millis(5);
+const ACCEPT_RETRY_MAX: Duration = Duration::from_millis(100);
 const ACK: u8 = 0x06;
 
 fn context(operation: &str, error: io::Error) -> io::Error {
@@ -223,6 +225,33 @@ fn serve_record(mut stream: UnixStream, payload: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
+fn serve_connections(stop: &AtomicBool, payload: &[u8], mut accept: impl FnMut() -> io::Result<UnixStream>) {
+    let mut retry = ACCEPT_POLL;
+    while !stop.load(Ordering::Acquire) {
+        match accept() {
+            Ok(stream) => {
+                let _ = serve_record(stream, payload);
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => std::thread::park_timeout(ACCEPT_POLL),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                if !matches!(
+                    e.raw_os_error(),
+                    Some(libc::EMFILE | libc::ENFILE | libc::ENOBUFS | libc::ENOMEM | libc::ECONNABORTED)
+                ) {
+                    break;
+                }
+                // Keep the authenticated listener alive across resource pressure.
+                // DiscoveryServer::drop can unpark either wait immediately.
+                std::thread::park_timeout(retry);
+                retry = (retry * 2).min(ACCEPT_RETRY_MAX);
+                continue;
+            }
+        }
+        retry = ACCEPT_POLL;
+    }
+}
+
 pub(super) struct DiscoveryServer {
     _entry: SocketEntry,
     stop: Arc<AtomicBool>,
@@ -314,16 +343,7 @@ impl DiscoveryServer {
         let stop = Arc::new(AtomicBool::new(false));
         let stop2 = stop.clone();
         let worker = std::thread::Builder::new().name("dw-domain-discovery".into()).spawn(move || {
-            while !stop2.load(Ordering::Acquire) {
-                match listener.accept() {
-                    Ok((stream, _)) => {
-                        let _ = serve_record(stream, &payload);
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => std::thread::park_timeout(Duration::from_millis(5)),
-                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                    Err(_) => break,
-                }
-            }
+            serve_connections(&stop2, &payload, || listener.accept().map(|(stream, _)| stream));
         })?;
         Ok(Self {
             _entry: entry,
@@ -347,6 +367,38 @@ impl Drop for DiscoveryServer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn discovery_recovers_after_accept_exhausts_descriptors() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("pressure.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let record = DomainDiscovery {
+            root: dir.path().to_path_buf(),
+            pid: std::process::id() as i32,
+            uid: super::super::current_uid(),
+        };
+        let payload = serde_json::to_vec(&record).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let token = stop.clone();
+        let worker = std::thread::spawn(move || {
+            // Inject transient failures without lowering this test process's FD limit.
+            let mut faults = [libc::EMFILE, libc::ENFILE].into_iter();
+            serve_connections(&token, &payload, || match faults.next() {
+                Some(errno) => Err(io::Error::from_raw_os_error(errno)),
+                None => listener.accept().map(|(stream, _)| stream),
+            });
+        });
+        let result = read(&socket);
+        stop.store(true, Ordering::Release);
+        worker.thread().unpark();
+        worker.join().unwrap();
+        let found = result.unwrap();
+        assert_eq!(found.root, record.root);
+        assert_eq!(found.pid, record.pid);
+        assert_eq!(found.uid, record.uid);
+    }
 
     #[test]
     fn authenticated_discovery_round_trips_keep_peer_open_until_verification() {

@@ -5,6 +5,7 @@ mod apply;
 mod config_io;
 mod deployment;
 mod handoff;
+mod log_limits;
 mod reconcile;
 mod reload;
 mod shutdown;

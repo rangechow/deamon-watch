@@ -6,7 +6,7 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use crate::output::{DecodedLine, LineDecoder, LogSource, StreamKind};
+use crate::output::{DecodedLine, LineDecoder, LogSource, StreamKind, fd_budget};
 
 const READS_PER_TURN: usize = 16;
 const PREFIX_BYTES: usize = 64;
@@ -46,25 +46,79 @@ pub(super) struct Candidate {
     pub(super) metadata: std::fs::Metadata,
 }
 
+/// Metadata is enough to remember where an untouched historical file ended.
+/// No decoder, pathname, prefix read, or open handle is needed for these files.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct Cursor {
+    offset: u64,
+    created: Option<SystemTime>,
+    modified: Option<SystemTime>,
+}
+
+impl Cursor {
+    pub(super) fn at_end(candidate: &Candidate) -> Self {
+        Self {
+            offset: candidate.metadata.len(),
+            created: candidate.metadata.created().ok(),
+            modified: candidate.metadata.modified().ok(),
+        }
+    }
+}
+
+/// Historical entries have no allocation. Only a formerly active reader needs
+/// a generation and the fingerprint that lets it detect rewrites on reopen.
+pub(super) struct Checkpoint {
+    pub(super) cursor: Cursor,
+    resume: Option<Box<Resume>>,
+}
+
+struct Resume {
+    generation: u64,
+    prefix: Vec<u8>,
+}
+
+impl Checkpoint {
+    pub(super) fn initial(cursor: Cursor) -> Self {
+        Self { cursor, resume: None }
+    }
+}
+
+struct OpenFile {
+    // Drop the file before returning its permit, including on abort.
+    file: tokio::fs::File,
+    _permit: fd_budget::Permit,
+}
+
 pub(super) struct Reader {
     pub(super) identity: Identity,
     pub(super) path: PathBuf,
-    pub(super) file: Option<tokio::fs::File>,
+    file: Option<OpenFile>,
     pub(super) matched: bool,
     pub(super) last_activity: Instant,
     pub(super) missing_since: Option<Instant>,
-    pub(super) offset: u64,
+    cursor: Cursor,
     pub(super) generation: u64,
     pub(super) pending: bool,
     pub(super) eof: bool,
     decoder: LineDecoder,
     prefix: Vec<u8>,
-    created: Option<SystemTime>,
-    modified: Option<SystemTime>,
 }
 
 impl Reader {
-    pub(super) fn new(candidate: Candidate, initial: bool, generation: u64, max_line_bytes: usize) -> Self {
+    pub(super) fn new(candidate: Candidate, start: Option<Checkpoint>, next_generation: &mut u64, max_line_bytes: usize) -> Self {
+        let Checkpoint { cursor, resume } = start.unwrap_or_else(|| {
+            Checkpoint::initial(Cursor {
+                offset: 0,
+                ..Cursor::at_end(&candidate)
+            })
+        });
+        let (generation, prefix) = match resume {
+            Some(saved) => (saved.generation, saved.prefix),
+            None => {
+                *next_generation += 1;
+                (*next_generation, Vec::new())
+            }
+        };
         Self {
             identity: candidate.identity,
             path: candidate.path,
@@ -72,34 +126,56 @@ impl Reader {
             matched: true,
             last_activity: Instant::now(),
             missing_since: None,
-            offset: if initial { candidate.metadata.len() } else { 0 },
+            cursor,
             generation,
             pending: true,
             eof: false,
             decoder: LineDecoder::new(max_line_bytes),
-            prefix: Vec::new(),
-            created: candidate.metadata.created().ok(),
-            modified: candidate.metadata.modified().ok(),
+            prefix,
         }
+    }
+
+    pub(super) fn suspend(&mut self) -> Option<Checkpoint> {
+        if self.is_open() || !self.eof || self.pending || !self.decoder.is_empty() {
+            return None;
+        }
+        Some(Checkpoint {
+            cursor: self.cursor,
+            resume: Some(Box::new(Resume {
+                generation: self.generation,
+                prefix: std::mem::take(&mut self.prefix),
+            })),
+        })
     }
 
     pub(super) fn observe(&mut self, candidate: Candidate) {
         // Keep a still-valid pathname when several globs or hardlinks name the
         // same inode. None of those aliases starts a second reader.
+        if Cursor::at_end(&candidate) != self.cursor {
+            self.pending = true;
+        }
         self.path = candidate.path;
         self.matched = true;
         self.missing_since = None;
-        if candidate.metadata.len() != self.offset || candidate.metadata.modified().ok() != self.modified || candidate.metadata.created().ok() != self.created {
-            self.pending = true;
-        }
     }
 
-    pub(super) async fn open(&mut self, src: &LogSource, next_generation: &mut u64) -> io::Result<bool> {
+    pub(super) fn is_open(&self) -> bool {
+        self.file.is_some()
+    }
+
+    pub(super) fn close(&mut self) {
+        self.file = None;
+        // A reader may yield before reaching EOF when another file needs a turn.
+        self.pending = !self.eof;
+    }
+
+    pub(super) async fn open(&mut self, src: &LogSource, next_generation: &mut u64, permit: fd_budget::Permit) -> io::Result<bool> {
         let mut options = tokio::fs::OpenOptions::new();
         options.read(true);
         #[cfg(unix)]
         options.custom_flags(libc::O_NONBLOCK);
         let mut file = options.open(&self.path).await?;
+        fd_budget::check_headroom(&file)?;
         let md = file.metadata().await?;
         if !md.is_file() {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a regular file"));
@@ -116,19 +192,20 @@ impl Reader {
             }
         }
         prefix.truncate(n);
-        let reused = (self.created.is_some() && md.created().ok() != self.created) || (!self.prefix.is_empty() && !prefix.starts_with(&self.prefix));
-        if reused || md.len() < self.offset {
+        let reused =
+            (self.cursor.created.is_some() && md.created().ok() != self.cursor.created) || (!self.prefix.is_empty() && !prefix.starts_with(&self.prefix));
+        if reused || md.len() < self.cursor.offset {
             self.decoder.reset();
-            self.offset = 0;
+            self.cursor.offset = 0;
             *next_generation += 1;
             self.generation = *next_generation;
             src.push(StreamKind::Event, Some(&self.generation.to_string()), "[dw] file truncated", false);
         }
         self.prefix = prefix;
-        self.created = md.created().ok();
-        self.modified = md.modified().ok();
-        file.seek(SeekFrom::Start(self.offset)).await?;
-        self.file = Some(file);
+        self.cursor.created = md.created().ok();
+        self.cursor.modified = md.modified().ok();
+        file.seek(SeekFrom::Start(self.cursor.offset)).await?;
+        self.file = Some(OpenFile { file, _permit: permit });
         self.pending = false;
         self.eof = false;
         self.last_activity = Instant::now();
@@ -138,13 +215,13 @@ impl Reader {
     /// Each file gets a bounded read quantum, so one busy writer cannot keep
     /// discovery, other files, cancellation or config reload from progressing.
     pub(super) async fn read(&mut self, src: &LogSource, buf: &mut [u8], cancel: &CancellationToken) -> io::Result<()> {
-        let Some(file) = self.file.as_mut() else { return Ok(()) };
+        let Some(OpenFile { file, .. }) = self.file.as_mut() else { return Ok(()) };
         let md = file.metadata().await?;
-        self.modified = md.modified().ok();
-        if md.len() < self.offset {
+        self.cursor.modified = md.modified().ok();
+        if md.len() < self.cursor.offset {
             self.decoder.reset();
             self.prefix.clear();
-            self.offset = 0;
+            self.cursor.offset = 0;
             file.seek(SeekFrom::Start(0)).await?;
             src.push(StreamKind::Event, Some(&self.generation.to_string()), "[dw] file truncated", false);
         }
@@ -161,11 +238,11 @@ impl Reader {
                 }
                 Ok(n) => {
                     // Extend a short fingerprint as an initially empty file grows.
-                    if self.offset == self.prefix.len() as u64 && self.prefix.len() < PREFIX_BYTES {
+                    if self.cursor.offset == self.prefix.len() as u64 && self.prefix.len() < PREFIX_BYTES {
                         let take = n.min(PREFIX_BYTES - self.prefix.len());
                         self.prefix.extend_from_slice(&buf[..take]);
                     }
-                    self.offset += n as u64;
+                    self.cursor.offset += n as u64;
                     self.last_activity = Instant::now();
                     self.decoder.feed(&buf[..n], &mut lines);
                     push(src, self.generation, &mut lines);

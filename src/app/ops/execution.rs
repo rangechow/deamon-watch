@@ -148,6 +148,7 @@ pub async fn run_op(m: M, op_id: String) {
             None
         }
         Action::Include => {
+            crate::app::observe::sync_file_logs(&m, &targets).await;
             // first inclusion of enabled services: start them
             let cfg = m.cfg();
             let to_start: Vec<String> = targets
@@ -200,6 +201,7 @@ pub async fn run_op(m: M, op_id: String) {
                     c.state.suppressions.retain(|s| !s.targets.is_empty());
                 })
                 .await;
+            crate::app::observe::sync_file_logs(&m, &targets).await;
             None
         }
         Action::Task(name) => Some(run_task(&m, &op, name).await),

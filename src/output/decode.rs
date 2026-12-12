@@ -24,6 +24,10 @@ pub struct LineDecoder {
 }
 
 impl LineDecoder {
+    pub(super) fn is_empty(&self) -> bool {
+        self.pending.is_empty() && self.line.is_empty() && !self.in_long_line
+    }
+
     pub fn new(max_line_bytes: usize) -> Self {
         Self {
             max_line_bytes: max_line_bytes.max(4),

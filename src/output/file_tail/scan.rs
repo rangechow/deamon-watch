@@ -2,12 +2,18 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use glob::{MatchOptions, Pattern};
+use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
 use super::state::{Candidate, Identity};
+use crate::output::fd_budget;
 
 const MAX_SCAN_ENTRIES: usize = 16_384;
-const MAX_CANDIDATES: usize = 4_096;
+pub(super) const MAX_CANDIDATES: usize = 4_096;
+
+// Each scan visits at most one open directory at a time. Acquire before
+// spawn_blocking so a reload cannot fill the blocking pool with waiters.
+static SCAN_SLOTS: Semaphore = Semaphore::const_new(4);
 
 #[derive(Clone)]
 pub(super) enum Selection {
@@ -27,13 +33,27 @@ impl Selection {
         matches!(self, Self::Exact(_))
     }
 
+    pub(super) async fn discover(&self, cancel: &CancellationToken) -> Result<Scan, tokio::task::JoinError> {
+        let slot = tokio::select! {
+            _ = cancel.cancelled() => return Ok(Scan::default()),
+            slot = SCAN_SLOTS.acquire() => slot.expect("scan semaphore is never closed"),
+        };
+        let selection = self.clone();
+        let cancel = cancel.clone();
+        tokio::task::spawn_blocking(move || {
+            let _slot = slot;
+            selection.scan(&cancel)
+        })
+        .await
+    }
+
     pub(super) fn scan(&self, cancel: &CancellationToken) -> Scan {
         let mut out = Scan::default();
         match self {
             Self::Exact(path) => out.inspect(path, cancel),
             Self::Patterns { include, exclude } => {
                 for (path, pattern) in include {
-                    if cancel.is_cancelled() || out.limited {
+                    if cancel.is_cancelled() || out.limited || out.exhausted {
                         break;
                     }
                     let (base, depth) = search_root(path);
@@ -161,11 +181,15 @@ pub(super) struct Scan {
     pub(super) candidates: Vec<Candidate>,
     pub(super) error: Option<(String, String)>,
     pub(super) limited: bool,
+    pub(super) exhausted: bool,
     work: usize,
 }
 
 impl Scan {
     fn charge(&mut self) -> bool {
+        if self.exhausted {
+            return false;
+        }
         self.work += 1;
         if self.work > MAX_SCAN_ENTRIES {
             self.limited = true;
@@ -197,6 +221,11 @@ impl Scan {
     }
 
     fn error(&mut self, path: &Path, e: io::Error) {
+        if fd_budget::exhausted(&e) {
+            self.exhausted = true;
+            self.error = Some(("resource_limit".into(), format!("{}: {e}", path.display())));
+            return;
+        }
         if e.kind() == io::ErrorKind::NotFound {
             return;
         }

@@ -122,6 +122,52 @@ impl Drop for Env {
 const SERVICE: &str = "mode: foreground, foreground: {run: {command: [/bin/sleep, '120']}, stop_timeout: 1s}";
 
 #[test]
+fn file_logs_follow_inclusion_and_resume_at_the_current_end() {
+    use std::io::Write;
+
+    let env = Env::new();
+    let config = format!(
+        "schema_version: 2\nproject_id: file-scope\nservices:\n  a: {{{SERVICE}, enabled: false, logs: [{{id: main, path: a.log}}]}}\n  b: {{{SERVICE}, enabled: false, logs: [{{id: main, paths: ['b-*.log']}}]}}\n"
+    );
+    env.write("config.yaml", &config);
+    env.ok(&["start", "-f", "config.yaml", "--services", "a"]);
+    let status = |source: &str| {
+        env.json(&["logs", "--list"])["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["source_id"] == source)
+            .map(|v| v["status"].clone())
+            .unwrap_or(Value::Null)
+    };
+    let logs = |sid: &str| env.ok(&["logs", "--service", sid, "--source", "main"]);
+    env.wait("initial scan", || status("svc:a:main") == "waiting_for_file");
+    assert_eq!(status("svc:b:main"), Value::Null);
+    let path = env.write("b-today.log", "before-inclusion\n");
+    let mut file = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+    env.ok(&["service", "include", "-s", "b", "--wait"]);
+    env.wait("included log source", || status("svc:b:main") == "open");
+    writeln!(file, "first-interval").unwrap();
+    env.wait("first append", || logs("b").contains("first-interval"));
+    env.ok(&["service", "exclude", "-s", "b", "--wait"]);
+    assert_eq!(status("svc:b:main"), "excluded");
+    env.write("config.yaml", &config.replace("id: main, paths", "id: main, exclude: ['*.gz'], paths"));
+    env.ok(&["config", "reload", "-f", "config.yaml", "--yes", "--wait"]);
+    writeln!(file, "while-excluded").unwrap();
+    env.write("a.log", "still-tracked\n");
+    env.wait("other service still followed", || logs("a").contains("still-tracked"));
+    assert_eq!(status("svc:b:main"), "excluded");
+    env.ok(&["service", "include", "-s", "b", "--wait"]);
+    env.wait("resumed log source", || status("svc:b:main") == "open");
+    writeln!(file, "second-interval").unwrap();
+    env.wait("second append", || logs("b").contains("second-interval"));
+    let history = logs("b");
+    assert_eq!(history.matches("first-interval").count(), 1, "{history}");
+    assert_eq!(history.matches("second-interval").count(), 1, "{history}");
+    assert!(!history.contains("before-inclusion") && !history.contains("while-excluded"), "{history}");
+}
+
+#[test]
 fn builtin_all_tracks_included_services_for_runtime_tasks_and_sequences_after_reload() {
     let env = Env::new();
     let body = r#"schema_version: 2

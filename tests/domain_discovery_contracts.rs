@@ -120,19 +120,13 @@ fn client_does_not_send_control_data_to_a_replaced_deployment_socket() {
     let listener = UnixListener::bind(&fake).unwrap();
     discovery["control_socket"] = fake.display().to_string().into();
     std::fs::write(&file, serde_json::to_vec(&discovery).unwrap()).unwrap();
-    let worker = std::thread::spawn(move || {
-        let (mut socket, _) = listener.accept().unwrap();
-        socket.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-        let mut bytes = vec![];
-        socket.read_to_end(&mut bytes).unwrap();
-        bytes
-    });
+    let worker = std::thread::spawn(move || listener.accept().unwrap().0);
     let rejected = run(&e.root, &["recovery", "pause", "-s", "s"]);
     std::fs::write(&file, original).unwrap();
     assert_ne!(rejected.0, 0);
     assert!(rejected.2.contains("PID/UID"), "{rejected:?}");
-    assert!(
-        worker.join().unwrap().is_empty(),
-        "authentication happens before sending HTTP headers or a body"
-    );
+    // run() has reaped the client. Its stream must already be at EOF. Setting
+    // SO_RCVTIMEO after the peer closed can race with disconnect on macOS.
+    let mut socket = worker.join().unwrap();
+    assert_eq!(socket.read(&mut [0; 1]).unwrap(), 0, "authentication must precede every HTTP byte");
 }
