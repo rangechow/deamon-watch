@@ -44,7 +44,19 @@ fn resolve_exit_scope(cfg: &crate::config::ProjectConfig, requested: &[String], 
 
 /// Begin a normal manager exit (optionally as part of a config apply).
 pub async fn begin_exit(m: &M, stop_daemons: Vec<String>, all_daemons: bool, apply: Option<serde_json::Value>, request_id: Option<String>) -> Admission {
-    try_begin_exit(m, stop_daemons, all_daemons, apply, request_id)
+    begin_checked_exit(m, stop_daemons, all_daemons, apply, request_id, None).await
+}
+
+/// Final apply validation must share the lock that fences new manual launches.
+pub(super) async fn begin_checked_exit(
+    m: &M,
+    stop_daemons: Vec<String>,
+    all_daemons: bool,
+    apply: Option<serde_json::Value>,
+    request_id: Option<String>,
+    next_config: Option<&crate::config::ProjectConfig>,
+) -> Admission {
+    try_begin_exit(m, stop_daemons, all_daemons, apply, request_id, next_config)
         .await
         .unwrap_or_else(|()| Admission::Rejected {
             code: "conflict".into(),
@@ -61,6 +73,7 @@ pub(super) async fn try_begin_exit(
     all_daemons: bool,
     apply: Option<serde_json::Value>,
     request_id: Option<String>,
+    next_config: Option<&crate::config::ProjectConfig>,
 ) -> Result<Admission, ()> {
     let cfg = m.cfg();
     // Resolve the requested scope *here*, once, before anything is committed: the request may
@@ -140,6 +153,15 @@ pub(super) async fn try_begin_exit(
         if c.reloading || !Arc::ptr_eq(&cfg, &c.cfg) {
             return Err(());
         }
+        if let Some(next) = next_config
+            && let Err(message) = crate::app::ops::check_config(&c.state, next)
+        {
+            return Ok(Admission::Rejected {
+                code: "conflict".into(),
+                message,
+                blocking_operation: None,
+            });
+        }
         crate::app::svc::bump_fence(&mut c, &targets);
         c.exiting = Some("pending".into());
         String::new()
@@ -210,6 +232,7 @@ async fn exit_flow(m: &M, op: &Operation) {
             for d in &explicit_daemons {
                 if let Some(r) = c.state.services.get_mut(d) {
                     r.desired = Desired::Stopped;
+                    r.runtime_args.clear();
                     r.intent_revision += 1;
                 }
             }

@@ -1,4 +1,4 @@
-use super::{Focus, Ui};
+use super::{Focus, Panel, Ui};
 use crate::terminal::TermClientFrame;
 use crate::tui::background::Cmd;
 use crate::tui::screen::key_bytes;
@@ -121,15 +121,26 @@ impl Ui {
                     KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => return Some(0),
                     KeyCode::Char('?') | KeyCode::F(1) => self.open_popup(Focus::Help),
                     KeyCode::Enter | KeyCode::Char('d') => self.open_popup(Focus::Detail),
-                    KeyCode::Down | KeyCode::Char('j') => {
-                        let p = pos.map(|p| (p + 1).min(ids.len().saturating_sub(1))).unwrap_or(0);
-                        self.selected = ids.get(p).cloned();
-                        self.log_source_idx = 0;
+                    KeyCode::Left => self.panel = Panel::Logs,
+                    KeyCode::Right => self.panel = Panel::Detail,
+                    KeyCode::Char('v') => {
+                        self.panel = match self.panel {
+                            Panel::Logs => Panel::Detail,
+                            Panel::Detail => Panel::Logs,
+                        }
                     }
-                    KeyCode::Up | KeyCode::Char('k') => {
-                        let p = pos.map(|p| p.saturating_sub(1)).unwrap_or(0);
-                        self.selected = ids.get(p).cloned();
-                        self.log_source_idx = 0;
+                    KeyCode::Down | KeyCode::Char('j') | KeyCode::Up | KeyCode::Char('k') => {
+                        let next = match k.code {
+                            KeyCode::Down | KeyCode::Char('j') => pos.map(|p| (p + 1).min(ids.len().saturating_sub(1))),
+                            _ => pos.map(|p| p.saturating_sub(1)),
+                        }
+                        .unwrap_or(0);
+                        let selected = ids.get(next).cloned();
+                        if selected != self.selected {
+                            self.selected = selected;
+                            self.log_source_idx = 0;
+                            self.detail_scroll = 0;
+                        }
                     }
                     KeyCode::Char(' ') => {
                         if let Some(s) = &self.selected
@@ -138,7 +149,13 @@ impl Ui {
                             self.marked.insert(s.clone());
                         }
                     }
+                    KeyCode::PageUp if self.panel == Panel::Detail => self.detail_scroll = self.detail_scroll.saturating_sub(self.detail_page),
+                    KeyCode::PageDown if self.panel == Panel::Detail => self.detail_scroll = self.detail_scroll.saturating_add(self.detail_page),
+                    KeyCode::Home if self.panel == Panel::Detail => self.detail_scroll = 0,
+                    KeyCode::End if self.panel == Panel::Detail => self.detail_scroll = u16::MAX,
+                    KeyCode::Tab if self.panel == Panel::Detail => self.panel = Panel::Logs,
                     KeyCode::Tab => self.log_source_idx += 1,
+                    KeyCode::Char('f' | 'w' | 'C') if self.panel == Panel::Detail => {}
                     KeyCode::Char('f') => {
                         self.log_paused = !self.log_paused;
                         if !self.log_paused {
@@ -154,6 +171,7 @@ impl Ui {
                     KeyCode::PageDown => self.log_scroll = self.log_scroll.saturating_sub(10),
                     KeyCode::Char('o') => self.open_popup(Focus::Operations),
                     KeyCode::Char('/') => {
+                        self.panel = Panel::Logs;
                         self.filter_input = self.filter.clone().unwrap_or_default();
                         self.focus = Focus::Filter;
                     }
@@ -162,6 +180,13 @@ impl Ui {
                         self.zoom = self.zoom.saturating_sub(1);
                         if self.zoom == 0 {
                             self.filter_input.clear();
+                        }
+                    }
+                    KeyCode::Esc if self.panel == Panel::Detail => {
+                        if self.zoom > 0 {
+                            self.zoom = 0;
+                        } else {
+                            self.panel = Panel::Logs;
                         }
                     }
                     KeyCode::Esc => {

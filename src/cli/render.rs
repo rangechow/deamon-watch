@@ -46,6 +46,11 @@ pub(super) fn render_op_env(v: &Value) -> String {
     if let Some(e) = o["error"].as_str() {
         s.push_str(&format!("\n  error: {e}"));
     }
+    if let Some(counts) = o["runtime_arg_counts"].as_object() {
+        for (sid, count) in counts.iter().filter(|(_, count)| count.as_u64().unwrap_or_default() > 0) {
+            s.push_str(&format!("\n  {sid}: {count} runtime argument(s)"));
+        }
+    }
     if o["extra"]["stop_mode"] == "until_recovery" {
         s.push_str("\n  stop mode=until_recovery; preserved intent, recovery may restart the service immediately");
     }

@@ -1,4 +1,4 @@
-use super::shutdown::begin_exit;
+use super::shutdown::begin_checked_exit;
 use crate::app::M;
 use crate::app::ops::Admission;
 use crate::config::{self, LoadOptions, Mode};
@@ -24,6 +24,7 @@ pub fn preview_apply(m: &M, files: &[PathBuf]) -> Result<(crate::config::FrozenC
             ),
         ));
     }
+    crate::app::ops::check_config(&c.state, &cand.config).map_err(|msg| ("conflict".into(), msg))?;
     let mut interrupted = vec![];
     let mut kept = vec![];
     let mut removed = vec![];
@@ -71,5 +72,5 @@ pub async fn submit_apply(m: &M, files: &[PathBuf], confirm_digest: &str, reques
     let bytes = serde_json::to_vec(&cand).unwrap();
     Store::publish_config(&m.ident.state_dir, &cand.candidate_digest, &bytes).map_err(|e| ("storage_unavailable".to_string(), e.to_string()))?;
     let apply = serde_json::json!({"candidate_digest": cand.candidate_digest, "config_revision": cand.config_revision, "old_run_id": m.ident.manager_run_id});
-    Ok(begin_exit(m, vec![], false, Some(apply), request_id).await)
+    Ok(begin_checked_exit(m, vec![], false, Some(apply), request_id, Some(&cand.config)).await)
 }

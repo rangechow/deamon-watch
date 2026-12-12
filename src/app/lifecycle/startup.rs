@@ -199,6 +199,7 @@ async fn serve_inner(opts: BootOpts, paths: Paths, dep: DeploymentRecord) -> Res
             Some(format!("{}{r}", crate::app::RESTRICT_LOAD)),
         ),
     };
+    crate::app::ops::check_config(&state, &candidate.config).map_err(|msg| berr(8, "runtime_args_conflict", msg))?;
     let (writer_tx, writer_join) = match store {
         Some(st) => {
             let (tx, h) = crate::store::spawn_writer(st);

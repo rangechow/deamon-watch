@@ -2,6 +2,8 @@ use super::control::apply_manual_start_intent;
 use super::execution::spawn_op;
 use super::plan::{impact, strong_groups};
 use super::recovery::undo_admission;
+use super::runtime_args;
+use super::submission::PublicInput;
 use crate::app::svc::bump_fence;
 use crate::app::{Core, M, register_service};
 use crate::config::{Management, Mode};
@@ -9,25 +11,6 @@ use crate::store::model::*;
 use crate::util::now_ms;
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
-
-#[derive(Debug, Clone, Default, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SubmitReq {
-    pub request_id: Option<String>,
-    pub project_id: Option<String>,
-    pub manager_run_id: Option<String>,
-    pub expected_config_revision: Option<String>,
-    pub action: String,
-    #[serde(default)]
-    pub stop_mode: Option<StopMode>,
-    /// service ids and/or group names (`@group`)
-    pub targets: Vec<String>,
-    #[serde(default)]
-    pub params: BTreeMap<String, String>,
-    pub confirmed_plan_id: Option<String>,
-    pub origin_session_id: Option<String>,
-    pub timeout_ms: Option<u64>,
-}
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "result", rename_all = "snake_case")]
@@ -48,7 +31,7 @@ pub enum Admission {
     },
 }
 
-fn reject(code: &str, msg: impl Into<String>) -> Admission {
+pub(super) fn reject(code: &str, msg: impl Into<String>) -> Admission {
     Admission::Rejected {
         code: code.into(),
         message: msg.into(),
@@ -60,9 +43,8 @@ fn reject(code: &str, msg: impl Into<String>) -> Admission {
 ///
 /// Built-in lifecycle verbs are unprefixed. Maintenance work is namespaced so that a declared
 /// `actions.<name>` and a declared `sequences.<name>` can never be confused with each other or
-/// with a lifecycle verb: `task:<name>` and `sequence:<name>`. The CLI normalizes a bare
-/// `dw service <verb>` into the namespaced form before submitting, so the server never has to
-/// guess which namespace a bare word belongs to.
+/// with a lifecycle verb: `task:<name>` and `sequence:<name>`. The shared resolver also
+/// maps bare configured verbs using the active configuration.
 pub fn parse_action(s: &str) -> Option<Action> {
     Some(match s {
         "start" => Action::Start,
@@ -80,20 +62,26 @@ pub fn parse_action(s: &str) -> Option<Action> {
     })
 }
 
-fn request_digest(
-    project: &str,
-    run: &str,
-    action: &Action,
-    targets: &[String],
-    params: &BTreeMap<String, String>,
-    cfg_rev: &str,
-    timeout_ms: Option<u64>,
-) -> String {
-    let mut v = serde_json::json!({"p": project, "r": run, "a": action.name(), "t": targets, "params": params, "c": cfg_rev});
+pub(super) fn request_digest(m: &M, int: &Internal, cfg_rev: &str, timeout_ms: Option<u64>, runtime_args: Option<&[String]>) -> String {
+    let mut v =
+        serde_json::json!({"p": m.ident.project_id, "r": m.ident.manager_run_id, "a": int.action.name(), "t": int.targets, "params": int.params, "c": cfg_rev});
+    if let Some(args) = runtime_args {
+        v["runtime_args"] = serde_json::json!(args);
+    }
     if let Some(timeout) = timeout_ms {
         v["timeout_ms"] = timeout.into();
     }
     crate::util::sha256_hex(v.to_string().as_bytes())
+}
+
+pub(super) fn replay(record: &RequestRecord, digest: &str) -> Admission {
+    if record.digest == digest {
+        Admission::Existing {
+            operation_id: record.operation_id.clone(),
+        }
+    } else {
+        reject("conflict", "request_id reused with different content")
+    }
 }
 
 pub struct Internal {
@@ -105,174 +93,20 @@ pub struct Internal {
     pub extra: serde_json::Value,
 }
 
-/// Public admission for API requests.
-pub async fn submit(m: &M, req: SubmitReq, source: Source) -> Admission {
-    let (resolved, resolved_revision) = {
-        let c = m.lock();
-        (super::verbs::resolve(&c.cfg, &req.action), c.candidate.config_revision.clone())
-    };
-    let Some(mut action) = resolved else {
-        return reject("invalid_request", format!("unknown action '{}'", req.action));
-    };
-    if let Some(mode) = req.stop_mode {
-        if action != Action::Stop {
-            return reject("invalid_request", "stop_mode requires action=stop");
-        }
-        if mode == StopMode::UntilRecovery {
-            action = Action::StopUntilRecovery;
-        }
-    }
-    if matches!(action, Action::Tool(_)) {
-        return reject("invalid_request", "create tool tasks through the tools endpoint");
-    }
-    if let Some(p) = &req.project_id
-        && p != &m.ident.project_id
-    {
-        return reject("conflict", format!("project mismatch: manager manages '{}'", m.ident.project_id));
-    }
-    if let Some(r) = &req.manager_run_id
-        && r != &m.ident.manager_run_id
-    {
-        return reject("stale_run", format!("manager run changed (now {})", m.ident.manager_run_id));
-    }
-    let config_revision;
-    let targets = {
-        let c = m.lock();
-        config_revision = c.candidate.config_revision.clone();
-        if config_revision != resolved_revision {
-            return reject("stale_plan", "configuration changed during name resolution");
-        }
-        if let Some(e) = &req.expected_config_revision
-            && e != &c.candidate.config_revision
-        {
-            return reject("stale_plan", format!("config revision changed (now {})", c.candidate.config_revision));
-        }
-        if let Action::Task(t) = &action {
-            match c.cfg.actions.get(t) {
-                // A74: `runtime` takes the caller's targets; `config` keeps the static list.
-                Some(a) => match a.targets_from {
-                    crate::config::TargetsFrom::Config => a.targets.clone(),
-                    crate::config::TargetsFrom::Runtime => {
-                        // Nothing to resolve means the caller forgot the targets; say so
-                        // instead of surfacing a bare "empty selection".
-                        if req.targets.is_empty() {
-                            return reject("invalid_request", format!("task '{t}' takes its targets at call time; pass at least one"));
-                        }
-                        match c.cfg.resolve_selection(&req.targets) {
-                            Ok(t) if !t.is_empty() => t,
-                            Ok(_) => {
-                                return reject("invalid_request", format!("task '{t}' takes its targets at call time; pass at least one"));
-                            }
-                            Err(e) => return reject("invalid_request", e),
-                        }
-                    }
-                },
-                None => return reject("invalid_request", format!("unknown task '{t}'")),
-            }
-        } else if let Action::Sequence(name) = &action {
-            // A sequence's stages must all act on the same target set, so the set is fixed
-            // once, here, from the caller's selection. Sequences are always `runtime`.
-            let Some(_seq) = c.cfg.sequences.get(name) else {
-                return reject("invalid_request", format!("unknown sequence '{name}'"));
-            };
-            if req.targets.is_empty() {
-                return reject(
-                    "invalid_request",
-                    format!("sequence '{name}' takes its targets at call time; pass at least one"),
-                );
-            }
-            match c.cfg.resolve_selection(&req.targets) {
-                Ok(t) if !t.is_empty() => t,
-                Ok(_) => {
-                    return reject(
-                        "invalid_request",
-                        format!("sequence '{name}' takes its targets at call time; pass at least one"),
-                    );
-                }
-                Err(e) => return reject("invalid_request", e),
-            }
-        } else {
-            match c.cfg.resolve_selection(&req.targets) {
-                Ok(t) => t,
-                Err(e) => return reject("invalid_request", e),
-            }
-        }
-    };
-    // Server-side impact confirmation (cannot be bypassed by a raw client).
-    {
-        let c = m.lock();
-        let (digest, requires) = impact(&c, &action, &targets);
-        drop(c);
-        match &req.confirmed_plan_id {
-            Some(pid) => {
-                let p = m.plans.lock().unwrap().get(pid).cloned();
-                match p {
-                    None => return reject("stale_plan", "unknown or expired plan; preview again"),
-                    Some(p) if p.expires_ms <= now_ms() => return reject("stale_plan", "plan expired; preview again"),
-                    Some(p) if p.action != action.name() || p.targets != targets => {
-                        return reject("stale_plan", "plan was made for a different action or target set");
-                    }
-                    Some(p) if p.impact_digest != digest => {
-                        return reject(
-                            "stale_plan",
-                            "impact changed since the preview (targets, running state, dependents or configuration); preview again",
-                        );
-                    }
-                    Some(_) => {}
-                }
-            }
-            None if requires => {
-                return reject(
-                    "confirmation_required",
-                    "this operation interrupts several running services or running dependents; preview it (POST /v1/plans) and submit with confirmed_plan_id",
-                );
-            }
-            None => {}
-        }
-    }
-    if let Some(rid) = &req.request_id {
-        let genr = rid.split(':').next().and_then(|g| g.parse::<u64>().ok());
-        let cur = m.lock().state.request_generation;
-        match genr {
-            Some(g) if g == cur => {}
-            Some(g) if g < cur => {
-                let c = m.lock();
-                if !c.state.requests.contains_key(rid) {
-                    // A generation at or below the published watermark is definitively
-                    // reclaimed; anything newer must still have a record, so its absence means
-                    // the id was never accepted.
-                    let wm = c.state.request_generation_watermark;
-                    return if g <= wm {
-                        reject(
-                            "request_expired",
-                            format!("request generation {g} is closed (watermark {wm}); the result cannot be confirmed"),
-                        )
-                    } else {
-                        reject("not_found", format!("request from generation {g} was never accepted"))
-                    };
-                }
-            }
-            _ => {
-                return reject(
-                    "invalid_request",
-                    "request_id must be '<request_generation>:<random>' with a published generation",
-                );
-            }
-        }
-    }
-    let int = Internal {
-        action,
-        source,
-        targets,
-        attempt: false,
-        params: req.params.clone(),
-        extra: serde_json::json!({"admission_config_revision": config_revision}),
-    };
-    admit(m, int, req.request_id, req.origin_session_id, req.timeout_ms).await
+/// Core admission: validation, dedupe, claims and intent, persisted atomically.
+pub async fn admit(m: &M, int: Internal, request_id: Option<String>, session: Option<String>, timeout_ms: Option<u64>) -> Admission {
+    admit_inner(m, int, request_id, session, timeout_ms, None).await
 }
 
-/// Core admission: validation, dedupe, claims and intent, persisted atomically.
-pub async fn admit(m: &M, mut int: Internal, request_id: Option<String>, session: Option<String>, timeout_ms: Option<u64>) -> Admission {
+pub(super) async fn admit_inner(
+    m: &M,
+    mut int: Internal,
+    request_id: Option<String>,
+    session: Option<String>,
+    timeout_ms: Option<u64>,
+    public: Option<PublicInput>,
+) -> Admission {
+    let args = public.as_ref().and_then(|p| p.runtime_args.as_deref());
     if let Action::Sequence(name) = &int.action
         && !int.params.is_empty()
     {
@@ -327,28 +161,33 @@ pub async fn admit(m: &M, mut int: Internal, request_id: Option<String>, session
                 return reject("superseded", "initial startup targets were superseded by explicit control");
             }
         }
-        before_state = c.state.clone();
         let cfg = c.cfg.clone();
         let run = m.ident.manager_run_id.clone();
-        let digest = request_digest(
-            &m.ident.project_id,
-            &run,
-            &int.action,
-            &int.targets,
-            &int.params,
-            &c.candidate.config_revision,
-            timeout_ms,
-        );
-        if let Some(rid) = &request_id
-            && let Some(r) = c.state.requests.get(rid)
-        {
-            return if r.digest == digest {
-                Admission::Existing {
-                    operation_id: r.operation_id.clone(),
+        let digest = request_digest(m, &int, &c.candidate.config_revision, timeout_ms, args);
+        if let Some(r) = request_id.as_ref().and_then(|id| c.state.requests.get(id)) {
+            return replay(r, &digest);
+        }
+        let launch_args = match runtime_args::snapshot(&c, &int.action, &int.targets, args) {
+            Ok(snapshot) => snapshot,
+            Err(reason) => return reject("invalid_request", reason),
+        };
+        if let Some(input) = &public {
+            let (digest, requires) = impact(&c, &int.action, &int.targets, &launch_args);
+            match &input.plan {
+                Some(p) if p.expires_ms <= now_ms() || p.action != int.action.name() || p.targets != int.targets || p.impact_digest != digest => {
+                    return reject(
+                        "stale_plan",
+                        "plan expired or impact changed (action, targets, arguments, running state or configuration); preview again",
+                    );
                 }
-            } else {
-                reject("conflict", "request_id reused with different content")
-            };
+                None if requires => {
+                    return reject(
+                        "confirmation_required",
+                        "this operation interrupts several running services or running dependents; preview it (POST /v1/plans) and submit with confirmed_plan_id",
+                    );
+                }
+                _ => {}
+            }
         }
         if let Some(r) = &c.restricted {
             return reject("manager_restricted", r.clone());
@@ -512,6 +351,7 @@ pub async fn admit(m: &M, mut int: Internal, request_id: Option<String>, session
                 let same = o.action == int.action
                     && o.source == int.source
                     && o.params == int.params
+                    && o.launch_args == launch_args
                     && o.targets.iter().map(|x| &x.service_id).collect::<Vec<_>>() == int.targets.iter().collect::<Vec<_>>();
                 if same && int.source == Source::Manual {
                     return Admission::MergedInto { operation_id: o.id.clone() };
@@ -530,6 +370,16 @@ pub async fn admit(m: &M, mut int: Internal, request_id: Option<String>, session
                 blocking_operation: Some(b.clone()),
             };
         }
+        if int.action == Action::Start
+            && let Some(args) = args
+            && let Err(reason) = runtime_args::check_running(&c, &int.targets, args)
+        {
+            return reject("conflict", reason);
+        }
+        if let Err(message) = runtime_args::check_capacity(&c, &launch_args, int.targets.len()) {
+            return reject("capacity_exceeded", message);
+        }
+        before_state = c.state.clone();
         // automatic recovery: budget reservation
         let attempt_id = if int.attempt { Some(c.state.next_id("attempt")) } else { None };
         op_id = c.state.next_id("op");
@@ -622,6 +472,7 @@ pub async fn admit(m: &M, mut int: Internal, request_id: Option<String>, session
             attempt_id: attempt_id.clone(),
             origin_session_id: session,
             params: int.params.clone(),
+            launch_args,
             error: None,
             extra: int.extra.clone(),
         };
@@ -637,6 +488,13 @@ pub async fn admit(m: &M, mut int: Internal, request_id: Option<String>, session
         match &int.action {
             Action::Start | Action::Restart if int.source == Source::Manual => {
                 apply_manual_start_intent(&mut c.state, &op.targets);
+                if let Some(args) = &op.launch_args.requested {
+                    for target in &op.targets {
+                        if let Some(r) = c.state.services.get_mut(&target.service_id) {
+                            r.runtime_args.clone_from(args);
+                        }
+                    }
+                }
             }
             Action::RecoveryReset | Action::StopUntilRecovery => {
                 if int.action == Action::StopUntilRecovery {
@@ -675,6 +533,7 @@ pub async fn admit(m: &M, mut int: Internal, request_id: Option<String>, session
                     if let Some(r) = c.state.services.get_mut(&t.service_id) {
                         r.resume = None;
                         r.desired = Desired::Stopped;
+                        r.runtime_args.clear();
                         r.intent_revision += 1;
                     }
                 }

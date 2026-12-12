@@ -82,6 +82,7 @@ error 包含 code、message、retry_disposition、details 和关联 request_id�
 | project_id、manager_run_id | 绑定当前控制入口；不匹配时不能将旧请求自动换绑新运行 |
 | expected_config_revision | 防止按过期命令定义提交；不一致明确拒绝 |
 | action、targets、params | 声明动作、精确 service_id/service_uid 数组及经声明校验的参数；无任意 shell 文本 |
+| runtime_args | 0.18.0 起仅 start/restart 的计划和提交接受此字段。省略沿用各服务已存参数，空字符串数组清除，非空字符串数组替换。所有目标须启用 allow_runtime_args。顺序与重复项参与校验，最多 128 项、合计 16 KiB UTF-8，禁止 NUL |
 | confirmed_plan_id | 可空；需要影响确认的动作必填，服务端核对实际计划一致 |
 | origin_session_id | 可空，仅记录来源；不建立前端断线时取消操作的关系 |
 
@@ -92,7 +93,7 @@ error 包含 code、message、retry_disposition、details 和关联 request_id�
   "manager_run_id": "run-003",
   "expected_config_revision": "config-009",
   "action": "restart",
-  "targets": [{"service_id": "api", "service_uid": "svc-api-01"}],
+  "targets": ["api"],
   "params": {},
   "confirmed_plan_id": "plan-014",
   "origin_session_id": null

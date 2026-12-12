@@ -15,6 +15,8 @@ use std::time::Duration;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct PlanReq {
+    #[serde(default, deserialize_with = "ops::decode_request_args")]
+    runtime_args: Option<Vec<String>>,
     action: String,
     stop_mode: Option<StopMode>,
     targets: Vec<String>,
@@ -27,7 +29,7 @@ pub(super) async fn plans(State(ctx): State<Ctx>, ConnectInfo(peer): ConnectInfo
         Some(StopMode::UntilRecovery) => "stop_until_recovery",
         _ => &r.action,
     };
-    let p = ops::plan_for(&ctx.m, action, &r.targets, peer.uid).map_err(|e| err("invalid_request", e))?;
+    let p = ops::plan_for_args(&ctx.m, action, &r.targets, peer.uid, r.runtime_args.as_deref()).map_err(|e| err("invalid_request", e))?;
     let mut j = envelope(&ctx.m, None, "success", vec![]);
     j.0["plan"] = p;
     Ok(j)

@@ -32,6 +32,7 @@ pub(super) fn decode_service(
             "mode",
             "enabled",
             "sidecar",
+            "allow_runtime_args",
             "management",
             "resource_key",
             "cwd",
@@ -61,6 +62,7 @@ pub(super) fn decode_service(
         None => None,
     };
     let enabled = o.bool_or(cx, "enabled", true);
+    let allow_runtime_args = o.bool_or(cx, "allow_runtime_args", false);
     let sidecar = o.bool_or(cx, "sidecar", false);
     let management = match o.str_opt(cx, "management").as_deref() {
         None | Some("managed") => Management::Managed,
@@ -219,6 +221,7 @@ pub(super) fn decode_service(
         id: sid.to_string(),
         display_name,
         sidecar,
+        allow_runtime_args,
         mode,
         enabled,
         management,

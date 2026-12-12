@@ -1,5 +1,5 @@
 //! Service table projection: responsive columns, process metrics and stable scrolling.
-use super::{Ui, live_color};
+use super::Ui;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -24,7 +24,7 @@ enum Column {
 impl Column {
     fn header(self) -> &'static str {
         match self {
-            Self::Name => "NAME",
+            Self::Name => "   NAME",
             Self::State => "STATE",
             Self::Pid => "PID",
             Self::Cpu => "CPU%",
@@ -50,9 +50,14 @@ impl Column {
         })
     }
 
-    fn cell(self, service: &Value, marked: bool) -> Cell<'static> {
+    fn cell(self, service: &Value, marked: bool, selected: bool) -> Cell<'static> {
         let text = match self {
-            Self::Name => format!("{}{}", if marked { "● " } else { "  " }, service["service_id"].as_str().unwrap_or("")),
+            Self::Name => format!(
+                "{}{} {}",
+                if marked { "●" } else { " " },
+                if service["sidecar"] == true { "◆" } else { " " },
+                service["service_id"].as_str().unwrap_or("")
+            ),
             Self::State => {
                 let live = service["observed_liveness"].as_str().unwrap_or("-");
                 format!(
@@ -73,6 +78,7 @@ impl Column {
                 (Some(true), _) => "HUNG",
                 (_, Some("pass")) => "ok",
                 (_, Some("fail")) => "fail",
+                (_, Some("checking")) => "pending",
                 (_, Some("unknown")) => "unknown",
                 _ => "-",
             }
@@ -93,17 +99,57 @@ impl Column {
                 .map(|action| format!("{action} {}", service["operation"]["phase"].as_str().unwrap_or("")))
                 .unwrap_or("-".into()),
         };
+        let style = self.style(service, &text, selected);
+        Cell::from(text).style(style)
+    }
+
+    fn style(self, service: &Value, text: &str, selected: bool) -> Style {
+        let live = service["observed_liveness"].as_str().unwrap_or("not_observed");
+        let gray = if selected { Color::Gray } else { Color::DarkGray };
+        // A stopped service may still have a desired state of running and a cached PID.
+        // Dim the entire row consistently, keeping the cursor visible on its own background.
+        if matches!(live, "absent" | "not_observed") {
+            return Style::default().fg(gray);
+        }
         let color = match self {
             Self::State if service["observation_fresh"] == false => Color::Yellow,
-            Self::State => live_color(service["observed_liveness"].as_str().unwrap_or("")),
-            Self::Check if service["hang"]["confirmed_hung"] == true => Color::Red,
-            Self::Check if service["hang"]["status"] == "fail" => Color::Yellow,
-            Self::Check if service["hang"]["status"] == "pass" => Color::Green,
-            Self::Operation if service["operation"].is_object() => Color::Yellow,
-            Self::Recovery if matches!(service["recovery"]["state"].as_str(), Some("blocked" | "exhausted")) => Color::Red,
+            Self::State => match live {
+                "alive" => Color::LightGreen,
+                "zombie" => Color::LightRed,
+                _ => Color::Yellow,
+            },
+            Self::Name if service["sidecar"] == true => Color::LightCyan,
+            _ if text == "-" => gray,
+            Self::Cpu => Color::Cyan,
+            Self::Memory => Color::LightBlue,
+            Self::Check => match text {
+                "HUNG" | "fail" => Color::LightRed,
+                "ok" => Color::Green,
+                _ => Color::Yellow,
+            },
+            Self::Intent => match text {
+                "running" => Color::Green,
+                "observe" => Color::Cyan,
+                "stopped" => Color::Yellow,
+                _ => gray,
+            },
+            Self::Recovery => match text {
+                "blocked" | "exhausted" => Color::LightRed,
+                "paused" | "suppressed" | "waiting_retry" => Color::Yellow,
+                "allowed" => Color::Green,
+                "pending_resume" => Color::LightCyan,
+                _ => gray,
+            },
+            Self::Operation => Color::LightMagenta,
+            _ if selected => Color::White,
             _ => Color::Reset,
         };
-        Cell::from(text).style(Style::default().fg(color))
+        let style = Style::default().fg(color);
+        if matches!(self, Self::State) || text == "HUNG" {
+            style.add_modifier(Modifier::BOLD)
+        } else {
+            style
+        }
     }
 }
 
@@ -163,40 +209,49 @@ impl Ui {
         let rows: Vec<Row> = services
             .iter()
             .map(|service| {
-                let marked = self.marked.contains(service["service_id"].as_str().unwrap_or(""));
-                Row::new(columns.iter().map(|column| column.cell(service, marked)).collect::<Vec<_>>())
+                let id = service["service_id"].as_str().unwrap_or("");
+                let marked = self.marked.contains(id);
+                let selected = self.selected.as_deref() == Some(id);
+                Row::new(columns.iter().map(|column| column.cell(service, marked, selected)).collect::<Vec<_>>())
             })
             .collect();
         let selected = self
             .selected
             .as_ref()
             .and_then(|id| services.iter().position(|service| service["service_id"].as_str() == Some(id)));
-        self.table_state.select(selected);
         let title = if self.all_services().is_empty() {
             " services (empty project) ".into()
+        } else if area.width < 54 {
+            format!(" services ({}/{})  marked={} ", services.len(), self.all_services().len(), self.marked.len())
         } else {
             format!(
-                " services ({}/{}) {} marked={} ",
+                " services ({}/{}) │ live first · {} │ marked={} ",
                 services.len(),
                 self.all_services().len(),
-                ["config order", "name", "state"][self.service_sort as usize],
+                ["config", "name", "state"][self.service_sort as usize],
                 self.marked.len()
             )
         };
         let footer = format!(
-            " selected: {} │ Enter detail │ o operations{} ",
+            " selected: {}{}{} ",
             self.selected.as_deref().unwrap_or("none"),
+            if services.iter().any(|s| s["sidecar"] == true) {
+                " │ ◆ sidecar"
+            } else {
+                ""
+            },
             if services.iter().any(|s| s["observation_fresh"] == false) {
                 " │ * stale observation"
             } else {
                 ""
             }
         );
+        self.table_state.select(selected);
         let table = Table::new(rows, columns.iter().map(|column| column.width()))
             .header(Row::new(columns.iter().map(|column| column.header())).style(Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)))
             .column_spacing(1)
             .block(Block::default().borders(Borders::ALL).title(title).title_bottom(Line::from(footer)))
-            .row_highlight_style(Style::default().bg(Color::DarkGray).add_modifier(Modifier::BOLD))
+            .row_highlight_style(Style::default().bg(Color::Indexed(17)).add_modifier(Modifier::BOLD))
             .highlight_symbol("▶ ");
         f.render_stateful_widget(table, area, &mut self.table_state);
     }

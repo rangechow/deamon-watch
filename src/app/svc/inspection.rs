@@ -310,6 +310,10 @@ fn pid_scan_error(reason: &str) -> Inspected {
 
 /// Record an inspection result: runtime observation and (if changed) the instance record.
 pub async fn record_inspection(m: &M, sid: &str, ins: &Inspected, op: Option<&str>) {
+    record_with_launch(m, sid, ins, op, None).await;
+}
+
+pub(super) async fn record_with_launch(m: &M, sid: &str, ins: &Inspected, op: Option<&str>, digest: Option<&str>) {
     let change = {
         let mut c = m.lock();
         let rt = c.rt(sid);
@@ -324,12 +328,23 @@ pub async fn record_inspection(m: &M, sid: &str, ins: &Inspected, op: Option<&st
         let has_rec = c.state.services.contains_key(sid);
         let cur = c.state.services.get(sid).and_then(|r| r.instance.as_ref()).map(|i| i.instance_id.clone());
         let change = match ins.live {
-            Live::Alive | Live::Zombie => ins.instance.as_ref().map(|i| Some(i.instance_id.clone()) != cur).unwrap_or(false),
+            Live::Alive | Live::Zombie => ins
+                .instance
+                .as_ref()
+                .map(|i| {
+                    Some(i.instance_id.clone()) != cur
+                        || c.state
+                            .services
+                            .get(sid)
+                            .and_then(|r| r.instance.as_ref())
+                            .is_some_and(|known| known.pid != i.pid || known.os_identity != i.os_identity)
+                })
+                .unwrap_or(false),
             Live::Absent => cur.is_some(),
             _ => false,
         };
         m.touch(&mut c);
-        change && has_rec
+        (change || digest.is_some()) && has_rec
     };
     if change {
         let run = m.ident.manager_run_id.clone();
@@ -338,6 +353,16 @@ pub async fn record_inspection(m: &M, sid: &str, ins: &Inspected, op: Option<&st
                 let Some(r) = c.state.services.get_mut(sid) else { return };
                 match (&ins.live, &ins.instance) {
                     (Live::Alive | Live::Zombie, Some(w)) => {
+                        if let Some(current) = &mut r.instance
+                            && current.instance_id == w.instance_id
+                            && current.pid == w.pid
+                            && current.os_identity == w.os_identity
+                        {
+                            if let Some(digest) = digest {
+                                current.launch_args_digest = Some(digest.into());
+                            }
+                            return;
+                        }
                         r.instance_generation += 1;
                         r.resume = None;
                         r.instance = Some(InstanceRecord {
@@ -351,6 +376,7 @@ pub async fn record_inspection(m: &M, sid: &str, ins: &Inspected, op: Option<&st
                             members: w.members(),
                             started_ms: now_ms(),
                             origin_operation: op.map(String::from),
+                            launch_args_digest: digest.map(String::from),
                             manager_run_id: run.clone(),
                             expected_end: None,
                         });

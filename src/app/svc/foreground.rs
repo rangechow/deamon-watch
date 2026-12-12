@@ -21,6 +21,9 @@ pub(super) async fn start_foreground(m: &M, op_id: &str, s: &ServiceConfig, mut 
         if let Some(fg) = c.rt(sid).fg.clone()
             && fg.exited.borrow().is_none()
         {
+            if !super::service::accepts_existing(&c, op_id, sid) {
+                return fail(it, "already running with different or unverified runtime arguments; use service restart");
+            }
             it.outcome = Some(Outcome::Success);
             it.action_result = Some("noop".into());
             it.observed = Some("alive".into());
@@ -41,7 +44,8 @@ pub(super) async fn start_foreground(m: &M, op_id: &str, s: &ServiceConfig, mut 
     }
     let mut extra = BTreeMap::new();
     extra.insert("DW_SERVICE_ID".to_string(), sid.clone());
-    let mut prepared = match exec::prepare(&f.run, &extra, StdioMode::Piped) {
+    let (run_command, digest) = super::service::launch_command(m, op_id, sid, &f.run);
+    let mut prepared = match exec::prepare(&run_command, &extra, StdioMode::Piped) {
         Ok(p) => p,
         Err(e) => return fail(it, format!("spawn_error: {e}")),
     };
@@ -72,6 +76,7 @@ pub(super) async fn start_foreground(m: &M, op_id: &str, s: &ServiceConfig, mut 
                     members: vec![],
                     started_ms: now_ms(),
                     origin_operation: Some(op_id.into()),
+                    launch_args_digest: Some(digest),
                     manager_run_id: run.clone(),
                     expected_end: None,
                 });

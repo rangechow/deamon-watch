@@ -12,6 +12,15 @@ use super::menu::{MenuItem, TaskForm};
 
 type Confirmation = (String, Vec<String>, BTreeMap<String, String>, Value);
 
+/// The lower pane stays independent of modal focus and service selection.
+#[derive(Debug, Default, PartialEq, Eq, Clone, Copy, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Panel {
+    #[default]
+    Logs,
+    Detail,
+}
+
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub(super) enum Focus {
     List,
@@ -35,6 +44,9 @@ pub(super) struct Ui {
     pub(super) stale: Option<String>,
     pub(super) selected: Option<String>,
     pub(super) marked: std::collections::BTreeSet<String>,
+    pub(super) panel: Panel,
+    pub(super) detail_scroll: u16,
+    pub(super) detail_page: u16,
     pub(super) log_source_idx: usize,
     pub(super) log_generation: u64,
     pub(super) log_lines: VecDeque<Line<'static>>,
@@ -58,7 +70,7 @@ pub(super) struct Ui {
     /// Case-insensitive substring filter applied to log lines (`None` = show everything).
     pub(super) filter: Option<String>,
     pub(super) filter_input: String,
-    /// Log zoom: reduce the service table height; 3 shows only logs.
+    /// Reduce the service table height; 3 shows only the active lower pane.
     pub(super) zoom: u8,
     pub(super) menu: Vec<MenuItem>,
     pub(super) menu_index: usize,
@@ -74,13 +86,12 @@ pub(super) struct Ui {
     pub(super) service_sort: u8,
 }
 
-pub(super) fn live_color(s: &str) -> Color {
-    match s {
-        "alive" => Color::Green,
-        "absent" => Color::DarkGray,
-        "zombie" => Color::Magenta,
-        "unknown" => Color::Yellow,
-        _ => Color::Gray,
+/// Use observed process state, not the desired state or a potentially stale PID.
+fn priority(service: &Value) -> u8 {
+    match (service["observed_liveness"].as_str(), service["sidecar"].as_bool()) {
+        (Some("alive"), Some(true)) => 1,
+        (Some("alive"), _) => 0,
+        _ => 2,
     }
 }
 
@@ -93,6 +104,9 @@ impl Ui {
             stale: None,
             selected: None,
             marked: Default::default(),
+            panel: Panel::default(),
+            detail_scroll: 0,
+            detail_page: 10,
             log_source_idx: 0,
             log_generation: 0,
             log_lines: VecDeque::new(),
@@ -130,44 +144,53 @@ impl Ui {
         }
     }
 
-    pub(super) fn all_services(&self) -> Vec<Value> {
-        self.snap["items"].as_array().cloned().unwrap_or_default()
+    pub(super) fn all_services(&self) -> &[Value] {
+        self.snap["items"].as_array().map(Vec::as_slice).unwrap_or_default()
     }
 
-    pub(super) fn services(&self) -> Vec<Value> {
-        let mut items: Vec<_> = self
-            .all_services()
-            .into_iter()
-            .filter(|s| {
-                self.service_query.split_whitespace().all(|word| {
-                    if let Some(group) = word.strip_prefix('@') {
-                        (group == "all" && self.snap["groups"].get("all").is_none())
-                            || self.snap["groups"][group]["members"]
-                                .as_array()
-                                .is_some_and(|members| members.iter().any(|m| m == &s["service_id"]))
-                    } else {
-                        let id = s["service_id"].as_str().unwrap_or("");
-                        format!(
-                            "{} {} {} {} {} {}",
-                            id, s["display_name"], s["mode"], s["observed_liveness"], s["recovery"]["state"], self.config["services"][id]["tags"]
-                        )
-                        .to_lowercase()
-                        .contains(&word.to_lowercase())
-                    }
-                })
-            })
-            .collect();
-        if self.service_sort == 1 {
-            items.sort_by_key(|s| s["service_id"].as_str().unwrap_or("").to_string());
-        }
-        if self.service_sort == 2 {
-            items.sort_by_key(|s| {
-                (
-                    s["observed_liveness"].as_str().unwrap_or("").to_string(),
-                    s["service_id"].as_str().unwrap_or("").to_string(),
+    fn visible(&self, s: &Value) -> bool {
+        self.service_query.split_whitespace().all(|word| {
+            if let Some(group) = word.strip_prefix('@') {
+                (group == "all" && self.snap["groups"].get("all").is_none())
+                    || self.snap["groups"][group]["members"]
+                        .as_array()
+                        .is_some_and(|members| members.iter().any(|m| m == &s["service_id"]))
+            } else {
+                let id = s["service_id"].as_str().unwrap_or("");
+                format!(
+                    "{} {} {} {} {} {} {}",
+                    id,
+                    s["display_name"],
+                    s["mode"],
+                    s["observed_liveness"],
+                    s["recovery"]["state"],
+                    self.config["services"][id]["tags"],
+                    if s["sidecar"] == true { "sidecar" } else { "" }
                 )
-            });
-        }
+                .to_lowercase()
+                .contains(&word.to_lowercase())
+            }
+        })
+    }
+
+    pub(super) fn visible_count(&self) -> usize {
+        self.all_services().iter().filter(|s| self.visible(s)).count()
+    }
+
+    pub(super) fn services(&self) -> Vec<&Value> {
+        let mut items: Vec<_> = self.all_services().iter().filter(|s| self.visible(s)).collect();
+        // Stable sorting keeps configuration order within a tier by default. Explicit
+        // batch operations still consume all_services() in declaration order.
+        items.sort_by(|a, b| {
+            priority(a).cmp(&priority(b)).then_with(|| {
+                let by_name = || a["service_id"].as_str().cmp(&b["service_id"].as_str());
+                match self.service_sort {
+                    1 => by_name(),
+                    2 => a["observed_liveness"].as_str().cmp(&b["observed_liveness"].as_str()).then_with(by_name),
+                    _ => std::cmp::Ordering::Equal,
+                }
+            })
+        });
         items
     }
 
@@ -178,14 +201,15 @@ impl Ui {
             .is_some_and(|id| !self.services().iter().any(|s| s["service_id"].as_str() == Some(id)))
         {
             self.selected = None;
+            self.detail_scroll = 0;
             self.selection_initialized = true;
             self.notice("selected service is hidden by the filter; selection cleared (explicit marks retained)".into());
         }
     }
 
-    pub(super) fn selected_svc(&self) -> Option<Value> {
+    pub(super) fn selected_svc(&self) -> Option<&Value> {
         let sel = self.selected.as_ref()?;
-        self.services().into_iter().find(|s| s["service_id"].as_str() == Some(sel))
+        self.all_services().iter().find(|s| s["service_id"].as_str() == Some(sel) && self.visible(s))
     }
 
     pub(super) fn sources(&self) -> Vec<String> {
@@ -242,6 +266,7 @@ impl Ui {
                         let s = s.clone();
                         self.notice(format!("selected service '{s}' no longer exists; selection cleared"));
                         self.selected = None;
+                        self.detail_scroll = 0;
                     }
                     None if !self.selection_initialized => self.selected = ids.first().cloned(),
                     None => {}

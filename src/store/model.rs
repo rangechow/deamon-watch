@@ -3,6 +3,7 @@
 //! Every field that must survive a manager restart lives here; observations, fences and
 //! process handles are runtime-only and live in the coordinator.
 
+pub use super::launch_args::LaunchArgs;
 use crate::config::Mode;
 use crate::platform::OsIdentity;
 use serde::{Deserialize, Serialize};
@@ -168,6 +169,9 @@ pub struct ServiceRecord {
     pub included: bool,
     pub desired: Desired,
     pub intent_revision: u64,
+    /// Private arguments bound to this service registration's running intent.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub runtime_args: Vec<String>,
     pub instance: Option<InstanceRecord>,
     pub instance_generation: u64,
     pub budget: Budget,
@@ -209,6 +213,9 @@ pub struct InstanceRecord {
     pub members: Vec<Member>,
     pub started_ms: i64,
     pub origin_operation: Option<String>,
+    /// None for an externally adopted instance or an unconfirmed launch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_args_digest: Option<String>,
     pub manager_run_id: String,
     /// Set while a dw operation intends this instance to end (stop/restart/exit).
     pub expected_end: Option<String>,
@@ -549,6 +556,9 @@ pub struct Operation {
     pub attempt_id: Option<String>,
     pub origin_session_id: Option<String>,
     pub params: BTreeMap<String, String>,
+    /// Never placed in public operation extras. Empty when the default launch is used.
+    #[serde(default, skip_serializing_if = "LaunchArgs::is_empty")]
+    pub launch_args: LaunchArgs,
     pub error: Option<String>,
     /// Operation-specific data (exit scope, apply candidate, …).
     pub extra: serde_json::Value,

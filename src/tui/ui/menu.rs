@@ -36,7 +36,7 @@ pub(super) struct TaskForm {
 
 impl Ui {
     pub(super) fn context(&self) -> Value {
-        json!({"selected":self.selected,"marked":self.marked,"log_source_idx":self.log_source_idx,"filter":self.filter,"zoom":self.zoom,"tool_task":self.term_task,"service_query":self.service_query,"service_sort":self.service_sort})
+        json!({"selected":self.selected,"marked":self.marked,"panel":self.panel,"log_source_idx":self.log_source_idx,"filter":self.filter,"zoom":self.zoom,"tool_task":self.term_task,"service_query":self.service_query,"service_sort":self.service_sort})
     }
     pub(super) fn restore_context(&mut self) {
         let c = &self.session["context"];
@@ -46,6 +46,7 @@ impl Ui {
             .as_array()
             .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
             .unwrap_or_default();
+        self.panel = serde_json::from_value(c["panel"].clone()).unwrap_or_default();
         self.log_source_idx = c["log_source_idx"].as_u64().unwrap_or(0) as usize;
         self.filter = c["filter"].as_str().map(String::from);
         self.zoom = c["zoom"].as_u64().unwrap_or(0).min(3) as u8;
@@ -73,7 +74,7 @@ impl Ui {
             return Some("select a target first".into());
         }
         for id in targets {
-            let Some(s) = self.all_services().into_iter().find(|s| s["service_id"] == id) else {
+            let Some(s) = self.all_services().iter().find(|s| s["service_id"] == id) else {
                 return Some(format!("{id}: target no longer exists"));
             };
             if s["included"] != true {

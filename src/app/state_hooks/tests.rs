@@ -423,6 +423,7 @@ fn lifecycle_gaps_are_suppressed_but_unpaused_sequence_tasks_are_not() {
         cancel_requested: false,
         attempt_id: None,
         origin_session_id: None,
+        launch_args: Default::default(),
         params: Default::default(),
         error: None,
         extra: serde_json::json!({"stage_running":{"kind":"task","name":"work"}}),

@@ -2,7 +2,7 @@ use super::daemon::{start_daemon, stop_daemon};
 use super::foreground::{start_foreground, stop_foreground};
 use super::gate::Fence;
 use crate::app::{Core, M, Manager};
-use crate::config::Mode;
+use crate::config::{CommandSpec, Mode};
 use crate::store::model::*;
 
 // Start
@@ -34,6 +34,30 @@ pub fn start_blockers(c: &Core, sid: &str) -> Vec<String> {
         }
     }
     v
+}
+
+/// Append only to a private clone of the launch command. Never modify the active
+/// configuration or pass the tail to hooks, probes, cleanup or stop commands.
+pub(super) fn launch_command(m: &M, op_id: &str, sid: &str, base: &CommandSpec) -> (CommandSpec, String) {
+    let mut spec = base.clone();
+    let c = m.lock();
+    let args = c.state.op(op_id).map(|op| op.launch_args.for_service(sid)).unwrap_or_default();
+    spec.argv.extend_from_slice(args);
+    (spec, LaunchArgs::digest(args))
+}
+
+/// Check again after any before steps: an external daemon may have appeared since admission.
+pub(super) fn accepts_existing(c: &Core, op_id: &str, sid: &str) -> bool {
+    let Some(args) = c.state.op(op_id).and_then(|op| op.launch_args.requested.as_ref()) else {
+        return true;
+    };
+    let known = c
+        .state
+        .services
+        .get(sid)
+        .and_then(|r| r.instance.as_ref())
+        .and_then(|i| i.launch_args_digest.as_ref());
+    known == Some(&LaunchArgs::digest(args))
 }
 
 pub async fn start_service(m: &M, op_id: &str, sid: &str, fence: Fence) -> TargetResult {

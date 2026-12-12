@@ -186,6 +186,7 @@ pub fn register_service(state: &mut State, sid: &str, mode: Mode, limit: u32) ->
         included: true,
         desired: Desired::Running,
         intent_revision: 1,
+        runtime_args: Vec::new(),
         instance: None,
         instance_generation: 0,
         budget: Budget::new(limit),

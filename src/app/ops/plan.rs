@@ -1,4 +1,4 @@
-use super::verbs::resolve;
+use super::{runtime_args, verbs::resolve};
 use crate::app::{Core, Live, Manager};
 use crate::config::{Coupling, Management, ProjectConfig, TargetsFrom};
 use crate::store::model::*;
@@ -21,7 +21,7 @@ pub struct StoredPlan {
 /// Impact of an action on a fixed target set: exact targets (with registration uid),
 /// config revision, which targets are currently alive (would be interrupted) and which
 /// out-of-scope dependents are alive. Any change makes an earlier confirmation stale.
-pub(super) fn impact(c: &Core, act: &Action, sel: &[String]) -> (String, bool) {
+pub(super) fn impact(c: &Core, act: &Action, sel: &[String], launch: &LaunchArgs) -> (String, bool) {
     let alive = |s: &String| c.rt.get(s).map(|r| r.obs.liveness == Live::Alive).unwrap_or(false);
     let t: Vec<(String, Option<String>, bool)> = sel
         .iter()
@@ -41,11 +41,11 @@ pub(super) fn impact(c: &Core, act: &Action, sel: &[String]) -> (String, bool) {
     );
     let interrupted = t.iter().filter(|x| x.2).count();
     let requires = disruptive && (interrupted > 1 || (interrupted >= 1 && !downstream.is_empty()));
-    let d = crate::util::sha256_hex(
-        serde_json::json!({"a": act.name(), "t": t, "c": c.candidate.config_revision, "d": if disruptive { downstream } else { vec![] }})
-            .to_string()
-            .as_bytes(),
-    );
+    let mut identity = serde_json::json!({"a": act.name(), "t": t, "c": c.candidate.config_revision, "d": if disruptive { downstream } else { vec![] }});
+    if !launch.is_empty() {
+        identity["runtime_args"] = serde_json::json!(launch);
+    }
+    let d = crate::util::sha256_hex(identity.to_string().as_bytes());
     (d, requires)
 }
 
@@ -54,6 +54,16 @@ pub fn plan(m: &Manager, action: &str, targets: &[String]) -> Result<serde_json:
 }
 
 pub fn plan_for(m: &Manager, action: &str, targets: &[String], principal: Option<u32>) -> Result<serde_json::Value, String> {
+    plan_for_args(m, action, targets, principal, None)
+}
+
+pub(crate) fn plan_for_args(
+    m: &Manager,
+    action: &str,
+    targets: &[String],
+    principal: Option<u32>,
+    args: Option<&[String]>,
+) -> Result<serde_json::Value, String> {
     let c = m.lock();
     let act = resolve(&c.cfg, action).ok_or_else(|| {
         format!(
@@ -88,6 +98,7 @@ pub fn plan_for(m: &Manager, action: &str, targets: &[String], principal: Option
         Action::Tool(t) => c.cfg.tools.get(t).ok_or("unknown tool")?.targets.clone(),
         _ => c.cfg.resolve_selection(targets)?,
     };
+    let launch = runtime_args::snapshot(&c, &act, &sel, args)?;
     let groups = strong_groups(&c.cfg, &sel);
     let mut out_of_scope = vec![];
     let mut downstream = vec![];
@@ -120,10 +131,10 @@ pub fn plan_for(m: &Manager, action: &str, targets: &[String], principal: Option
             if act == Action::Reload && !s.can_reload() {
                 issues.push("reload not declared".into());
             }
-            serde_json::json!({"service_id": t, "service_uid": rec.map(|r| r.uid.clone()), "mode": s.mode, "issues": issues})
+            serde_json::json!({"service_id": t, "service_uid": rec.map(|r| r.uid.clone()), "mode": s.mode, "issues": issues, "runtime_arg_count": launch.for_service(t).len()})
         })
         .collect();
-    let (digest, requires) = impact(&c, &act, &sel);
+    let (digest, requires) = impact(&c, &act, &sel, &launch);
     let revision = c.candidate.config_revision.clone();
     let plan_id = crate::util::new_id("plan");
     let expires = now_ms() + PLAN_TTL_MS;
@@ -153,6 +164,7 @@ pub fn plan_for(m: &Manager, action: &str, targets: &[String], principal: Option
         "expires_ms": expires,
         "action": act.name(),
         "requested_action": action,
+        "runtime_args_mode": match args { None => "inherit", Some([]) => "reset", Some(_) => "replace" },
         "targets": targets,
         "strong_groups": groups,
         "out_of_scope_dependencies": out_of_scope,
@@ -164,8 +176,11 @@ pub fn plan_for(m: &Manager, action: &str, targets: &[String], principal: Option
 
 /// Check the same frozen impact for service operations and interactive tools.
 pub fn validate_plan(m: &Manager, action: &str, targets: &[String], plan_id: Option<&str>) -> Result<(), (String, String)> {
-    let act = resolve(&m.cfg(), action).ok_or_else(|| ("invalid_request".into(), "unknown action".into()))?;
-    let (digest, requires) = impact(&m.lock(), &act, targets);
+    let c = m.lock();
+    let act = resolve(&c.cfg, action).ok_or_else(|| ("invalid_request".into(), "unknown action".into()))?;
+    let launch = runtime_args::snapshot(&c, &act, targets, None).map_err(|e| ("invalid_request".into(), e))?;
+    let (digest, requires) = impact(&c, &act, targets, &launch);
+    drop(c);
     if let Some(id) = plan_id {
         let plans = m.plans.lock().unwrap();
         let plan = plans.get(id).ok_or_else(|| ("stale_plan".into(), "unknown plan; preview again".into()))?;

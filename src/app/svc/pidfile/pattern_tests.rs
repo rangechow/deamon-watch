@@ -127,11 +127,11 @@ fn traversal_prunes_unrelated_directories_and_reports_relevant_errors() {
     std::fs::create_dir(&good).unwrap();
     std::fs::create_dir(&bad).unwrap();
     write_pid(&good.join("worker.pid"));
-    std::fs::set_permissions(&bad, std::fs::Permissions::from_mode(0)).unwrap();
+    std::fs::set_permissions(&bad, std::fs::Permissions::from_mode(0o000)).unwrap();
     assert_eq!(inspect(&pattern(dir.path(), "svc-*/*.pid"), false).live, Live::Alive);
     if platform::current_uid() != 0 {
         assert_eq!(inspect(&pattern(dir.path(), "un*/*.pid"), true).live, Live::Unknown);
-        std::fs::set_permissions(good.join("worker.pid"), std::fs::Permissions::from_mode(0)).unwrap();
+        std::fs::set_permissions(good.join("worker.pid"), std::fs::Permissions::from_mode(0o000)).unwrap();
         assert_eq!(inspect(&pattern(dir.path(), "svc-*/*.pid"), true).live, Live::Unknown);
     }
     std::fs::set_permissions(&bad, std::fs::Permissions::from_mode(0o700)).unwrap();

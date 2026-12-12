@@ -89,6 +89,7 @@ fn idle(c: &Core) -> Result<(), Error> {
 }
 
 fn check(c: &Core, candidate: &FrozenCandidate) -> Result<(), Error> {
+    crate::app::ops::check_config(&c.state, &candidate.config).map_err(|msg| ("conflict".into(), msg))?;
     let reasons = requires_restart(c, &candidate.config);
     if !reasons.is_empty() {
         return Err(("unsupported".into(), reasons.join("; ")));

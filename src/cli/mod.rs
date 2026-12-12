@@ -17,8 +17,8 @@ mod task_params;
 mod tools;
 
 pub use args::{
-    Cli, Cmd, Common, CommonOnly, ConfigCmd, DeploymentCmd, DiagCmd, InstancesCmd, InternalHandoff, InternalServe, LogsArgs, ManagerCmd, OpCmd, RecoveryCmd,
-    ServiceCmd, SessionCmd, StartArgs, StateCmd, SupCmd, TargetArgs, TaskCmd, ToolCmd, TuiArgs, WaitArgs,
+    Cli, Cmd, Common, CommonOnly, ConfigCmd, DeploymentCmd, DiagCmd, InstancesCmd, InternalHandoff, InternalServe, LaunchArgs, LaunchTarget, LogsArgs,
+    ManagerCmd, OpCmd, RecoveryCmd, ServiceCmd, SessionCmd, StartArgs, StateCmd, SupCmd, TargetArgs, TaskCmd, ToolCmd, TuiArgs, WaitArgs,
 };
 pub use entry::main;
 pub use logs::escape_ctrl;

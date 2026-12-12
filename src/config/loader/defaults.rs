@@ -20,10 +20,21 @@ pub(super) fn validate_defaults(cx: &mut Ctx, node: Option<&Node>, root: &Path, 
         cx,
         node,
         "defaults",
-        &["mode", "daemon", "checks", "logs", "hooks", "recovery", "stop_timeout", "confirmation"],
+        &[
+            "allow_runtime_args",
+            "mode",
+            "daemon",
+            "checks",
+            "logs",
+            "hooks",
+            "recovery",
+            "stop_timeout",
+            "confirmation",
+        ],
     ) else {
         return;
     };
+    o.bool_or(cx, "allow_runtime_args", false);
     if let Some(mode) = o.str_opt(cx, "mode")
         && !matches!(mode.as_str(), "foreground" | "daemon")
     {
@@ -66,7 +77,7 @@ pub(super) fn apply_defaults(defaults: Option<&Node>, svc: &Node, path: &str, er
     let mode = svc.get("mode").or_else(|| d.get("mode"));
     let daemon_mode = mode.is_some_and(|n| matches!(&n.kind, NodeKind::Scalar(Scalar::Str(s)) if s == "daemon"));
     let mut template = vec![];
-    for key in ["mode", "recovery", "checks", "logs", "hooks", "daemon"] {
+    for key in ["allow_runtime_args", "mode", "recovery", "checks", "logs", "hooks", "daemon"] {
         if (key != "daemon" || daemon_mode)
             && let Some(n) = d.get(key)
         {

@@ -419,3 +419,36 @@ fn observe_daemon_without_mutation_commands_is_valid_but_switching_to_managed_re
     assert!(errors.contains("daemon.start"), "{errors}");
     assert!(errors.contains("daemon.stop"), "{errors}");
 }
+
+#[test]
+fn runtime_argument_permission_is_opt_in_layered_and_frozen() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = write(dir.path(), "base.yaml", BASE);
+    let options = LoadOptions {
+        files: vec![file.clone()],
+        base_env: env(),
+    };
+    let original = load(&options).unwrap();
+    assert!(!original.config.services["api"].allow_runtime_args);
+    let overlay = write(dir.path(), "overlay.yaml", "defaults: {allow_runtime_args: false}\n");
+    let layered = LoadOptions {
+        files: vec![file.clone(), overlay.clone()],
+        base_env: env(),
+    };
+    assert_eq!(load(&layered).unwrap().config_revision, original.config_revision);
+    std::fs::write(&overlay, "defaults: {allow_runtime_args: true}\nservices:\n  db: {allow_runtime_args: false}\n").unwrap();
+    let candidate = load(&layered).unwrap();
+    assert_eq!(candidate.format, 4);
+    let restored: crate::config::FrozenCandidate = serde_json::from_slice(&serde_json::to_vec(&candidate).unwrap()).unwrap();
+    restored.verify().unwrap();
+    assert!(restored.config.services["api"].allow_runtime_args);
+    assert!(!restored.config.services["db"].allow_runtime_args);
+    for (invalid, field) in [
+        ("defaults: {allow_runtime_args: 'true'}", "defaults.allow_runtime_args"),
+        ("services: {api: {allow_runtime_args: 1}}", "services.api.allow_runtime_args"),
+    ] {
+        std::fs::write(&overlay, invalid).unwrap();
+        let errors = load(&layered).unwrap_err();
+        assert!(errors.0.iter().any(|e| e.code == "invalid_type" && e.field == field), "{errors}");
+    }
+}

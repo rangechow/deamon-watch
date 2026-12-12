@@ -145,6 +145,55 @@ dw --root "$HOME/.dw-heartbeat" run -f dw.yaml
 | 环境差异 | 例如 `dw config validate -f dw.yaml -f production.yaml`。文件按顺序合并，同名映射逐键覆盖，列表整体替换。启动和应用时传同一组 `-f` 参数。`dw config show-effective -f dw.yaml -f production.yaml` 可以在启动前查看合并结果。 |
 | 服务依赖与分组 | 示例中的 `api.depends_on` 指向 `db`，`worker` 与 `api` 使用强依赖。同次操作中按依赖顺序启动、反序停止。强依赖组中某一步失败会阻止组内后续步骤。启动时，所选范围外的依赖需要已经存活。`groups.backend: [api, worker]` 让两者可用 `-s @backend` 一起选中。三种耦合与分组阶段的差别见[依赖耦合与分组阶段](#依赖耦合与分组阶段)。 |
 
+### 在 start 和 restart 时传递启动参数
+
+从 0.18.0 起，可在服务上设置 `allow_runtime_args: true`，允许有控制权限的调用方给启动程序追加参数。默认关闭。也可在 `defaults` 中设置，单个服务显式设置 `false` 可覆盖默认值。
+
+```yaml
+schema_version: 2
+project_id: example
+services:
+  svc:
+    mode: foreground
+    allow_runtime_args: true
+    foreground:
+      run:
+        command: [./server, --config, server.yaml]
+```
+
+服务已纳入管理且处于停止状态时，下面的 start 会执行 `./server --config server.yaml --port 9000`。服务已在运行时，需要改变参数请用 restart。
+
+```sh
+dw service start -s svc -- --port 9000
+dw service plan restart -s svc -- --port 9001 --name "hello world"
+dw service restart -s svc --wait -- --port 9001 --name "hello world"
+dw service restart -s svc --wait
+dw service restart -s svc --reset-args --wait
+```
+
+第一个 `--` 分隔 dw 选项和程序参数。`--wait`、`--yes`、`--format json` 等 dw 选项要放在分隔符之前。之后每项都是独立参数，保留空字符串、重复项、空格和其他 `--`。dw 不做二次拆词、环境变量插值或通配符展开。所在终端的 Shell 仍会先处理引号和变量，传递字面量可使用单引号。最多 128 项，合计最多 16 KiB UTF-8 文本，不能包含 NUL。
+
+| 操作 | 已保存的启动参数 |
+| --- | --- |
+| start / restart 带 `--` 和新参数 | 整体替换之前的动态参数，追加到 YAML 的固定命令之后 |
+| start / restart 省略动态参数 | 沿用每个目标各自的参数 |
+| start / restart 加 `--reset-args` | 清空动态参数，只使用 YAML 命令。不能同时提供新参数 |
+| 普通 stop、exclude | 清空该服务的动态参数 |
+| `stop --until-recovery`、恢复暂停／解除／预算重置 | 保留 |
+| 故障拉起、卡死重启、manager 重新启动、sidecar 启动、配置 reload / apply | 保留，下一次启动时追加到当时有效的基础命令 |
+
+动态参数不会删除 YAML 中的同名选项。建议将可变的端口等选项留给调用方传入。已运行实例收到相同动态参数的 start 会返回 noop。参数不同，或现有 daemon 为外部接管、无法核实参数时，带参数的 start 返回冲突（退出码 8），需要使用 restart。无参数 start 沿用已有的幂等行为。
+
+`dw service restart -s @backend --yes --wait -- --debug` 会将同一组参数传给所有目标。任一目标未授权时整组请求拒绝，已运行服务不会因此停止。参数只交给前台 run、后台 start 或单目标专用 restart。组合重启只在启动阶段传参。stop、force_stop、检查、通知和命令前后步骤都不会收到额外参数。daemon 管理脚本需要自行将收到的参数传给业务程序，例如 Bash 中先用 `shift` 消费动词，再将 `"$@"` 转交给程序。
+
+新参数与启动意图同时保存，受理后即使本次启动失败，后续故障恢复仍沿用新值。关闭 `allow_runtime_args` 前先用 `dw service restart -s svc --reset-args --wait` 或普通 stop 清空参数。如果关闭授权的配置导致 manager 拒绝启动，先恢复原授权配置启动 manager，清除参数后再切换配置。
+
+`dw status --format json` 的 `runtime_arg_count` 显示当前保存的参数数量。操作查询通过 `runtime_arg_counts` 按服务显示数量。运行参数不改写 YAML 和有效配置摘要。实际参数保存在私有状态及操作记录中，也可能出现在系统进程列表或业务程序自己的输出里，不宜用来传递密钥。
+
+接口 `POST /v1/plans`、`POST /v1/operations` 对 start/restart 接受相同的 `runtime_args` 字符串数组。省略字段表示沿用，空数组表示清除，非空数组表示替换。例如 `{"action":"restart","targets":["svc"],"runtime_args":["--port","9000"]}`。预览和提交须使用一致的参数与顺序。动作的 `--param` 和序列声明维持原有规则。
+
+升级到 0.18.0 首次接续会备份并迁移状态至格式 4。旧二进制无法直接读取新状态。YAML schema 保持 2，开启授权的冻结候选使用格式 4，未开启授权的配置保留原来的序列化和摘要。
+
 ### 项目默认配置与服务覆盖
 
 从 0.8.0 起，`defaults` 支持 `mode`、`daemon`、`checks`，并保留原有的 `recovery`、`stop_timeout`、`confirmation`；0.10.0 进一步支持 `logs`。先按 `-f` 顺序合并文件，再把项目默认值补入各服务：**服务显式字段 > 项目默认字段 > 内置默认值**。后一个文件中的项目默认值也不会覆盖服务已经声明的字段。
@@ -723,10 +772,12 @@ dw task run cleartsm -s @database,@cache --yes --wait
 
 ### TUI、会话与维护清理
 
-- 主界面参考 [process-compose 的上下布局](https://github.com/F1bonacc1/process-compose/blob/main/src/tui/main-grid.go)：上方是全宽服务表格，下方是所选服务日志。表格最多占主区域一半，服务较少时把空余高度留给日志；`↑`／`↓` 或 `j`／`k` 选择服务并自动滚动，配置刷新或排序后仍按服务 ID 保持选择。
-- 常规 80 列窗口显示服务名、存活状态、PID、CPU、内存（主进程 RSS）、运行时长和检查结果；宽屏增加运行意图、恢复状态和当前操作。窄屏按可用宽度隐藏部分列，完整信息仍可在详情中查看；未知指标显示 `-`，过期观测在状态后标 `*`。
-- `Enter` 或 `d` 打开所选服务详情，查看观测原因、检查明细、恢复预算、依赖、暂停及安全阻塞；`o` 打开活动操作与最后结果。弹窗支持方向键、`PgUp`／`PgDn`、`Home`／`End` 滚动，`Esc` 或 `Enter` 关闭。操作完成时在底部提示结果，回执不会自动打开或关闭弹窗。
-- `+`／`-` 调整上下区域比例，增大到最高档只显示日志；`Esc` 恢复默认比例并清除日志筛选。`Tab` 切换日志源，`f` 暂停／恢复跟随，`w` 切换折行。
+- 上方是全宽服务表格，下方默认显示所选服务的日志。按 `→` 切换到详情，`←` 返回日志，或按 `v` 来回切换。当前面板在边框上高亮显示。新会话从日志开始，重连原会话会恢复上次选择。
+- `↑` / `↓` 或 `j` / `k` 在表格中选择服务，下方内容随选择更新。查看详情时可用 `PgUp` / `PgDn` 翻页，`Home` / `End` 跳到开头或末尾。切换服务从新服务的详情顶部开始。只切换面板会保留日志源、筛选、折行和暂停位置，后台继续接收日志。
+- 服务按最近观测排序。运行中的普通服务排在最前，随后是运行中的 sidecar（`◆`），最后是其余服务。已停止或尚未观测到的行置灰，包含未运行的 sidecar。状态未知为黄色，僵尸和卡死为红色，过期观测带 `*`。按 `S` 在各组内切换配置顺序、名称和状态排序。按 `g` 输入 `sidecar` 可筛选伴随服务。刷新和排序按服务 ID 保持选择，空格标记的批量目标仍按配置顺序执行。
+- 常规 80 列窗口显示服务名、存活状态、PID、CPU、内存（主进程 RSS）、运行时长和检查结果。宽屏增加运行意图、恢复状态和当前操作。窄屏按可用宽度隐藏部分列，完整信息仍可在详情中查看。未知指标显示 `-`。
+- `Enter` 或 `d` 打开独立详情弹窗，`o` 打开活动操作与最后结果。弹窗支持方向键、`PgUp` / `PgDn`、`Home` / `End` 滚动，`Esc` 或 `Enter` 关闭，回到原面板。操作回执只在底部提示结果。
+- `+` / `-` 调整上下区域比例，最高档只显示当前下方面板。详情中 `Esc` 先复位缩放，默认比例下返回日志。日志中 `Esc` 复位缩放并清除筛选。`Tab` 在日志中切换来源，在详情中返回原日志。`f` 暂停或恢复跟随，`w` 切换折行，`/` 进入日志筛选。
 - `q` 只退出客户端，保留仍有效的前端会话；`dw session list` 查询 ID，`dw tui --session <ID>` 恢复该会话的选择和显示上下文。`Q` 经确认结束前端会话，业务与已受理任务继续。
 - `m` 打开可浏览的操作菜单，显示不可用原因；维护动作表单接受声明参数和运行时目标，提交前显示实际展开目标及影响。CLI 的高影响任务使用 `--yes` 明确确认，非交互调用不会停下来等待输入。
 - `t` 选择声明工具，`T` 选择已有工具重连，`E` 选择并结束工具。工具焦点内的控制键属于工具；Ctrl-A 后按 Esc 返回列表，Ctrl-A 连按两次输入该字符本身。

@@ -1402,3 +1402,47 @@ fn cancelled_sidecar_initial_start_keeps_cancellation_suppression() {
     );
     assert_eq!(record.budget.used, 0);
 }
+
+#[test]
+fn runtime_args_distinguish_inflight_restarts_and_roll_back_rejected_changes() {
+    use dw::store::model::Source;
+    let cfg = fg_cfg("")
+        .replace("defaults:", "defaults:\n  allow_runtime_args: true")
+        .replace(r#"command: [/bin/sleep, "3600"]"#, r#"command: [/bin/sh, -c, 'exec /bin/sleep 120', worker]"#);
+    let h = Harness::new(&cfg);
+    h.wait_alive("a");
+    h.wait_idle();
+    let launch = |port: &str| {
+        h.rt.block_on(ops::submit(
+            &h.m,
+            ops::SubmitReq {
+                action: "restart".into(),
+                targets: vec!["a".into()],
+                runtime_args: Some(vec!["--port".into(), port.into()]),
+                ..Default::default()
+            },
+            Source::Manual,
+        ))
+    };
+    let hooks = h.hooks();
+    hooks.arm(dw::app::hooks::RUN_OP);
+    let id = accepted(launch("9000"));
+    assert!(hooks.wait_arrived(dw::app::hooks::RUN_OP, 1, Duration::from_secs(5)));
+    let same = launch("9000");
+    let different = launch("9001");
+    hooks.release(dw::app::hooks::RUN_OP);
+    assert!(matches!(same,ops::Admission::MergedInto{operation_id} if operation_id==id));
+    assert!(matches!(different,ops::Admission::Rejected{code,..} if code=="conflict"));
+    h.wait_idle();
+    let pid = h.pid("a");
+    let failure = h.m.ident.state_dir.join(".fail-commits");
+    std::fs::write(&failure, "fail").unwrap();
+    let failed = launch("9001");
+    assert!(matches!(failed,ops::Admission::Rejected { code,.. } if code=="storage_unavailable"));
+    assert_eq!(h.m.lock().state.services["a"].runtime_args, ["--port", "9000"]);
+    assert_eq!(h.pid("a"), pid);
+    std::fs::remove_file(failure).unwrap();
+    h.rt.block_on(h.m.storage_retry()).unwrap();
+    let hstate = h.m.lock();
+    assert_eq!(hstate.state.op(&id).unwrap().launch_args.for_service("a"), ["--port", "9000"]);
+}

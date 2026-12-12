@@ -238,7 +238,7 @@ pub(super) fn cmd_start(a: StartArgs) -> i32 {
         }
         Err(e) => {
             eprintln!("dw: start failed: {e}");
-            if e.contains("busy") || e.contains("already") {
+            if e.contains("busy") || e.contains("already") || e.contains("runtime_args_conflict") {
                 8
             } else if e.contains("timed out") {
                 6

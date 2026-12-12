@@ -1,4 +1,4 @@
-use super::{Focus, Ui};
+use super::{Focus, Panel, Ui};
 use crate::tui::screen::render_screen;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
@@ -60,14 +60,14 @@ impl Ui {
             self.draw_tool(f, rows[1]);
         } else {
             let body = rows[1];
-            // Like process-compose, short lists leave their unused height to the logs.
+            // Like process-compose, short lists leave their unused height to the lower pane.
             let cap = (u32::from(body.height) * [50, 35, 20, 0][self.zoom as usize] / 100) as u16;
             let table_height = if self.zoom == 3 {
                 0
             } else if body.height < 8 {
                 body.height / 2
             } else {
-                (self.services().len().saturating_add(3).min(u16::MAX as usize) as u16)
+                (self.visible_count().saturating_add(3).min(u16::MAX as usize) as u16)
                     .min(cap.max(4))
                     .min(body.height.saturating_sub(3))
             };
@@ -75,7 +75,7 @@ impl Ui {
             if table_height > 0 {
                 self.draw_services(f, panes[0]);
             }
-            self.draw_logs(f, panes[1]);
+            self.draw_panel(f, panes[1]);
         }
         // footer: notices or help line
         let foot = match self.notices.back() {
@@ -83,11 +83,12 @@ impl Ui {
             _ => match self.focus {
                 Focus::Tool => " Ctrl-A Esc: back to dw │ Ctrl-A Ctrl-A: send Ctrl-A │ keys go to the tool".into(),
                 Focus::Detail | Focus::Operations | Focus::Help => " ↑↓/PgUp/PgDn scroll │ Home/End │ Enter/Esc close │ d detail │ o operations".into(),
-                _ if area.width < 80 => " ↑↓ select │ d detail │ o ops │ ? help │ q quit".into(),
-                _ if area.width < 120 => " ↑↓ select │ Enter detail │ o ops │ r restart │ Tab source │ ? help │ q quit".into(),
-                _ => {
-                    " ↑↓ select │ Enter/d detail │ o ops │ s/x/r/L control │ space mark │ Tab source │ f follow │ / filter │ +/- logs │ ? help │ q quit".into()
-                }
+                _ if area.width < 52 => " ↑↓ select │ v view │ ? help │ q quit".into(),
+                _ if self.panel == Panel::Detail && area.width < 92 => " ↑↓ select │ ← logs │ PgUp/PgDn scroll │ ? help │ q quit".into(),
+                _ if self.panel == Panel::Detail => " ↑↓ select │ ← logs │ PgUp/PgDn scroll │ Home/End │ Enter popup │ +/- zoom │ ? help │ q quit".into(),
+                _ if area.width < 80 => " ↑↓ select │ → detail │ Tab source │ ? help │ q quit".into(),
+                _ if area.width < 120 => " ↑↓ select │ → detail │ Tab source │ o ops │ r restart │ ? help │ q quit".into(),
+                _ => " ↑↓ select │ v view │ Enter popup │ o ops │ s/x/r/L control │ Tab source │ f follow │ / filter │ +/- zoom │ ? help │ q quit".into(),
             },
         };
         f.render_widget(Paragraph::new(foot).style(Style::default().fg(Color::White).bg(Color::DarkGray)), rows[2]);
@@ -219,41 +220,6 @@ impl Ui {
         } else {
             plan["impact"].as_str().unwrap_or("only the displayed targets are changed").into()
         }
-    }
-
-    fn draw_logs(&self, f: &mut Frame, area: Rect) {
-        let h = area.height.saturating_sub(2) as usize;
-        // the filter applies to what is displayed; the retained history is untouched
-        let matched: Vec<&Line<'static>> = match &self.filter {
-            Some(f) if !f.is_empty() => {
-                let needle = f.to_lowercase();
-                self.log_lines
-                    .iter()
-                    .filter(|l| {
-                        let text: String = l.spans.iter().map(|s| s.content.as_ref()).collect::<String>().to_lowercase();
-                        text.contains(&needle)
-                    })
-                    .collect()
-            }
-            _ => self.log_lines.iter().collect(),
-        };
-        let n = matched.len();
-        let end = n.saturating_sub(self.log_scroll.min(n));
-        let start = end.saturating_sub(h);
-        let lines: Vec<Line> = matched[start..end].iter().map(|l| (*l).clone()).collect();
-        let title = format!(
-            " log: {} {}{}{}{} ",
-            self.current_source(),
-            if self.log_paused { "[paused]" } else { "[follow]" },
-            if self.log_wrap { " [wrap]" } else { "" },
-            self.filter.as_ref().map(|f| format!(" [filter: {f} — {n} line(s)]")).unwrap_or_default(),
-            if self.zoom > 0 { format!(" [zoom {}]", self.zoom) } else { String::new() }
-        );
-        let mut p = Paragraph::new(lines).block(Block::default().borders(Borders::ALL).title(title));
-        if self.log_wrap {
-            p = p.wrap(Wrap { trim: false });
-        }
-        f.render_widget(p, area);
     }
 
     fn draw_tool(&self, f: &mut Frame, area: Rect) {

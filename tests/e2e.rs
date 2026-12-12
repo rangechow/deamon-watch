@@ -2366,8 +2366,7 @@ services:
 fn runtime_targets_run_once_per_target_and_report_independently() {
     let e = Env::new();
     let log = e.work.path().join("targets.log");
-    // A74: three targets, two of which succeed; the second one fails, so the third must be
-    // recorded as skipped rather than silently disappearing.
+    // A74: each selected target must see its own ID, in the requested order.
     let cfg = e.write(
         "c.yaml",
         &format!(
@@ -2390,7 +2389,12 @@ actions:
     );
     let (code, out, err) = e.dw(&["start", "-f", cfg.to_str().unwrap()]);
     assert_eq!(code, 0, "{out}{err}");
-    e.wait_for("services alive", |e| e.svc("ok1")["observed_liveness"] == "alive");
+    // A live first instance can still be owned by the shared initial-start operation.
+    e.wait_for("all three startup claims released", |e| {
+        let status = e.json(&["status"]);
+        let services = status["items"].as_array().unwrap();
+        services.len() == 3 && services.iter().all(|s| s["observed_liveness"] == "alive" && s["operation"].is_null())
+    });
 
     // Every target runs once, in the order the caller passed, and sees its own id.
     let (code, out, err) = e.dw(&["task", "run", "touch", "-s", "ok1,bad,ok2", "--yes", "--wait", "--wait-timeout", "20s"]);

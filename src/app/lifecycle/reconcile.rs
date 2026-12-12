@@ -162,6 +162,7 @@ pub(super) async fn reconcile(m: &M, opts: &BootOpts, cand: &crate::config::Froz
         for sid in retire {
             if let Some(mut r) = c.state.services.remove(&sid) {
                 r.included = false;
+                r.runtime_args.clear();
                 let uid = r.uid.clone();
                 c.state.retired_services.push(r);
                 for s in c.state.suppressions.iter_mut() {

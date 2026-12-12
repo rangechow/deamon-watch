@@ -360,6 +360,23 @@ fn real_tui_table_metrics_popups_and_restart_results_keep_logs_visible() {
         rows[table].contains("PID") && rows[table].contains("CPU%") && rows[table].contains("MEM"),
         "{screen}"
     );
+    // Unlike the popup, the lower detail view leaves the service list interactive.
+    tui.send(b"\x1b[C");
+    tui.wait("detail: a");
+    tui.wait_absent("log: svc:a");
+    tui.send(b"j");
+    tui.wait("detail: b");
+    let screen = tui.text();
+    assert!(
+        screen.contains("NAME") && screen.contains("liveness alive") && screen.contains("selected: b"),
+        "{screen}"
+    );
+    tui.send(b"v");
+    tui.wait("log: svc:b");
+    tui.send(b"kv");
+    tui.wait("detail: a");
+    tui.send(b"\x1b[D");
+    tui.wait("log: svc:a");
     tui.send(b"d");
     tui.wait("detail: a");
     tui.wait("liveness alive");

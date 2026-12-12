@@ -22,7 +22,7 @@ pub async fn begin_signal_exit(m: &M) -> Admission {
         // A reload can win after the wait above, including one that finishes before
         // admission locks the core. Retry with its current config instead of consuming
         // the signal and leaving the manager running.
-        if let Ok(admission) = try_begin_exit(m, vec![], false, None, None).await {
+        if let Ok(admission) = try_begin_exit(m, vec![], false, None, None, None).await {
             return admission;
         }
         m.hooks().point("signal_exit_retry").await;

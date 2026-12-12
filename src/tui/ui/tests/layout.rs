@@ -183,3 +183,155 @@ fn narrow_and_tiny_terminals_can_render_both_empty_and_populated_views() {
     u.on_key(key(KeyCode::Enter), &tx);
     assert!(render(&mut u).contains("no service selected"));
 }
+
+#[test]
+fn lower_panel_switches_without_stealing_selection_or_losing_logs() {
+    let (mut u, tx, mut rx) = ui();
+    populated(&mut u);
+    u.filter = Some("business".into());
+    u.log_wrap = true;
+    u.log_paused = true;
+    u.marked.insert("b".into());
+    let log = render(&mut u);
+    assert!(log.contains("← Logs") && log.contains("Detail →") && log.contains("business-log-message"));
+    u.on_key(key(KeyCode::Right), &tx);
+    let detail = render(&mut u);
+    assert_eq!(u.focus, Focus::List);
+    assert!(detail.contains("NAME") && detail.contains("detail: b") && detail.contains("pid 4242"));
+    assert!(!detail.contains("business-log-message"));
+    u.apply(
+        Msg::Log {
+            generation: u.log_generation,
+            frame: json!({"type":"record","record":{"text":"business-log-arrived-during-detail"}}),
+        },
+        &tx,
+    );
+    for ch in ['f', 'w', 'C'] {
+        u.on_key(key(KeyCode::Char(ch)), &tx);
+    }
+    assert_eq!(u.log_scroll, 1);
+    assert!(u.log_wrap && u.log_paused);
+    u.on_key(key(KeyCode::Left), &tx);
+    assert!(render(&mut u).contains("business-log-message"));
+    u.on_key(key(KeyCode::Char('f')), &tx);
+    assert!(render(&mut u).contains("business-log-arrived-during-detail"));
+    u.on_key(key(KeyCode::Char('v')), &tx);
+    u.on_key(key(KeyCode::Down), &tx);
+    let detail = render(&mut u);
+    assert!(detail.contains("detail: a") && detail.contains("pid 4243"), "{detail}");
+    assert_eq!(u.targets(), ["b"]);
+    u.on_key(key(KeyCode::Char('o')), &tx);
+    u.on_key(key(KeyCode::Esc), &tx);
+    assert_eq!(u.panel, Panel::Detail);
+    u.on_key(key(KeyCode::Char('v')), &tx);
+    assert!(render(&mut u).contains("log: svc:a:actions"));
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn detail_scroll_is_independent_clamped_and_reset_on_navigation() {
+    let (mut u, tx, _) = ui();
+    u.snap["items"][0]["blockers"] = json!((0..36).map(|i| format!("reason-{i:02}")).collect::<Vec<_>>());
+    u.log_scroll = 4;
+    u.on_key(key(KeyCode::Right), &tx);
+    frame(&mut u, 48, 14);
+    u.on_key(key(KeyCode::PageDown), &tx);
+    assert!(u.detail_scroll > 0 && !u.log_paused);
+    u.on_key(key(KeyCode::End), &tx);
+    assert!(lines(&frame(&mut u, 48, 14)).iter().any(|row| row.contains("reason-35")));
+    u.on_key(key(KeyCode::Home), &tx);
+    assert_eq!(u.detail_scroll, 0);
+    u.on_key(key(KeyCode::End), &tx);
+    for _ in 0..3 {
+        u.on_key(key(KeyCode::Char('+')), &tx);
+    }
+    let rows = lines(&frame(&mut u, 80, 24));
+    assert!(rows[2].contains("detail: b") && !rows.iter().any(|r| r.contains("NAME")));
+    u.on_key(key(KeyCode::Esc), &tx);
+    assert_eq!(u.panel, Panel::Detail);
+    assert_eq!(u.zoom, 0);
+    u.on_key(key(KeyCode::Down), &tx);
+    assert_eq!(u.detail_scroll, 0);
+    assert_eq!(u.log_scroll, 4);
+    u.apply(Msg::Snapshot(state(&[])), &tx);
+    assert!(render(&mut u).contains("no service selected"));
+    for (w, h) in [(1, 1), (8, 4), (30, 10)] {
+        frame(&mut u, w, h);
+    }
+}
+
+#[test]
+fn priority_sort_follows_liveness_not_intent_and_keeps_batch_order() {
+    let (mut u, tx, _) = ui();
+    let mut snapshot = state(&["offline", "agent", "web", "api", "offline-agent"]);
+    for i in [0, 4] {
+        snapshot["items"][i]["observed_liveness"] = json!("absent");
+        snapshot["items"][i]["desired_state"] = json!("running");
+        snapshot["items"][i]["instance"] = json!({"pid": 101});
+    }
+    for i in [1, 4] {
+        snapshot["items"][i]["sidecar"] = json!(true);
+    }
+    u.selected = None;
+    u.selection_initialized = false;
+    u.apply(Msg::Snapshot(snapshot.clone()), &tx);
+    let ids = |u: &Ui| u.services().iter().map(|s| s["service_id"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
+    assert_eq!(ids(&u), ["web", "api", "agent", "offline", "offline-agent"]);
+    assert_eq!(u.selected.as_deref(), Some("web"));
+    u.marked.extend(["agent".into(), "web".into(), "offline".into()]);
+    for _ in 0..2 {
+        u.on_key(key(KeyCode::Char('S')), &tx);
+        assert_eq!(ids(&u), ["api", "web", "agent", "offline", "offline-agent"]);
+        assert_eq!(u.targets(), ["offline", "agent", "web"]);
+    }
+    u.on_key(key(KeyCode::Right), &tx);
+    snapshot["items"][2]["observed_liveness"] = json!("absent");
+    u.apply(Msg::Snapshot(snapshot), &tx);
+    let rows = lines(&frame(&mut u, 132, 36));
+    assert_eq!(u.table_state.selected(), Some(4));
+    assert!(rows.iter().any(|r| r.contains("▶") && r.contains("web") && r.contains("absent")));
+    assert!(rows.iter().any(|r| r.contains("detail: web")));
+    assert_eq!(u.targets(), ["offline", "agent", "web"]);
+    u.service_query = "sidecar".into();
+    assert_eq!(ids(&u), ["agent", "offline-agent"]);
+}
+
+#[test]
+fn table_colors_keep_muted_rows_legible_and_alerts_distinct() {
+    use ratatui::style::Color;
+    let (mut u, tx, _) = ui();
+    let mut s = state(&["worker", "agent", "waiting", "unseen", "broken", "uncertain"]);
+    s["items"][0]["hang"] = json!({"confirmed_hung":true});
+    s["items"][0]["recovery"] = json!({"state":"exhausted"});
+    s["items"][1]["sidecar"] = json!(true);
+    for (i, live) in [(2, "absent"), (3, "not_observed"), (4, "zombie"), (5, "unknown")] {
+        s["items"][i]["observed_liveness"] = json!(live);
+        s["items"][i]["desired_state"] = json!("running");
+        s["items"][i]["recovery"] = json!({"state":"allowed"});
+    }
+    u.selected = Some("worker".into());
+    u.apply(Msg::Snapshot(s), &tx);
+    let buffer = frame(&mut u, 132, 36);
+    let rows = lines(&buffer);
+    let cell = |name: &str, word: &str| {
+        let y = rows.iter().position(|r| r.contains(name) && r.contains(word)).unwrap();
+        let x = rows[y][..rows[y].find(word).unwrap()].chars().count();
+        &buffer[(x as u16, y as u16)]
+    };
+    assert_eq!(cell("worker", "alive").fg, Color::LightGreen);
+    assert_eq!(cell("worker", "HUNG").fg, Color::LightRed);
+    assert_eq!(cell("worker", "exhausted").fg, Color::LightRed);
+    assert_eq!(cell("agent", "◆").fg, Color::LightCyan);
+    for word in ["waiting", "absent", "running", "allowed"] {
+        assert_eq!(cell("waiting", word).fg, Color::DarkGray);
+    }
+    assert_eq!(cell("unseen", "unseen").fg, Color::DarkGray);
+    assert_eq!(cell("broken", "zombie").fg, Color::LightRed);
+    assert_eq!(cell("uncertain", "unknown").fg, Color::Yellow);
+    u.selected = Some("waiting".into());
+    let selected = frame(&mut u, 132, 36);
+    let row = lines(&selected).iter().position(|line| line.contains("▶") && line.contains("waiting")).unwrap();
+    let x = rows[row][..rows[row].find("waiting").unwrap()].chars().count();
+    assert_eq!(selected[(x as u16, row as u16)].fg, Color::Gray);
+    assert_ne!(selected[(x as u16, row as u16)].bg, Color::Gray);
+}

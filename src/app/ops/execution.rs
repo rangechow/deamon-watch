@@ -183,6 +183,7 @@ pub async fn run_op(m: M, op_id: String) {
                     for t in &targets {
                         if let Some(mut r) = c.state.services.remove(t) {
                             r.included = false;
+                            r.runtime_args.clear();
                             let uid = r.uid.clone();
                             c.state.retired_services.push(r);
                             for s in c.state.suppressions.iter_mut() {

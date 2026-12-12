@@ -1,6 +1,7 @@
 //! Local file store: project.json marker, state.json snapshots (single writer, temp file +
 //! fsync + rename + dir fsync), bounded backups, content-addressed configs, receipts.
 
+mod launch_args;
 mod maintenance;
 pub mod model;
 mod snapshot;

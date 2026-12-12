@@ -316,11 +316,10 @@ async fn exec_target(m: &M, op: &Operation, sid: &str, dir: Dir) -> TargetResult
     if dir == Dir::Reverse {
         return svc::stop_service(m, &op.id, sid).await;
     }
-    let kind = match dir {
-        Dir::Forward => ActionKind::Start,
-        Dir::Reverse => ActionKind::Stop,
-    };
-    let cmd = m.cfg().services[sid].action_command(kind).cloned();
+    if let Some(result) = super::runtime_args::running_noop(&m.lock(), op, sid) {
+        return result;
+    }
+    let cmd = m.cfg().services[sid].action_command(ActionKind::Start).cloned();
     let uid = svc::uid_of(m, sid);
     let before = run_before(m, &op.id, sid, cmd.as_ref(), dir == Dir::Reverse).await;
     let before_ok = before.is_ok();

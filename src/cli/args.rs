@@ -214,6 +214,30 @@ pub struct TargetArgs {
     pub yes: bool,
 }
 
+#[derive(Args, Debug)]
+pub struct LaunchArgs {
+    /// Restore the configured command without saved runtime arguments
+    #[arg(long, conflicts_with = "runtime_args")]
+    pub reset_args: bool,
+    /// Replace saved arguments with these literal arguments (after --)
+    #[arg(last = true, num_args = 1.., value_name = "ARG")]
+    pub runtime_args: Vec<String>,
+}
+
+impl LaunchArgs {
+    pub(super) fn values(&self) -> Option<&[String]> {
+        (self.reset_args || !self.runtime_args.is_empty()).then_some(self.runtime_args.as_slice())
+    }
+}
+
+#[derive(Args, Debug)]
+pub struct LaunchTarget {
+    #[command(flatten)]
+    pub target: TargetArgs,
+    #[command(flatten)]
+    pub args: LaunchArgs,
+}
+
 #[derive(Subcommand, Debug)]
 pub enum ServiceCmd {
     List {
@@ -222,7 +246,7 @@ pub enum ServiceCmd {
         #[command(flatten)]
         c: Common,
     },
-    Start(TargetArgs),
+    Start(LaunchTarget),
     Stop {
         #[command(flatten)]
         target: TargetArgs,
@@ -230,7 +254,7 @@ pub enum ServiceCmd {
         #[arg(long)]
         until_recovery: bool,
     },
-    Restart(TargetArgs),
+    Restart(LaunchTarget),
     Reload(TargetArgs),
     /// Include services into management (first inclusion starts enabled services)
     Include(TargetArgs),
@@ -239,6 +263,8 @@ pub enum ServiceCmd {
     /// Show impact plan without changing anything
     Plan {
         action: String,
+        #[command(flatten)]
+        args: LaunchArgs,
         #[arg(long)]
         until_recovery: bool,
         #[arg(long, short = 's', value_delimiter = ',', required = true)]

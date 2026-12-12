@@ -59,6 +59,7 @@ fn server_context_restores_selection_and_keeps_identity_through_reordering() {
     u.selected = Some("a".into());
     u.marked.insert("b".into());
     u.log_source_idx = 2;
+    u.panel = Panel::Detail;
     let mut s = session();
     s["context"] = u.context();
     let mut resumed = Ui::new(None, false, s);
@@ -66,6 +67,7 @@ fn server_context_restores_selection_and_keeps_identity_through_reordering() {
     resumed.apply(Msg::Snapshot(state(&["b", "a"])), &tx);
     assert_eq!(resumed.selected.as_deref(), Some("a"));
     assert_eq!(resumed.log_source_idx, 2);
+    assert_eq!(resumed.panel, Panel::Detail);
     resumed.apply(Msg::Snapshot(state(&["a", "b"])), &tx);
     assert_eq!(resumed.selected.as_deref(), Some("a"));
     resumed.apply(Msg::Snapshot(state(&["b"])), &tx);
@@ -141,7 +143,7 @@ fn confirmation_uses_expanded_preview_targets_even_after_selection_changes() {
 fn all_filter_uses_every_service_unless_an_explicit_all_group_exists() {
     let (mut u, _, _) = ui();
     u.service_query = "@all".into();
-    assert_eq!(u.services(), u.all_services());
+    assert!(u.services().into_iter().eq(u.all_services()));
     u.snap["groups"]["all"] = json!({"members": ["a"]});
     assert_eq!(u.services().iter().map(|s| s["service_id"].as_str().unwrap()).collect::<Vec<_>>(), ["a"]);
     u.snap["groups"]["all"] = json!({"members": []});

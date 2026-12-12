@@ -10,7 +10,15 @@ use crate::protocol::script::{ActionResult, ScriptAction, WireInstance};
 use crate::store::model::*;
 use crate::util::now_ms;
 
-async fn confirm_daemon(m: &M, sid: &str, d: &DaemonConfig, op_id: &str, want_alive: bool, not_instance: Option<&str>) -> Inspected {
+async fn confirm_daemon(
+    m: &M,
+    sid: &str,
+    d: &DaemonConfig,
+    op_id: &str,
+    want_alive: bool,
+    not_instance: Option<&str>,
+    launched_args: Option<&str>,
+) -> Inspected {
     let deadline = tokio::time::Instant::now() + d.confirm_timeout.dur();
     loop {
         let ins = inspect_daemon(m, sid, d, Some(op_id)).await;
@@ -20,7 +28,8 @@ async fn confirm_daemon(m: &M, sid: &str, d: &DaemonConfig, op_id: &str, want_al
             ins.live == Live::Absent
         };
         if done || tokio::time::Instant::now() >= deadline {
-            record_inspection(m, sid, &ins, Some(op_id)).await;
+            let digest = launched_args.filter(|_| done && want_alive);
+            super::inspection::record_with_launch(m, sid, &ins, Some(op_id), digest).await;
             return ins;
         }
         tokio::time::sleep(d.confirm_interval.dur()).await;
@@ -64,6 +73,9 @@ pub(super) async fn start_daemon(m: &M, op_id: &str, s: &ServiceConfig, mut it: 
     record_inspection(m, sid, &ins, Some(op_id)).await;
     match ins.live {
         Live::Alive => {
+            if !super::service::accepts_existing(&m.lock(), op_id, sid) {
+                return fail(it, "existing daemon has different or unverified runtime arguments; use service restart");
+            }
             it.outcome = Some(Outcome::Success);
             it.action_result = Some("noop".into());
             it.observed = Some("alive".into());
@@ -80,7 +92,8 @@ pub(super) async fn start_daemon(m: &M, op_id: &str, s: &ServiceConfig, mut it: 
         build_request(m, &c, sid, ScriptAction::Start, Some(op_id), None, None, timeout, command.response)
     };
     let req_opt = command.response.is_structured().then_some(&req);
-    let g = run_gated(m, op_id, Some(sid), "start", command, req_opt, Some(fence), timeout, false).await;
+    let (launch, digest) = super::service::launch_command(m, op_id, sid, command);
+    let g = run_gated(m, op_id, Some(sid), "start", &launch, req_opt, Some(fence), timeout, false).await;
     if !g.released {
         it.outcome = Some(Outcome::Cancelled);
         it.action_result = Some("not_executed".into());
@@ -94,7 +107,7 @@ pub(super) async fn start_daemon(m: &M, op_id: &str, s: &ServiceConfig, mut it: 
     } else {
         "incomplete".into()
     });
-    let after = confirm_daemon(m, sid, d, op_id, true, None).await;
+    let after = confirm_daemon(m, sid, d, op_id, true, None, ok.then_some(digest.as_str())).await;
     it.observed = Some(after.live.as_str().into());
     match (ok, after.live) {
         (true, Live::Alive) => {
@@ -200,7 +213,7 @@ pub(super) async fn stop_daemon(m: &M, op_id: &str, s: &ServiceConfig, mut it: T
     let cleaned = g.res.as_ref().map(|r| r.cleaned).unwrap_or(true);
     let indeterminate = g.res.as_ref().map(|r| r.timed_out || r.cancelled).unwrap_or(false) || desc.starts_with("Unknown");
     it.action_result = Some(if ok { "success".into() } else { desc.clone() });
-    let after = confirm_daemon(m, sid, d, op_id, false, None).await;
+    let after = confirm_daemon(m, sid, d, op_id, false, None, None).await;
     it.observed = Some(after.live.as_str().into());
     it.cleanup = Some(if cleaned { "confirmed".into() } else { "incomplete".into() });
     if after.live == Live::Absent {
@@ -261,7 +274,7 @@ pub(super) async fn stop_daemon(m: &M, op_id: &str, s: &ServiceConfig, mut it: T
         }
         .into(),
     );
-    let after2 = confirm_daemon(m, sid, d, op_id, false, None).await;
+    let after2 = confirm_daemon(m, sid, d, op_id, false, None, None).await;
     it.observed = Some(after2.live.as_str().into());
     if fok && after2.live == Live::Absent {
         it.outcome = Some(Outcome::Success);
@@ -303,12 +316,18 @@ pub async fn daemon_simple_action(m: &M, op_id: &str, sid: &str, action: ScriptA
         build_request(m, &c, sid, action, Some(op_id), None, old.clone(), timeout, spec.response)
     };
     let req_opt = spec.response.is_structured().then_some(&req);
+    let (spec, digest) = if action == ScriptAction::Restart {
+        let (launch, digest) = super::service::launch_command(m, op_id, sid, &spec);
+        (launch, Some(digest))
+    } else {
+        (spec, None)
+    };
     let g = run_gated(m, op_id, Some(sid), action.as_str(), &spec, req_opt, Some(fence), timeout, false).await;
     let (ok, desc) = script_outcome(&g, &spec, req_opt);
     it.action_result = Some(if ok { "success".into() } else { desc.clone() });
     let old_id = old.as_ref().map(|o| o.instance_id.clone());
     let after = match action {
-        ScriptAction::Restart => confirm_daemon(m, sid, &d, op_id, true, old_id.as_deref()).await,
+        ScriptAction::Restart => confirm_daemon(m, sid, &d, op_id, true, old_id.as_deref(), digest.as_deref().filter(|_| ok)).await,
         _ => {
             let a = inspect_daemon(m, sid, &d, Some(op_id)).await;
             record_inspection(m, sid, &a, Some(op_id)).await;

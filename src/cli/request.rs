@@ -26,6 +26,20 @@ pub(super) async fn simple_get(c: &Common, path: &str, text: impl FnOnce(&Value)
     }
 }
 
+#[derive(Default)]
+pub(super) struct SubmitOptions<'a> {
+    pub timeout_ms: Option<u64>,
+    pub runtime_args: Option<&'a [String]>,
+}
+
+pub(super) fn plan_body(action: &str, services: &[String], args: Option<&[String]>) -> Value {
+    let mut body = json!({"action": action, "targets": services});
+    if let Some(args) = args {
+        body["runtime_args"] = json!(args);
+    }
+    body
+}
+
 pub(super) async fn submit_op(
     action: &str,
     services: &[String],
@@ -35,10 +49,10 @@ pub(super) async fn submit_op(
     wait_timeout: &str,
     yes: bool,
 ) -> i32 {
-    submit_op_timeout(action, services, params, c, wait, wait_timeout, yes, None).await
+    submit_op_options(action, services, params, c, wait, wait_timeout, yes, SubmitOptions::default()).await
 }
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn submit_op_timeout(
+pub(super) async fn submit_op_options(
     action: &str,
     services: &[String],
     params: std::collections::BTreeMap<String, String>,
@@ -46,7 +60,7 @@ pub(super) async fn submit_op_timeout(
     wait: bool,
     wait_timeout: &str,
     yes: bool,
-    timeout_ms: Option<u64>,
+    options: SubmitOptions<'_>,
 ) -> i32 {
     let out = Out::new(c);
     let cl = match connect(c, true).await {
@@ -55,7 +69,8 @@ pub(super) async fn submit_op_timeout(
     };
     // Impact preview: the server decides whether confirmation is required and enforces it
     // via confirmed_plan_id; --yes only skips the interactive prompt, never the check.
-    let plan = match cl.post("/v1/plans", &json!({"action": action, "targets": services})).await {
+    let mut body = plan_body(action, services, options.runtime_args);
+    let plan = match cl.post("/v1/plans", &body).await {
         Ok((_, p)) => p["plan"].clone(),
         Err(e) => return out.fail(&e),
     };
@@ -64,7 +79,13 @@ pub(super) async fn submit_op_timeout(
         Err(code) => return code,
     };
     let rid = cl.new_request_id();
-    let body = json!({"request_id": rid, "project_id": cl.hello["project_id"], "manager_run_id": cl.run_id(), "expected_config_revision": cl.hello["config_revision"], "action": action, "targets": services, "params": params, "timeout_ms": timeout_ms, "confirmed_plan_id": plan_id});
+    body["request_id"] = json!(rid);
+    body["project_id"] = cl.hello["project_id"].clone();
+    body["manager_run_id"] = json!(cl.run_id());
+    body["expected_config_revision"] = cl.hello["config_revision"].clone();
+    body["params"] = json!(params);
+    body["timeout_ms"] = json!(options.timeout_ms);
+    body["confirmed_plan_id"] = json!(plan_id);
     let v = match cl.post("/v1/operations", &body).await {
         Ok((_, v)) => v,
         Err(ClientError::Connect(e)) => {

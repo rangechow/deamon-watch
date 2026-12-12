@@ -5,7 +5,7 @@ use super::logs::cmd_logs;
 use super::manager::{cmd_apply, cmd_shutdown};
 use super::reload::cmd_reload;
 use super::render::{Out, render_op_env, render_services};
-use super::request::{connect, simple_get, submit_op, wait_op};
+use super::request::{SubmitOptions, connect, plan_body, simple_get, submit_op, submit_op_options, wait_op};
 use super::sessions::cmd_session;
 use super::tools::cmd_tool;
 use crate::client::Client;
@@ -43,7 +43,12 @@ pub(super) async fn dispatch(cmd: Cmd) -> i32 {
             services,
             c,
             until_recovery,
+            args,
         }) => {
+            if args.values().is_some() && !matches!(action.as_str(), "start" | "restart") {
+                eprintln!("dw: --reset-args and trailing arguments require start or restart");
+                return 2;
+            }
             let action = if until_recovery {
                 if action != "stop" {
                     eprintln!("dw: --until-recovery requires stop");
@@ -55,7 +60,7 @@ pub(super) async fn dispatch(cmd: Cmd) -> i32 {
             };
             let out = Out::new(&c);
             match connect(&c, false).await {
-                Ok(cl) => match cl.post("/v1/plans", &json!({"action": action, "targets": services})).await {
+                Ok(cl) => match cl.post("/v1/plans", &plan_body(&action, &services, args.values())).await {
                     Ok((_, v)) => {
                         out.print(&v["plan"], |p| serde_json::to_string_pretty(p).unwrap());
                         0
@@ -66,16 +71,20 @@ pub(super) async fn dispatch(cmd: Cmd) -> i32 {
             }
         }
         Cmd::Service(sc) => {
-            let (action, t) = match sc {
-                ServiceCmd::Start(t) => ("start", t),
-                ServiceCmd::Stop { target, until_recovery } => (if until_recovery { "stop_until_recovery" } else { "stop" }, target),
-                ServiceCmd::Restart(t) => ("restart", t),
-                ServiceCmd::Reload(t) => ("reload", t),
-                ServiceCmd::Include(t) => ("include", t),
-                ServiceCmd::Exclude(t) => ("exclude", t),
+            let (action, t, args) = match sc {
+                ServiceCmd::Start(t) => ("start", t.target, Some(t.args)),
+                ServiceCmd::Stop { target, until_recovery } => (if until_recovery { "stop_until_recovery" } else { "stop" }, target, None),
+                ServiceCmd::Restart(t) => ("restart", t.target, Some(t.args)),
+                ServiceCmd::Reload(t) => ("reload", t, None),
+                ServiceCmd::Include(t) => ("include", t, None),
+                ServiceCmd::Exclude(t) => ("exclude", t, None),
                 _ => unreachable!(),
             };
-            submit_op(action, &t.services, Default::default(), &t.c, t.wait, &t.wait_timeout, t.yes).await
+            let options = SubmitOptions {
+                runtime_args: args.as_ref().and_then(|a| a.values()),
+                ..Default::default()
+            };
+            submit_op_options(action, &t.services, Default::default(), &t.c, t.wait, &t.wait_timeout, t.yes, options).await
         }
         Cmd::Task(TaskCmd::Run {
             name,
@@ -214,7 +223,7 @@ pub(super) async fn dispatch(cmd: Cmd) -> i32 {
             drain: true,
             timeout,
         }) => {
-            super::request::submit_op_timeout(
+            submit_op_options(
                 "recovery_reset",
                 &t.services,
                 Default::default(),
@@ -222,7 +231,10 @@ pub(super) async fn dispatch(cmd: Cmd) -> i32 {
                 t.wait,
                 &t.wait_timeout,
                 t.yes,
-                Some(dur(&timeout).as_millis() as u64),
+                SubmitOptions {
+                    timeout_ms: Some(dur(&timeout).as_millis() as u64),
+                    ..Default::default()
+                },
             )
             .await
         }
