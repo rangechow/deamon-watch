@@ -5,9 +5,9 @@ use crate::tui::screen::key_bytes;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 impl Ui {
-    pub(super) fn on_key(&mut self, k: KeyEvent, cmd: &tokio::sync::mpsc::UnboundedSender<Cmd>) -> Option<i32> {
+    pub(super) fn on_key(&mut self, k: KeyEvent, cmd: &tokio::sync::mpsc::Sender<Cmd>) -> Option<i32> {
         match self.focus {
-            Focus::Help | Focus::Detail | Focus::Operations => {
+            Focus::Help | Focus::About | Focus::Detail | Focus::Operations => {
                 self.popup_key(k);
                 None
             }
@@ -69,12 +69,15 @@ impl Ui {
                     if a == "end-session" {
                         return Some(10);
                     }
-                    let _ = cmd.send(Cmd::Submit {
-                        action: a,
-                        targets: t,
-                        params,
-                        plan_id: p["plan_id"].as_str().map(String::from),
-                    });
+                    self.post(
+                        cmd,
+                        Cmd::Submit {
+                            action: a,
+                            targets: t,
+                            params,
+                            plan_id: p["plan_id"].as_str().map(String::from),
+                        },
+                    );
                 } else {
                     self.confirm = None;
                     self.notice("cancelled".into());
@@ -88,7 +91,10 @@ impl Ui {
                 if self.ctrl_a {
                     self.ctrl_a = false;
                     if k.code == KeyCode::Esc {
-                        let _ = cmd.send(Cmd::Detach);
+                        if !self.post(cmd, Cmd::Detach) {
+                            return None;
+                        }
+                        self.next_terminal_generation();
                         self.focus = Focus::List;
                         self.term = None;
                         return None;
@@ -104,12 +110,16 @@ impl Ui {
                     self.notice("read-only view: no input lease".into());
                     return None;
                 }
-                if let Some(bytes) = key_bytes(&k) {
+                if let Some(bytes) = key_bytes(&k)
+                    && self.post(
+                        cmd,
+                        Cmd::TermSend(TermClientFrame::Input {
+                            seq: self.input_seq + 1,
+                            data_b64: crate::terminal::encode_b64(&bytes),
+                        }),
+                    )
+                {
                     self.input_seq += 1;
-                    let _ = cmd.send(Cmd::TermSend(TermClientFrame::Input {
-                        seq: self.input_seq,
-                        data_b64: crate::terminal::encode_b64(&bytes),
-                    }));
                 }
                 None
             }
@@ -120,6 +130,16 @@ impl Ui {
                     KeyCode::Char('q') => return Some(0),
                     KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => return Some(0),
                     KeyCode::Char('?') | KeyCode::F(1) => self.open_popup(Focus::Help),
+                    KeyCode::Char('A') => self.open_popup(Focus::About),
+                    KeyCode::Char('+') | KeyCode::Char('=') => self.zoom = (self.zoom + 1).min(3),
+                    KeyCode::Char('-') => {
+                        self.zoom = self.zoom.saturating_sub(1);
+                        if self.zoom == 0 && self.browser.is_none() {
+                            self.filter_input.clear();
+                        }
+                    }
+                    code if self.browser.is_some() => self.browser_key(code, cmd),
+                    KeyCode::Char('c') => self.open_browser(cmd),
                     KeyCode::Enter | KeyCode::Char('d') => self.open_popup(Focus::Detail),
                     KeyCode::Left => self.panel = Panel::Logs,
                     KeyCode::Right => self.panel = Panel::Detail,
@@ -175,13 +195,6 @@ impl Ui {
                         self.filter_input = self.filter.clone().unwrap_or_default();
                         self.focus = Focus::Filter;
                     }
-                    KeyCode::Char('+') | KeyCode::Char('=') => self.zoom = (self.zoom + 1).min(3),
-                    KeyCode::Char('-') => {
-                        self.zoom = self.zoom.saturating_sub(1);
-                        if self.zoom == 0 {
-                            self.filter_input.clear();
-                        }
-                    }
                     KeyCode::Esc if self.panel == Panel::Detail => {
                         if self.zoom > 0 {
                             self.zoom = 0;
@@ -219,10 +232,13 @@ impl Ui {
                                 'P' => "resume",
                                 _ => "reset",
                             };
-                            let _ = cmd.send(Cmd::Recovery {
-                                verb: verb.into(),
-                                targets: self.targets(),
-                            });
+                            self.post(
+                                cmd,
+                                Cmd::Recovery {
+                                    verb: verb.into(),
+                                    targets: self.targets(),
+                                },
+                            );
                         }
                     }
                     KeyCode::Char('X') => {
@@ -242,7 +258,7 @@ impl Ui {
                             return None;
                         }
                         if let Some(op) = self.selected_svc().and_then(|s| s["operation"]["operation_id"].as_str().map(String::from)) {
-                            let _ = cmd.send(Cmd::Cancel { op });
+                            self.post(cmd, Cmd::Cancel { op });
                         }
                     }
                     KeyCode::Char('g') => self.focus = Focus::ServiceFilter,

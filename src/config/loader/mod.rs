@@ -3,6 +3,7 @@
 mod action_template;
 mod checks;
 mod command;
+mod configs;
 mod daemon;
 mod defaults;
 mod diagnostics;
@@ -32,6 +33,9 @@ mod tests;
 
 #[cfg(test)]
 mod logs_tests;
+
+#[cfg(test)]
+mod configs_tests;
 
 #[cfg(test)]
 mod log_defaults_tests;

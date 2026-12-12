@@ -140,7 +140,7 @@ dw --root "$HOME/.dw-heartbeat" run -f dw.yaml
 | 要配置什么 | 写法与解析规则 |
 | --- | --- |
 | 项目与服务的身份 | `project_id` 标识项目，`services` 下的键是 `-s` 使用的服务 ID。为同一个项目保留稳定的 ID。 |
-| 业务文件的位置 | YAML 的 `root_dir` 默认是第一个 `-f` 文件所在目录。服务的 `cwd` 相对此目录解析。命令默认在服务的 `cwd` 下执行，日志文件和 PID 文件的相对路径也以这个目录为基准。 |
+| 业务文件的位置 | YAML 的 `root_dir` 默认是第一个 `-f` 文件所在目录。服务的 `cwd` 相对此目录解析。命令默认在服务的 `cwd` 下执行，日志文件、配置源和 PID 文件的相对路径也以这个目录为基准。 |
 | 命令与环境 | `command` 是必填的非空数组，第一项是可执行程序，后续项是独立参数；不接受单个命令字符串。整数参数沿用转为文本的规则。需要管道、循环或重定向时显式使用 shell。配置支持 `${VAR}` 插值；Shell 正文用 `literal_args: [2]` 原样传入，表示跳过第 3 项的插值并保留 `$$`。项目和服务可通过 `env` 或 `env_files` 提供变量。 |
 | 环境差异 | 例如 `dw config validate -f dw.yaml -f production.yaml`。文件按顺序合并，同名映射逐键覆盖，列表整体替换。启动和应用时传同一组 `-f` 参数。`dw config show-effective -f dw.yaml -f production.yaml` 可以在启动前查看合并结果。 |
 | 服务依赖与分组 | 示例中的 `api.depends_on` 指向 `db`，`worker` 与 `api` 使用强依赖。同次操作中按依赖顺序启动、反序停止。强依赖组中某一步失败会阻止组内后续步骤。启动时，所选范围外的依赖需要已经存活。`groups.backend: [api, worker]` 让两者可用 `-s @backend` 一起选中。三种耦合与分组阶段的差别见[依赖耦合与分组阶段](#依赖耦合与分组阶段)。 |
@@ -196,7 +196,7 @@ dw service restart -s svc --reset-args --wait
 
 ### 项目默认配置与服务覆盖
 
-从 0.8.0 起，`defaults` 支持 `mode`、`daemon`、`checks`，并保留原有的 `recovery`、`stop_timeout`、`confirmation`；0.10.0 进一步支持 `logs`。先按 `-f` 顺序合并文件，再把项目默认值补入各服务：**服务显式字段 > 项目默认字段 > 内置默认值**。后一个文件中的项目默认值也不会覆盖服务已经声明的字段。
+从 0.8.0 起，`defaults` 支持 `mode`、`daemon`、`checks`，并保留原有的 `recovery`、`stop_timeout`、`confirmation`；0.10.0 增加了 `logs`，0.21.0 增加了 `configs`。先按 `-f` 顺序合并文件，再把项目默认值补入各服务：**服务显式字段 > 项目默认字段 > 内置默认值**。后一个文件中的项目默认值也不会覆盖服务已经声明的字段。
 
 ```yaml
 schema_version: 2
@@ -245,6 +245,8 @@ services:
 
 嵌套对象逐字段合并，列表整体替换。例如服务只写 `daemon.start.timeout` 时仍继承默认的响应格式和前置步骤；写 `daemon.start.before: []` 会清空默认前置步骤。空对象 `{}` 保留已有默认字段，`null` 不能作为通用的关闭或清空方式。显式选择 `mode: foreground` 的服务不继承 `defaults.daemon`，需要声明自己的 `foreground.run`。
 
+当 `recovery.on_hang: restart` 生效时，只有同一实例的有效连续失败达到阈值，且已过启动宽限期，才允许重启。探针返回未知或检查失败无法判定时会打断连续计数。界面可保留上次确认的卡死结论供诊断。解除恢复暂停后，若最新检查为未知，需要重新积累有效失败次数。
+
 `checks.hang.enabled` 缺省为 `true`。设为 `false` 会关闭检查及对应的卡死恢复，即使继承了 `recovery.on_hang: restart`；进程退出后的普通自动恢复仍由 `recovery.enabled` 控制。关闭的检查仍校验已声明字段的结构和合法值，但不要求完整命令、URL 或执行环境；可在单服务或后续文件中用 `enabled: true` 重新开启，届时必须具备完整检查配置。`config reload` 支持关闭或重新开启检查。
 
 原 `defaults.confirmation` 仍映射到 `daemon.confirmation`，逐字段优先级为服务 `daemon.confirmation` > `defaults.daemon.confirmation` > `defaults.confirmation`。原 `defaults.stop_timeout` 仍映射到 `foreground.stop_timeout`。公共环境变量继续放顶层 `env`，服务 `env` 按变量覆盖；顶层环境也会传给维护动作和工具。
@@ -279,12 +281,13 @@ services:
 | 服务 `cwd`、`env_files` 文件名列表、`env` 值 | 支持；环境变量名保持原文 |
 | 服务命令的普通 `command` 参数、`cwd`、`env` 值 | 支持；覆盖 daemon 的 inspect/start/stop/force_stop/restart/reload、foreground.run/stop、checks.hang.exec、四类状态 hook 及 before/after_success/after_failure/cleanup 步骤 |
 | `daemon.pid_file.path`、`logs.path/paths/exclude` | 支持精确路径和通配符路径 |
+| `configs[].path` | 支持服务 ID 和环境变量，按目录或文件的字面路径解析 |
 | `daemon.pid_file.expect_exe` | 支持服务 ID，其他文本保持字面值 |
 | `checks.hang.http.url` | 支持服务 ID及既有环境插值 |
 | `checks.hang.http.body_contains`、服务 `display_name`、`resource_key` | 支持服务 ID，其他 `${VAR}` 继续作为字面文本 |
 | 服务环境文件的值 | 未加引号、双引号值支持；单引号值原样保留 |
 | `literal_args` 指定的命令参数 | 原样保留，由脚本自身处理变量 |
-| 配置键、服务/日志源 ID、depends_on、分组成员、枚举和类型字段 | 不作为服务模板展开 |
+| 配置键、服务、日志源和配置源的 ID、depends_on、分组成员、枚举和类型字段 | 不作为服务模板展开 |
 | actions 步骤的 command/cwd/env 及其前后步骤、cleanup | 从 0.16.0 起按当前目标在执行时绑定，见下文 |
 | 项目 `root_dir/env/env_files`、tools、sequences | 没有唯一的加载期服务上下文，不自动绑定服务 ID |
 
@@ -396,7 +399,7 @@ limits:
   max_parallel_starts: 8   # 缺省不限制；只作用于启动方向，停止与强停不排队
 ```
 
-名额在同一批调度内计算，超出的目标在获得名额后才执行；它不改变依赖与阶段的语义，只限制并发度。改这个值可用 `dw config reload` 热加载，下次操作使用新值；也可用 `dw config apply` 重启管理器应用。
+同一次多目标启动或重启的各个依赖分量共享这些名额。一次操作中即使有多个互相独立的服务，它们的并发启动数也受同一上限约束。强依赖组失败后，正在等待名额或前置步骤的组员不会再开始新的启动命令，必要的清理仍会执行。改这个值可用 `dw config reload` 热加载，下次操作使用新值；也可用 `dw config apply` 重启管理器应用。
 
 ### 已经由脚本启动到后台的程序
 
@@ -482,6 +485,37 @@ recovery:
 
 `dw status --format json` 的 `recovery` 会一并给出 `stable_reset`、`backoff`、`last_reset_source`（`explicit` 或 `stable_window`）与 `last_reset_ms`，可直接判断当前次数是被谁清零的。
 
+### 在 TUI 查看服务配置文件
+
+从 0.21.0 起，在服务的 `logs` 同级添加 `configs`，每项用 `id` 命名一个目录或单个文件。假设现有服务 `api` 的 `cwd` 是 `/srv/api`，以下片段允许浏览 `/srv/api/conf`，也能切换到 `/etc/shared/client.ini`。
+
+```yaml
+services:
+  api:
+    configs:
+      - {id: main, path: conf}
+      - {id: shared, path: /etc/shared/client.ini}
+```
+
+这是可叠加到已有 `api` 服务的片段。若保存为 `browse.yaml`，用 `dw config reload -f dw.yaml -f browse.yaml` 更新运行中管理器的声明。只修改业务配置文件内容时，直接在预览中按 `R` 重新读取即可。浏览和刷新都不会修改文件或触发业务重载。
+
+1. 运行 `dw tui` 或 `dw tui --read-only`，选中服务，按 `c` 打开下方的 Config 面板。首次显示第一项，按 `Tab` 按声明顺序切换来源。
+2. 用 `↑` / `↓` 或 `j` / `k` 移动，按 `Enter` 进入子目录或打开文件，按 `Backspace` 返回上级。目录排在文件前面，两者分别按名称排序。
+3. 预览按行号显示并自动折行。用方向键逐行滚动、`PgUp` / `PgDn` 翻页、`Home` / `End` 跳到首尾、`+` / `-` 调整面板高度。按 `Esc` 或 `c` 回到原日志或详情，日志在浏览期间继续接收。
+
+多服务可用相同的目录布局。例如项目根下有 `conf/api`、`conf/worker`，各服务的 `cwd` 都是项目根，可将以下声明放在项目顶层。
+
+```yaml
+defaults:
+  configs:
+    - {id: main, path: 'conf/${DW_SERVICE_ID}'}
+```
+
+- 服务省略 `configs` 时继承整个默认列表，显式列表整体替换，`configs: []` 禁用。每个来源必须有同一服务内唯一的 `id` 和非空 `path`。ID 以英文字母或数字开头，最多 64 个字符，可含英文字母、数字、点、下划线和连字符。
+- 相对路径以服务的 `cwd` 为基准，支持 `${DW_SERVICE_ID}` 和环境变量。路径按字面值使用，不展开通配符。校验和启动只解析声明，打开来源时才会提示目录或文件不存在。配置版本变化或断线会关闭预览，按 `c` 可重新打开。
+- **预览会显示原文，包括密码等敏感字段。** 仅管理器所属用户和 root 可查看，允许使用只读连接。其他获授权的本地账户不会因共享状态或日志而取得预览权限。只声明必要的目录，目录内的隐藏文件也可能被列出。浏览器不会将预览内容写入 dw 日志、会话上下文或冻结候选。
+- 每层最多扫描 1024 项，最多进入 128 级，文件预览最多读取前 256 KiB，达到截断条件会标记 `[truncated]`。只列出 UTF-8 文件名，预览要求 UTF-8 文本且不能含 NUL 字节。设备、管道等特殊文件不会被打开。配置源本身及其下级不跟随符号链接，无法通过 `..` 离开声明的目录。
+
 ### 持续读取轮转日志
 
 业务始终写同一个路径时，继续使用 `path`。dw 会跟随该路径的文件替换，并检测文件缩短：
@@ -520,6 +554,18 @@ dw logs --service db --source main --tail 5 --follow
 - 每个日志源最多保留 1024 个文件的内存进度、同时打开 128 个文件；每轮扫描最多检查 16384 个条目、收集 4096 个候选文件。触限会在日志和 `dw logs --list` 的 `resource_limit` 状态中提示，应缩小匹配范围或清理归档；句柄用满时等待空闲文件关闭。扫描支持文件符号链接及固定目录前缀中的符号链接，但不会递归进入通配扫描途中发现的符号链接目录。
 
 业务轮转优先采用“旧文件改名，再打开新文件写入”。复制后清空原文件的 `copytruncate` 存在复制与清空之间的丢失窗口；清空后快速写入也可能使截断无法被扫描发现。文件在被发现或读完前就被删除，同样无法保证补读。文件集合的采集不提供严格无丢失或恰好一次交付保证。
+
+### 日志分页和操作日志保留
+
+按顺序查看当前运行的服务日志，可从 `dw logs --service api --after 0 --limit 100 --format json` 开始。后续页的 `--after` 使用上一页结束帧的 `last_seq`，它表示已交付的最后一条记录，空页保留传入的游标。内存页的 `high_water` 表示读取时这个来源已分配的最大序号。内存页上限 5000 条，落盘页上限 100000 条。指定 `--limit` 时按时间顺序读页，查看最新记录用 `--tail`。跨管理器运行时序号可能重新开始，读取持久日志时请同时核对 `run`。
+
+管理器约每分钟检查一次项目内的操作输出日志。默认保留目标为 7 天、4096 个文件（含轮转文件）和 512 MiB，超出后按来源整体回收较旧的已结束操作日志。活动操作、仍有待清理记录、安全阻塞、暂停或恢复票据引用的日志受到保护，实际占用可能暂时超出目标。需长期保留的操作输出请另行归档。原始业务日志文件不受此回收策略影响。
+
+### 控制状态与写入压力
+
+`dw manager health --format json` 的 `commits` 给出同时待确认的快照数、容量、运行期峰值、最近提交大小和估算在途字节数。`last_progress_wait_us` 是最近一次状态更新等待写入名额的微秒数，`last_ack_us` 是最近一份快照从入队准备到收到提交确认的微秒数。四个名额中，两个可用于普通准入，一个留给停止和退出，一个留给在途工作与清理。普通控制请求遇到写入压力时最多等待 400 毫秒获取名额，超时或等待名额已满时返回 `capacity_exceeded`。等待期间的停止和取消会使旧启动请求失效。写入名额暂满时，前台服务意外退出引起的恢复会在名额释放后重新评估。已收到的退出信号也会保留，直到可以重新申请退出。已提交但确认尚未返回时，查询原请求可能返回 `busy`，可稍后使用原请求 ID 再查。
+
+当状态主文件和项目标记同时缺失，但仍有历史备份等记录时，管理器进入受限诊断模式。保存诊断信息并关闭受限管理器后，用 `dw state check --project demo` 检查项目（将 `demo` 替换为实际项目 ID），确认备份归属和恢复范围后再离线修复。配置交接需要后继管理器提交状态并发布匹配的回执。若 `config apply --wait` 未确认成功，应查询原操作及当前配置摘要。
 
 ### 管理器自身诊断日志的容量
 
@@ -765,7 +811,7 @@ dw task run cleartsm -s @database,@cache --yes --wait
 | 人工停服并重新启动 | `dw service stop -s worker --wait`，用 `dw wait -s worker --condition stopped` 核实。需要恢复时运行 `dw service start -s worker --wait`。人工停服意图会跨管理器重启保留。 |
 | 在维护期间暂停自动恢复 | `dw recovery pause -s db`，完成后用 `dw recovery resume -s db`。暂停期间可继续查看服务。 |
 | 找日志源、查跨重启的日志 | 用 `dw logs --list` 列出来源。管理器运行时用 `dw logs --service api --persisted --tail 20` 读取留存的历史 |
-| 跑维护任务并读输出 | `dw task run hello --param name=world --wait` 返回操作结果。用实际操作 ID 替换 `dw logs --source op:<操作ID>` 中的占位符，可读到 `hello world`。 |
+| 跑维护任务并读输出 | 确认目标为 `api` 后，运行 `dw task run hello --param name=world --yes --wait`。用返回的操作 ID 替换 `dw logs --source op:<操作ID>` 中的占位符，可读到 `hello world`。 |
 | 打开交互工具 | `dw tool start shell --attach`。依次按 Ctrl-A、Esc 可离开并保留工具。`dw tool list` 显示任务 ID，可用于 `dw tool attach <任务ID>` 或 `dw tool stop <任务ID>`。 |
 
 在脚本里要根据操作结果决定下一步时，加 `--wait`。异步命令不加它时，退出码 0 只表示管理器已受理。用 `dw operation list` 找到操作 ID，再用 `dw operation get <操作ID> --wait` 查看最终结果和各目标的失败原因。`dw status --format json` 适合自动读取状态。
@@ -773,12 +819,15 @@ dw task run cleartsm -s @database,@cache --yes --wait
 ### TUI、会话与维护清理
 
 - 上方是全宽服务表格，下方默认显示所选服务的日志。按 `→` 切换到详情，`←` 返回日志，或按 `v` 来回切换。当前面板在边框上高亮显示。新会话从日志开始，重连原会话会恢复上次选择。
+- 按大写 `A` 打开 **About dw** 弹窗，查看项目简介、客户端版本、操作系统和架构。复制弹窗中的 [GitHub 项目地址](https://github.com/rangechow/deamon-watch) 到浏览器即可前往下载。按 `A`、`Esc`、`Enter` 或 `q` 关闭弹窗，返回原来的日志、详情或配置浏览面板。小写 `a` 仍打开自定义维护操作菜单。
 - `↑` / `↓` 或 `j` / `k` 在表格中选择服务，下方内容随选择更新。查看详情时可用 `PgUp` / `PgDn` 翻页，`Home` / `End` 跳到开头或末尾。切换服务从新服务的详情顶部开始。只切换面板会保留日志源、筛选、折行和暂停位置，后台继续接收日志。
+- 已声明 `configs` 的服务会显示 `c Config`。按 `c` [查看服务配置文件](#在-tui-查看服务配置文件)，`Esc` 返回。会话重连恢复原来的日志或详情，不会自动打开文件。
 - 服务按最近观测排序。运行中的普通服务排在最前，随后是运行中的 sidecar（`◆`），最后是其余服务。已停止或尚未观测到的行置灰，包含未运行的 sidecar。状态未知为黄色，僵尸和卡死为红色，过期观测带 `*`。按 `S` 在各组内切换配置顺序、名称和状态排序。按 `g` 输入 `sidecar` 可筛选伴随服务。刷新和排序按服务 ID 保持选择，空格标记的批量目标仍按配置顺序执行。
 - 常规 80 列窗口显示服务名、存活状态、PID、CPU、内存（主进程 RSS）、运行时长和检查结果。宽屏增加运行意图、恢复状态和当前操作。窄屏按可用宽度隐藏部分列，完整信息仍可在详情中查看。未知指标显示 `-`。
 - `Enter` 或 `d` 打开独立详情弹窗，`o` 打开活动操作与最后结果。弹窗支持方向键、`PgUp` / `PgDn`、`Home` / `End` 滚动，`Esc` 或 `Enter` 关闭，回到原面板。操作回执只在底部提示结果。
 - `+` / `-` 调整上下区域比例，最高档只显示当前下方面板。详情中 `Esc` 先复位缩放，默认比例下返回日志。日志中 `Esc` 复位缩放并清除筛选。`Tab` 在日志中切换来源，在详情中返回原日志。`f` 暂停或恢复跟随，`w` 切换折行，`/` 进入日志筛选。
 - `q` 只退出客户端，保留仍有效的前端会话；`dw session list` 查询 ID，`dw tui --session <ID>` 恢复该会话的选择和显示上下文。`Q` 经确认结束前端会话，业务与已受理任务继续。
+- TUI 合并积压的状态快照，日志积压超过 512 帧或 4 MiB 文本时提示缺失区间。操作回执和终端增量按序处理。工具写入持续阻塞 5 秒会提示输入未确认并断开工具连接，重新连接后请先核实工具状态。
 - `m` 打开可浏览的操作菜单，显示不可用原因；维护动作表单接受声明参数和运行时目标，提交前显示实际展开目标及影响。CLI 的高影响任务使用 `--yes` 明确确认，非交互调用不会停下来等待输入。
 - `t` 选择声明工具，`T` 选择已有工具重连，`E` 选择并结束工具。工具焦点内的控制键属于工具；Ctrl-A 后按 Esc 返回列表，Ctrl-A 连按两次输入该字符本身。
 - `cleanup=incomplete` 表示必要清理未完成，目标继续受限，不能因执行器退出就解除。修复清理原因后执行 `dw recovery retry-cleanup -s <目标>`，只重试失败的已冻结清理命令，不重放成功的主命令。原操作结果保持历史事实，可通过操作 ID 查询重试阶段和清理结果。

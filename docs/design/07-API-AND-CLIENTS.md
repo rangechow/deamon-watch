@@ -128,7 +128,10 @@ query_original 不等于“查询失败就重新执行”。查询未受理的�
 | GET /v1/operations/{id}、/requests/{id} | 持久受理身份、阶段、逐目标结果、清理和保存状态；包含真实历史终态 |
 | GET /v1/conditions | 固定已纳入对象的 alive/stopped 判定及未满足原因；只读且有界等待 |
 | GET /v1/logs、/events | 有界历史/分页；日志跟随独立 NDJSON，events 不提供通用持续事件平台 |
+| GET /v1/config-files | 按 `service`、`source`、`revision` 和可选的相对 `path` 返回目录条目或只读文件预览 |
 | /v1/frontend-sessions、/tools | 对象列表与合法生命周期入口；工具 attach 经过独立能力及留存校验 |
+
+服务快照的 `config_sources` 只列出已声明的源 ID，空列表省略。客户端使用同一快照中的 `config_revision` 作为 `revision`。预览接口要求读权限和管理器所属 UID 或 root 身份。管理器从已生效配置解析源路径，在锁外最多并行处理 4 个读取请求，读取前后均核对配置版本。切换配置导致版本不匹配时返回 `conflict`。路径为空时打开源本身。成功时 `items[0]` 包含 `root` 和 `truncated`，`kind=directory` 返回 `entries` 列表（每项有 `name` 和 `directory`），`kind=file` 返回 `text`。浏览限制见[使用说明](../USAGE.md#在-tui-查看服务配置文件)。
 
 查询快照带 view_revision、state_revision、observed_at、manager_status 和 stale/受限原因。观察变化可以只推进 view_revision，不产生状态文件写入；state_revision 仅取已确认持久提交。不能因为 view_revision 已更新就显示某个控制已持久受理。
 

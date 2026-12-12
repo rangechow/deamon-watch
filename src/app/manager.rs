@@ -1,10 +1,11 @@
-use super::state::{Core, RESTRICT_LOAD, RESTRICT_STORAGE};
+use super::commits::{Commits, Writer};
+use super::state::Core;
 use super::{budget, hooks, ops, sessions};
 use crate::config::ProjectConfig;
 use crate::output::{LogHub, LogLimits, StreamKind};
 use crate::platform::OsIdentity;
+use crate::store::CommitRequest;
 use crate::store::model::*;
-use crate::store::{CommitAck, CommitError, CommitRequest};
 use crate::terminal::TerminalTask;
 use crate::util::now_ms;
 use serde::Serialize;
@@ -47,9 +48,8 @@ pub enum ServeOutcome {
 pub struct Manager {
     pub core: Mutex<Core>,
     pub watchers: Mutex<Option<super::observe::Watchers>>,
-    writer: std::sync::mpsc::Sender<CommitRequest>,
-    /// Writer FIFO revision, independent of the order async waiters observe their ACKs.
-    next_commit_revision: std::sync::atomic::AtomicU64,
+    pub(super) commits: Commits,
+    pub(super) admissions: ops::PendingAdmissions,
     pub ident: ManagerIdent,
     pub logs: LogHub,
     pub view_tx: watch::Sender<u64>,
@@ -102,6 +102,10 @@ pub(crate) fn capacity_error_for_locked(c: &Core, stopping: bool) -> Option<Stri
 
 impl Manager {
     pub fn new(core: Core, writer: std::sync::mpsc::Sender<CommitRequest>, ident: ManagerIdent, launch_env: BTreeMap<String, String>) -> M {
+        Self::with_writer(core, Writer::Embedded(writer), ident, launch_env)
+    }
+
+    pub(super) fn with_writer(core: Core, writer: Writer, ident: ManagerIdent, launch_env: BTreeMap<String, String>) -> M {
         let limits = core.cfg.limits.clone();
         let revision = core.state_revision;
         let logs = LogHub::new(LogLimits {
@@ -115,8 +119,8 @@ impl Manager {
         Arc::new(Manager {
             core: Mutex::new(core),
             watchers: Mutex::new(None),
-            writer,
-            next_commit_revision: std::sync::atomic::AtomicU64::new(revision),
+            commits: Commits::new(writer, revision),
+            admissions: ops::PendingAdmissions::default(),
             ident,
             logs,
             view_tx,
@@ -155,139 +159,13 @@ impl Manager {
     /// Bump the view revision (observation or state change) and wake waiters.
     pub fn touch(&self, core: &mut Core) {
         self.state_hooks.record(core);
+        self.notify_view(core);
+    }
+
+    /// Process metrics and query visibility do not change business hook conditions.
+    pub(super) fn notify_view(&self, core: &mut Core) {
         core.view_rev += 1;
         self.view_tx.send_replace(core.view_rev);
-    }
-
-    /// Enqueue one complete-snapshot candidate.
-    ///
-    /// The writer serialises commits in FIFO order and the domain lock makes the enqueue order
-    /// equal to the mutation order. ACK futures may resume out of order: the highest observed
-    /// revision plus the number of pending waiters is therefore NOT the writer's next revision.
-    fn enqueue(self: &Arc<Self>, core: &mut Core, recovering: bool) -> tokio::sync::oneshot::Receiver<Result<CommitAck, CommitError>> {
-        core.mutation_seq += 1;
-        let sequence = core.mutation_seq;
-        let expected_revision = self.next_commit_revision.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        core.commits_in_flight += 1;
-        let (writer_reply, writer_ack) = tokio::sync::oneshot::channel();
-        let (reply, ack) = tokio::sync::oneshot::channel();
-        let _ = self.writer.send(CommitRequest {
-            mutation_seq: sequence,
-            expected_revision,
-            state: core.state.clone(),
-            reply: writer_reply,
-        });
-        // Accounting belongs to the manager, not to the lifetime of an API/worker waiter.
-        // Dropping a waiting future must not leave a phantom in-flight commit forever.
-        let manager = self.clone();
-        tokio::spawn(async move {
-            manager.hooks().point(hooks::COMMIT).await;
-            manager.hooks().point(&format!("commit_ack:{sequence}")).await;
-            let result = writer_ack.await.unwrap_or_else(|_| Err(CommitError::Rejected("state writer stopped".into())));
-            manager.commit_acknowledged(&result, recovering);
-            let _ = reply.send(result);
-        });
-        ack
-    }
-
-    fn commit_acknowledged(&self, result: &Result<CommitAck, CommitError>, recovering: bool) {
-        let first_failure = {
-            let mut c = self.lock();
-            c.commits_in_flight = c.commits_in_flight.saturating_sub(1);
-            match result {
-                Ok(ack) => {
-                    if ack.revision >= c.state_revision {
-                        c.state_revision = ack.revision;
-                        if ack.payload_bytes > 0 {
-                            c.snapshot_bytes = ack.payload_bytes;
-                        }
-                    }
-                    if recovering {
-                        c.restricted = None;
-                        self.touch(&mut c);
-                    }
-                    false
-                }
-                Err(error) => {
-                    // Publish failure atomically with draining this ACK, so a retry cannot
-                    // see zero pending ACKs and then be restricted again by this old error.
-                    let first = c.restricted.is_none();
-                    c.restricted = Some(format!("{RESTRICT_STORAGE}{error}"));
-                    self.touch(&mut c);
-                    first
-                }
-            }
-        };
-        match result {
-            Ok(_) => self.last_commit_ms.store(now_ms(), std::sync::atomic::Ordering::Relaxed),
-            Err(error) => {
-                self.event(
-                    "storage",
-                    &format!("state commit failed: {error}; new dispatch suspended until a full snapshot commits"),
-                );
-                if first_failure {
-                    self.storage_retry_wake.notify_one();
-                }
-            }
-        }
-    }
-
-    /// Apply a durable mutation and wait until it is committed. Side effects belonging to
-    /// the mutation may only happen after this returns Ok.
-    ///
-    /// While storage is restricted the mutation is still applied in memory (facts such as
-    /// "this instance stopped" must not be lost), but nothing is enqueued and Err is returned,
-    /// so callers do not proceed to new side effects. The next successful full-snapshot
-    /// commit (automatic retry or `dw manager storage-retry`) persists everything at once;
-    /// no rollback is needed because each commit is a complete snapshot.
-    pub async fn persist<R>(self: &Arc<Self>, f: impl FnOnce(&mut Core) -> R) -> Result<R, String> {
-        let (r, rx) = {
-            let mut c = self.lock();
-            let r = f(&mut c);
-            self.touch(&mut c);
-            if let Some(reason) = &c.restricted {
-                return Err(format!("storage unavailable ({reason}); change kept in memory, pending commit"));
-            }
-            (r, self.enqueue(&mut c, false))
-        };
-        match rx.await {
-            Ok(Ok(_)) => Ok(r),
-            Ok(Err(error)) => Err(error.to_string()),
-            Err(_) => Err("commit acknowledgement task stopped".into()),
-        }
-    }
-
-    /// Commit the complete current in-memory snapshot again; clears a commit-time storage
-    /// restriction on success. Load-time restrictions are never cleared here.
-    pub async fn storage_retry(self: &Arc<Self>) -> Result<u64, String> {
-        let rx = {
-            let mut c = self.lock();
-            if c.reloading {
-                return Err("configuration reload is still settling; retry storage afterwards".into());
-            }
-            match &c.restricted {
-                None => return Ok(c.state_revision),
-                Some(r) if r.starts_with(RESTRICT_LOAD) => return Err(format!("state could not be loaded at startup ({r}); stop the manager and use 'dw state check/restore/reinit'")),
-                Some(r) if r.contains("writer stopped") => return Err("the state writer thread has stopped; restart the manager (dw manager shutdown is blocked; use SIGKILL and start again — the next run reconciles)".into()),
-                _ => {}
-            }
-            if c.commits_in_flight != 0 {
-                return Err("waiting for all previous commit acknowledgements before retrying storage".into());
-            }
-            self.next_commit_revision.store(c.state_revision, std::sync::atomic::Ordering::Relaxed);
-            self.enqueue(&mut c, true)
-        };
-        match rx.await {
-            Ok(Ok(ack)) => {
-                self.event(
-                    "storage",
-                    &format!("state committed at revision {}; restriction cleared, dispatch resumed", ack.revision),
-                );
-                Ok(ack.revision)
-            }
-            Ok(Err(error)) => Err(error.to_string()),
-            Err(_) => Err("commit acknowledgement task stopped".into()),
-        }
     }
 
     /// Manager event (also mirrored to the diagnostic log).
@@ -324,12 +202,25 @@ impl Manager {
     }
 
     pub(crate) fn prune_output_history(&self) {
-        let retained: std::collections::BTreeSet<String> = self.lock().state.operations.iter().map(|o| o.id.clone()).collect();
-        for source in self.logs.list() {
-            if let Some(op) = source.source_id.strip_prefix("op:")
-                && !retained.contains(op)
-            {
-                self.logs.remove(&source.source_id);
+        // List sources first so an operation registered after the control
+        // snapshot can never be mistaken for an expired one.
+        let sources = self.logs.operation_ids();
+        let disk = self.logs.disk().filter(|d| d.prune_due());
+        if sources.is_empty() && disk.is_none() {
+            return;
+        }
+        let c = self.lock();
+        let retained: std::collections::BTreeSet<String> = c.state.operations.iter().map(|o| o.id.clone()).collect();
+        let sweep = disk
+            .filter(|_| c.restricted.is_none())
+            .map(|d| (d, c.state.id_seq, ops::protected_operations(&c.state)));
+        drop(c);
+        if let Some((disk, through, keep)) = sweep {
+            disk.prune_operations(through, keep);
+        }
+        for id in sources {
+            if !retained.contains(&id) {
+                self.logs.remove(&format!("op:{id}"));
             }
         }
     }

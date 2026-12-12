@@ -1,4 +1,4 @@
-use crate::app::{Core, M};
+use crate::app::M;
 use crate::config::{Concurrency, Mode, ProjectConfig};
 use crate::store::model::*;
 use crate::util::now_ms;
@@ -198,62 +198,4 @@ pub fn tool_concurrency_claim(cfg: &ProjectConfig, tool: &str) -> Vec<String> {
 pub fn spawn_reconsider(m: M) {
     let f: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> = Box::pin(async move { crate::app::observe::reconsider_all(&m).await });
     tokio::spawn(f);
-}
-
-/// Undo exactly the changes made by one admission (other concurrent mutations are kept).
-pub(super) fn undo_admission(c: &mut Core, before: &State, op_id: &str, targets: &[String], request_id: Option<&str>) {
-    let attempt = c.state.op(op_id).and_then(|o| o.attempt_id.clone());
-    c.state.operations.retain(|o| o.id != op_id);
-    // A refused sequence must not leave the pause installed in its admission snapshot.
-    c.state
-        .suppressions
-        .retain(|s| s.kind != SuppressionKind::TaskPause || s.root_operation_id.as_deref() != Some(op_id));
-    if let Some(rid) = request_id
-        && !before.requests.contains_key(rid)
-    {
-        c.state.requests.remove(rid);
-    }
-    for t in targets {
-        match (before.services.get(t), c.state.services.get_mut(t)) {
-            (Some(b), Some(r)) => {
-                r.desired = b.desired;
-                r.intent_revision = b.intent_revision;
-                r.runtime_args.clone_from(&b.runtime_args);
-                r.resume = b.resume.clone();
-                if let Some(a) = &attempt {
-                    r.budget.reserved.retain(|x| x != a);
-                    if let Some(tk) = r.planned.as_mut()
-                        && tk.attempt_id.as_deref() == Some(a.as_str())
-                    {
-                        *tk = b.planned.clone().unwrap_or(tk.clone());
-                    }
-                }
-            }
-            (None, Some(_)) => {
-                // registered by this (include) admission
-                c.state.services.remove(t);
-            }
-            _ => {}
-        }
-    }
-    // suppressions released by a manual start: restore only this admission's targets
-    let uids: Vec<String> = targets.iter().filter_map(|t| before.services.get(t).map(|r| r.uid.clone())).collect();
-    for b in before
-        .suppressions
-        .iter()
-        .filter(|b| matches!(b.kind, SuppressionKind::Cancel | SuppressionKind::GroupFailure | SuppressionKind::ManagerExit))
-    {
-        let ours: Vec<&String> = b.targets.iter().filter(|u| uids.contains(u)).collect();
-        if ours.is_empty() {
-            continue;
-        }
-        match c.state.suppressions.iter_mut().find(|s| s.id == b.id) {
-            Some(s) => s.targets.extend(ours.into_iter().cloned()),
-            None => {
-                let mut x = b.clone();
-                x.targets = ours.into_iter().cloned().collect();
-                c.state.suppressions.push(x);
-            }
-        }
-    }
 }

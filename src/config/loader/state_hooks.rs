@@ -31,11 +31,11 @@ pub(super) fn decode_hooks(cx: &mut Ctx, node: Option<&Node>, path: &str, cwd: &
             kind: NodeKind::Map(Vec::new()),
             loc: node.loc.clone(),
         };
-        if let NodeKind::Map(fields) = &mut command_node.kind {
-            if let Some(index) = fields.iter().position(|(key, _, _)| key == "repeat_interval") {
-                let repeat = fields.remove(index);
-                repeat_node.kind = NodeKind::Map(vec![repeat]);
-            }
+        if let NodeKind::Map(fields) = &mut command_node.kind
+            && let Some(index) = fields.iter().position(|(key, _, _)| key == "repeat_interval")
+        {
+            let repeat = fields.remove(index);
+            repeat_node.kind = NodeKind::Map(vec![repeat]);
         }
         let repeat = Obj::new(cx, &repeat_node, &field, &["repeat_interval"]).expect("constructed mapping");
         let repeat_interval = repeat.dur_opt(cx, "repeat_interval", true);

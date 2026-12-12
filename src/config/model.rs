@@ -127,7 +127,7 @@ pub struct ForegroundConfig {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Inspector {
     Script {
-        command: CommandSpec,
+        command: Box<CommandSpec>,
     },
     PidFile {
         path: PathBuf,
@@ -166,7 +166,7 @@ pub struct DaemonConfig {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum CheckKind {
     Exec {
-        command: CommandSpec,
+        command: Box<CommandSpec>,
     },
     Http {
         url: String,
@@ -241,6 +241,13 @@ pub struct LogSourceConfig {
     pub exclude: Vec<PathBuf>,
 }
 
+/// A named directory or file for on-demand browsing. Only the declaration is frozen.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfigSourceConfig {
+    pub id: String,
+    pub path: PathBuf,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct StateHook {
     /// Notification command; the public YAML keeps its fields beside `repeat_interval`.
@@ -292,6 +299,8 @@ pub struct ServiceConfig {
     pub recovery: RecoveryConfig,
     pub logs: Vec<LogSourceConfig>,
     // Omission preserves the serialized bytes and digests of existing frozen candidates.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub configs: Vec<ConfigSourceConfig>,
     #[serde(default, skip_serializing_if = "ServiceHooks::is_empty")]
     pub hooks: ServiceHooks,
 }
@@ -602,7 +611,9 @@ impl FrozenCandidate {
         let body = serde_json::to_vec(&(&config, &sources)).expect("serialize");
         let candidate_digest = crate::util::sha256_hex(&body);
         FrozenCandidate {
-            format: if config.services.values().any(|service| service.allow_runtime_args) {
+            format: if config.services.values().any(|service| !service.configs.is_empty()) {
+                5
+            } else if config.services.values().any(|service| service.allow_runtime_args) {
                 4
             } else if config.services.values().any(|service| service.sidecar) {
                 3
@@ -623,7 +634,7 @@ impl FrozenCandidate {
     }
 
     pub fn verify(&self) -> Result<(), String> {
-        if !matches!(self.format, 1..=4) {
+        if !matches!(self.format, 1..=5) {
             return Err(format!("unsupported candidate format {}", self.format));
         }
         let body = serde_json::to_vec(&(&self.config, &self.sources)).map_err(|e| e.to_string())?;

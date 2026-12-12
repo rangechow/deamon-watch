@@ -1,9 +1,10 @@
-use super::state::{Core, ExitInfo, HangState, Live, Observation};
+use super::state::{Core, ExitInfo, HangState, Live, Observation, SvcRt};
 use crate::config::{Management, Mode};
 use crate::store::model::*;
 use crate::util::now_ms;
 use serde::Serialize;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 // Snapshot projection (API DTOs)
 
@@ -36,29 +37,83 @@ pub struct ServiceView {
     pub depends_on: BTreeMap<String, crate::config::Coupling>,
     pub last_exit: Option<ExitInfo>,
     pub log_sources: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub config_sources: Vec<String>,
     pub capabilities: Vec<String>,
 }
 
+/// Capture a single revision without copying finished operation history, request
+/// records or frozen cleanup commands. Projection and JSON encoding run unlocked.
+pub(crate) struct ServiceSnapshot {
+    pub(crate) cfg: Arc<crate::config::ProjectConfig>,
+    pub(crate) revision: String,
+    pub(crate) view_rev: u64,
+    pub(crate) state_revision: u64,
+    pub(crate) observed_at_ms: i64,
+    pub(crate) restricted: Option<String>,
+    pub(crate) exiting: Option<String>,
+    pub(crate) operations: Vec<Operation>,
+    pub(crate) tasks: Vec<TaskRecord>,
+    services: BTreeMap<String, ServiceRecord>,
+    rt: BTreeMap<String, SvcRt>,
+    suppressions: Vec<Suppression>,
+    safety_blocks: Vec<SafetyBlock>,
+}
+
+impl super::Manager {
+    pub(crate) fn service_snapshot(&self) -> ServiceSnapshot {
+        let core = self.lock();
+        ServiceSnapshot::capture(&core, |id| !self.admissions.contains(id))
+    }
+
+    pub(crate) fn admission_pending(&self, id: &str) -> bool {
+        self.admissions.contains(id)
+    }
+}
+
 pub fn service_views(c: &Core) -> Vec<ServiceView> {
-    let now = now_ms();
-    c.cfg
+    ServiceSnapshot::capture(c, |_| true).views()
+}
+
+impl ServiceSnapshot {
+    fn capture(c: &Core, visible: impl Fn(&str) -> bool) -> Self {
+        Self {
+            cfg: c.cfg.clone(),
+            revision: c.candidate.config_revision.clone(),
+            view_rev: c.view_rev,
+            state_revision: c.state_revision,
+            observed_at_ms: now_ms(),
+            restricted: c.restricted.clone(),
+            exiting: c.exiting.clone().filter(|op| visible(op)),
+            operations: c.state.operations.iter().filter(|o| !o.is_terminal() && visible(&o.id)).cloned().collect(),
+            tasks: c.state.tasks.clone(),
+            services: c.state.services.clone(),
+            rt: c.rt.clone(),
+            suppressions: c.state.suppressions.clone(),
+            safety_blocks: c.state.safety_blocks.clone(),
+        }
+    }
+
+    pub(crate) fn views(&self) -> Vec<ServiceView> {
+        let now = self.observed_at_ms;
+        self.cfg
         .ordered_services()
         .map(|s| {
-            let rec = c.state.services.get(&s.id).filter(|r| r.included);
-            let rt = c.rt.get(&s.id).cloned().unwrap_or_default();
+            let rec = self.services.get(&s.id).filter(|r| r.included);
+            let rt = self.rt.get(&s.id).cloned().unwrap_or_default();
             let uid = rec.map(|r| r.uid.clone());
-            let sups: Vec<Suppression> = uid.as_ref().map(|u| c.state.suppressions.iter().filter(|x| x.targets.contains(u)).cloned().collect()).unwrap_or_default();
-            let blocks: Vec<SafetyBlock> = uid.as_ref().map(|u| c.state.safety_blocks.iter().filter(|x| &x.service_uid == u).cloned().collect()).unwrap_or_default();
+            let sups: Vec<Suppression> = uid.as_ref().map(|u| self.suppressions.iter().filter(|x| x.targets.contains(u)).cloned().collect()).unwrap_or_default();
+            let blocks: Vec<SafetyBlock> = uid.as_ref().map(|u| self.safety_blocks.iter().filter(|x| &x.service_uid == u).cloned().collect()).unwrap_or_default();
             let fresh_window = match s.mode {
                 Mode::Foreground => i64::MAX,
                 Mode::Daemon => s.daemon.as_ref().map(|d| d.watch_interval.0 as i64 * 3 + 5000).unwrap_or(15000),
             };
             let fresh = rt.obs.at_ms > 0 && (s.mode == Mode::Foreground || now - rt.obs.at_ms <= fresh_window);
             let op = rt.claim.as_ref().and_then(|id| {
-                if let Some(o) = c.state.op(id) {
+                if let Some(o) = self.operations.iter().find(|o| &o.id==id) {
                     Some(serde_json::json!({"kind": "operation", "operation_id": o.id, "action": o.action.name(), "source": o.source, "phase": o.phase, "started_ms": o.created_ms}))
                 } else {
-                    c.state.tasks.iter().find(|t| t.task_id == *id).map(|t| {
+                    self.tasks.iter().find(|t| t.task_id == *id).map(|t| {
                         serde_json::json!({"kind": "tool", "operation_id": t.task_id, "task_id": t.task_id, "action": format!("tool:{}", t.name), "source": "manual", "phase": if t.status.contains("CleanupIncomplete") { "cleaning" } else { "executing" }, "status": t.status, "started_ms": t.created_ms})
                     })
                 }
@@ -81,7 +136,7 @@ pub fn service_views(c: &Core) -> Vec<ServiceView> {
                 })),
                 "last_reset_source": budget.and_then(|b| b.last_reset_source),
                 "last_reset_ms": budget.and_then(|b| b.last_reset_ms),
-                "state": recovery_state(c, s, rec, &sups, &blocks),
+                "state": recovery_state(now, s, rec, &sups, &blocks),
                 "on_hang": s.recovery.on_hang,
             });
             let mut caps = vec!["start", "stop", "restart"];
@@ -138,13 +193,14 @@ pub fn service_views(c: &Core) -> Vec<ServiceView> {
                 depends_on: s.depends_on.clone(),
                 last_exit: rt.last_exit.clone(),
                 log_sources,
+                config_sources: s.configs.iter().map(|source| source.id.clone()).collect(),
                 capabilities: caps.into_iter().map(String::from).collect(),
             }
         })
         .collect()
+    }
 }
-
-fn recovery_state(c: &Core, s: &crate::config::ServiceConfig, rec: Option<&ServiceRecord>, sups: &[Suppression], blocks: &[SafetyBlock]) -> &'static str {
+fn recovery_state(now: i64, s: &crate::config::ServiceConfig, rec: Option<&ServiceRecord>, sups: &[Suppression], blocks: &[SafetyBlock]) -> &'static str {
     let Some(r) = rec else { return "not_included" };
     if !s.recovery.enabled || !s.enabled || s.management == Management::Observe {
         return "disabled";
@@ -175,10 +231,9 @@ fn recovery_state(c: &Core, s: &crate::config::ServiceConfig, rec: Option<&Servi
     if r.budget.exhausted() {
         return "exhausted";
     }
-    if r.budget.next_allowed_ms > now_ms() {
+    if r.budget.next_allowed_ms > now {
         return "waiting_retry";
     }
-    let _ = c;
     "allowed"
 }
 

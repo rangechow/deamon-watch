@@ -165,11 +165,8 @@ async fn serve_inner(opts: BootOpts, paths: Paths, dep: DeploymentRecord) -> Res
             Err(e) => return Err(berr(8, "permission_denied", e.to_string())),
         },
     };
-    Store::sweep_temp(&state_dir);
-    // publish the frozen candidate (content addressed)
-    let cbytes = serde_json::to_vec(&candidate).unwrap();
-    Store::publish_config(&state_dir, &candidate.candidate_digest, &cbytes).map_err(|e| berr(1, "storage_unavailable", format!("publish candidate: {e}")))?;
-    // 4. State.
+    // 4. Inspect the directory before removing interrupted writes or adding our own
+    // candidate. Existing evidence must survive for offline diagnosis in restricted mode.
     let max_bytes = candidate.config.limits.max_state_bytes;
     let (store, state, revision, restricted) = match Store::load(&state_dir, &project_id) {
         LoadResult::New => {
@@ -200,6 +197,12 @@ async fn serve_inner(opts: BootOpts, paths: Paths, dep: DeploymentRecord) -> Res
         ),
     };
     crate::app::ops::check_config(&state, &candidate.config).map_err(|msg| berr(8, "runtime_args_conflict", msg))?;
+    if restricted.is_none() {
+        Store::sweep_temp(&state_dir);
+        let cbytes = serde_json::to_vec(&candidate).unwrap();
+        Store::publish_config(&state_dir, &candidate.candidate_digest, &cbytes)
+            .map_err(|e| berr(1, "storage_unavailable", format!("publish candidate: {e}")))?;
+    }
     let (writer_tx, writer_join) = match store {
         Some(st) => {
             let (tx, h) = crate::store::spawn_writer(st);
@@ -211,20 +214,6 @@ async fn serve_inner(opts: BootOpts, paths: Paths, dep: DeploymentRecord) -> Res
         }
     };
     let _ = writer_join;
-    let (fwd_tx, fwd_rx) = std::sync::mpsc::channel::<crate::store::CommitRequest>();
-    {
-        let wtx = writer_tx.clone();
-        std::thread::Builder::new()
-            .name("dw-store-fwd".into())
-            .spawn(move || {
-                while let Ok(r) = fwd_rx.recv() {
-                    if wtx.send(r).is_err() {
-                        break;
-                    }
-                }
-            })
-            .ok();
-    }
     let run_id = new_id("run");
     let me = std::process::id() as i32;
     let ident = ManagerIdent {
@@ -259,7 +248,7 @@ async fn serve_inner(opts: BootOpts, paths: Paths, dep: DeploymentRecord) -> Res
         exiting: None,
         state_revision: revision,
     };
-    let m = Manager::new(core, fwd_tx, ident, std::env::vars().collect());
+    let m = Manager::with_writer(core, crate::app::commits::Writer::Store(writer_tx), ident, std::env::vars().collect());
     {
         // seed the snapshot-size estimate so the first admission already accounts for the
         // state that is on disk

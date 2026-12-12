@@ -55,6 +55,26 @@ fn op_cancelled(c: &Core, op_id: &str) -> bool {
     c.state.op(op_id).map(|o| o.cancel_requested).unwrap_or(true)
 }
 
+pub(crate) fn group_revoked(c: &Core, op_id: &str, sid: &str) -> bool {
+    c.rt.get(sid).and_then(|rt| rt.failed_group_op.as_deref()) == Some(op_id)
+}
+
+/// A stop may ignore ordinary cancellation, but it is still a new business action.
+/// Only mandatory cleanup may run after a strong-group failure.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum GateAction {
+    Command { allow_cancelled: bool },
+    Stop,
+    Restart,
+    Cleanup,
+}
+
+impl GateAction {
+    pub(super) fn allow_cancelled(self) -> bool {
+        matches!(self, Self::Command { allow_cancelled: true } | Self::Stop | Self::Cleanup)
+    }
+}
+
 /// A sequence task can have a shorter deadline than the containing operation. The same
 /// effective limit applies to its before/after commands and its main command; cleanup retains
 /// the existing exemption so a timeout cannot prevent necessary cleanup.
@@ -66,20 +86,28 @@ fn operation_deadline(op: &Operation) -> i64 {
 }
 
 /// Common permit check performed immediately before releasing a gate.
-pub(super) fn permit_ok(c: &mut Core, op_id: &str, sid: Option<&str>, fence: Option<Fence>, allow_cancelled: bool) -> Result<(), String> {
+pub(super) fn permit_ok(c: &Core, op_id: &str, sid: Option<&str>, fence: Option<Fence>, action: GateAction) -> Result<(), String> {
     if let Some(r) = &c.restricted {
         return Err(format!("manager restricted: {r}"));
     }
-    if !allow_cancelled && op_cancelled(c, op_id) {
+    if !action.allow_cancelled() && op_cancelled(c, op_id) {
         return Err("operation cancelled".into());
     }
-    if !allow_cancelled && c.state.op(op_id).is_some_and(|o| now_ms() >= operation_deadline(o)) {
+    if !action.allow_cancelled() && c.state.op(op_id).is_some_and(|o| now_ms() >= operation_deadline(o)) {
         return Err("operation deadline reached".into());
     }
-    if let (Some(s), Some(f)) = (sid, fence)
-        && c.rt(s).epoch != f.epoch
-    {
-        return Err("dispatch fence changed (stop/cancel arrived)".into());
+    if let Some(s) = sid {
+        if action != GateAction::Cleanup && group_revoked(c, op_id, s) {
+            return Err("strong group failed; step not executed".into());
+        }
+        if let Some(f) = fence
+            && c.rt.get(s).is_none_or(|rt| rt.epoch != f.epoch)
+        {
+            return Err("dispatch fence changed (stop/cancel arrived)".into());
+        }
+        if matches!(action, GateAction::Stop | GateAction::Restart) && !crate::app::observe::hang_stop_allowed(c, op_id, s) {
+            return Err("hang evidence no longer current".into());
+        }
     }
     if c.state.op(op_id).map(|o| o.is_terminal()).unwrap_or(true) {
         return Err("operation not active".into());
@@ -120,6 +148,22 @@ pub async fn run_gated(
     timeout: Duration,
     allow_cancelled: bool,
 ) -> GatedResult {
+    run_gated_action(m, op_id, sid, label, spec, req, fence, timeout, GateAction::Command { allow_cancelled }).await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn run_gated_action(
+    m: &M,
+    op_id: &str,
+    sid: Option<&str>,
+    label: &str,
+    spec: &CommandSpec,
+    req: Option<&sp::Request>,
+    fence: Option<Fence>,
+    timeout: Duration,
+    action: GateAction,
+) -> GatedResult {
+    let allow_cancelled = action.allow_cancelled();
     let step_id = { m.lock().state.next_id("step") };
     let inv = req.map(|r| r.invocation_id.clone()).unwrap_or_else(|| new_id("inv"));
     let mut extra = BTreeMap::new();
@@ -221,7 +265,7 @@ pub async fn run_gated(
     if release_err.is_none() {
         for _ in 0..50 {
             let mut c = m.lock();
-            if let Err(e) = permit_ok(&mut c, op_id, sid, fence, allow_cancelled) {
+            if let Err(e) = permit_ok(&c, op_id, sid, fence, action) {
                 release_err = Some(e);
                 break;
             }
@@ -421,6 +465,9 @@ pub async fn run_steps(m: &M, op_id: &str, sid: Option<&str>, label: &str, hooks
         m.record_hook(op_id, s, label);
     }
     for (i, h) in hooks.iter().enumerate() {
+        if sid.is_some_and(|s| group_revoked(&m.lock(), op_id, s)) {
+            return Err("strong group failed; step not executed".into());
+        }
         // Hooks receive the operation context through the same two channels as any other
         // declared action (env + v2 params); structured scripts must not fall back to
         // parsing the environment.

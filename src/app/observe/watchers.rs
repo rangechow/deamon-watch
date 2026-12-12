@@ -247,14 +247,20 @@ fn install_watchers(m: &M, mut tailers: Vec<Tailer>) {
                         }
                         continue;
                     };
-                    let busy = manager.lock().rt.get(&sid).and_then(|runtime| runtime.claim.as_ref()).is_some();
-                    if busy {
-                        if let Some(hang) = manager.lock().rt(&sid).hang.as_mut() {
-                            hang.status = HangStatus::Unknown;
-                            hang.last_reason = "target is busy with an operation".into();
-                            hang.last_at_ms = now_ms();
+                    {
+                        let mut c = manager.lock();
+                        if let Some(owner) = c.rt.get(&sid).and_then(|runtime| runtime.claim.as_ref()) {
+                            // While the recovery owns the check, retain its evidence for
+                            // the final stop permit and leave confirmation to that operation.
+                            if c.state.op(owner).is_none_or(|o| o.extra.get("hang_evidence").is_none())
+                                && let Some(hang) = c.rt(&sid).hang.as_mut()
+                            {
+                                hang.status = HangStatus::Unknown;
+                                hang.last_reason = "target is busy with an operation".into();
+                                hang.last_at_ms = now_ms();
+                            }
+                            continue;
                         }
-                        continue;
                     }
                     let generation = manager.lock().rt(&sid).hang.as_ref().map(|hang| hang.generation).unwrap_or(0);
                     let Ok(_permit) = permits.try_acquire() else {

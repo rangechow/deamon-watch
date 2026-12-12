@@ -36,7 +36,7 @@ pub(super) fn spawn_handoff_helper(m: &M, digest: &str, op_id: &str, nonce: &str
             Ok(())
         });
     }
-    cmd.spawn()?;
+    crate::exec::with_spawn_guard(|| cmd.spawn())?;
     Ok(())
 }
 

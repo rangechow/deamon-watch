@@ -5,24 +5,158 @@
 [![Code style: rustfmt](https://img.shields.io/badge/code%20style-rustfmt-blue)](rustfmt.toml)
 [![Lint: Clippy](https://img.shields.io/badge/lint-Clippy-blue)](https://doc.rust-lang.org/clippy/)
 
-**Manage multiple services on one machine or in one container, especially services that run in the background.**
+**Supervise foreground processes and existing daemons from one terminal.**
 
-dw is a Rust process supervisor delivered as a single executable. It brings a project's databases, APIs, workers, and existing daemons under one resident manager, with a shared CLI and TUI for control and observation.
+deamon-watch (`dw`) is a single Rust executable for Linux and macOS. Describe a project in YAML, then use the CLI or terminal UI to start services in dependency order, follow logs, and see why a service stopped. Closing the client leaves the manager running.
 
-[📖 Usage guide (中文)](docs/USAGE.md) · [🧪 Example project](examples/demo/dw.yaml) · [🔌 Script integration](docs/SCRIPT-PROTOCOL.md)
+[Quick start](#get-started) · [TUI keys](#tui-keys) · [Example YAML](examples/demo/dw.yaml) · [中文使用指南](docs/USAGE.md) · [Changelog](CHANGELOG.md)
 
 <a id="core-idea"></a>
 
-## 💡 Core idea
+A typical project has a database that starts itself in the background, an API, and a worker. `dw` can adopt a running database through its existing management scripts and supervise the other two processes directly. If the database's identity is uncertain, `dw` reports `unknown` and blocks a duplicate launch.
 
-- **Manage services together.** Describe services, dependencies, groups, and recovery policies in YAML, then operate them individually or as a group.
-- **Work with existing background services.** Connect their start and stop commands, plus a reliable PID file or a read-only inspection script. dw can adopt an instance that is already running.
-- **Confirm the actual process state.** dw identifies the business process and checks its state before and after management actions. An unknown state blocks another launch; a successful start requires both a successful command and an observed live process.
-- **Keep management independent of the terminal.** The resident manager owns supervision and state. CLI and TUI clients can connect, disconnect, and reconnect while services remain managed.
+<a id="get-started"></a>
 
-<a id="architecture"></a>
+## Quick start
 
-## 🏗️ Architecture
+### Build dw
+
+[Download the source](https://github.com/rangechow/deamon-watch/archive/refs/heads/main.zip) or clone the [GitHub repository](https://github.com/rangechow/deamon-watch). Building requires Rust 1.89 or newer, Cargo, and a system C toolchain. If you already have the source, start at `cargo build` in the repository root.
+
+```sh
+git clone https://github.com/rangechow/deamon-watch.git
+cd deamon-watch
+cargo build --release --locked
+export PATH="$PWD/target/release:$PATH"
+dw --version
+```
+
+The executable is `target/release/dw`. The `PATH` change applies to this shell. The target machine can run the binary without Rust.
+
+### Run the demo
+
+Run `dw instances list` first. **Only one dw manager can run per machine or independent container**, even across users. If a manager is already running, try the demo elsewhere. A temporary `DW_ROOT` isolates the demo files but still uses the same machine-wide lock.
+
+The [demo](examples/demo/dw.yaml) uses `/bin/sh` and `/usr/bin/python3`. Its `db` service simulates a database by writing a log line every second. Run the following from the repository root in the same shell.
+
+```sh
+DEMO_DIR=$(mktemp -d /tmp/dw-demo.XXXXXX)
+mkdir "$DEMO_DIR/project"
+cp -R examples/demo/dw.yaml examples/demo/admin "$DEMO_DIR/project/"
+export DW_ROOT="$DEMO_DIR/deploy"
+export DEMO_STATE_DIR="$DEMO_DIR/project/run"
+
+dw deployment init
+dw config validate -f "$DEMO_DIR/project/dw.yaml"
+dw start -f "$DEMO_DIR/project/dw.yaml"
+dw wait -s db,api,worker --condition alive --timeout 30s
+dw status
+```
+
+On a fresh deployment, `dw` starts `db`, then `api`, then `worker`. Look for `project demo` and three rows with `LIVE` set to `alive`. This confirms process liveness. Use an application probe to check readiness.
+
+```sh
+dw logs --service api --tail 5
+dw logs --service db --source main --tail 5
+dw tui --read-only
+```
+
+The API writes to stdout. The database writes to `run/db.log`, declared as the `main` log source. If the log is still empty, add `--follow` and press Ctrl-C when finished. In the TUI, press `q` to disconnect.
+
+**Finish the demo** after trying any [CLI examples](#control-and-visibility-in-one-place) below. Run the shutdown command only for the demo you started.
+
+```sh
+dw manager shutdown --project demo --stop-daemons db --wait
+dw instances list
+unset DW_ROOT DEMO_STATE_DIR
+```
+
+The manager stops the foreground services automatically. Naming `db` also stops the background process. `--project demo` checks the connected manager's project ID. The demo files remain in `$DEMO_DIR`.
+
+<a id="control-and-visibility-in-one-place"></a>
+
+## Working with services
+
+These commands use the running demo. The `@backend` group contains `api` and `worker`.
+
+| Task | Command |
+| --- | --- |
+| Inspect dependencies | `dw service deps` |
+| List built-in operations, actions, and sequences | `dw service list --verbs` |
+| Preview a group restart | `dw service plan restart -s @backend` |
+| Restart the reviewed group and wait for the result | `dw service restart -s @backend --yes --wait` |
+| Run a parameterized action on `api` | `dw task run hello --param name=world --yes --wait` |
+| Run `mark` followed by `restart` in one operation | `dw service restart_marked -s @backend --yes --wait` |
+| Inspect recent operations and events | `dw operation list` and `dw events --tail 30` |
+| Read service status in scripts | `dw status --format json` |
+
+`--yes` confirms the impact without prompting. Review the targets first. For asynchronous operations, exit code 0 means the manager accepted the request. Add `--wait` when a script depends on the final result. If the client times out, use `dw operation get <ID> --wait` to check the original operation before retrying. See [exit codes](docs/USAGE.md#退出码).
+
+### TUI keys
+
+Run `dw tui` for control or `dw tui --read-only` to inspect a project. The upper table shows process state and resource use. The lower panel follows the selected service.
+
+| Key | In the service list |
+| --- | --- |
+| `↑` / `↓` or `j` / `k` | Select a service. Press Space to mark or unmark batch targets. |
+| `←` / `→` or `v` | Switch between logs and service details. |
+| `Tab` / `/` / `f` | In Logs, cycle sources, filter lines, or pause and resume following. |
+| `m` | Open the operations menu and see why controls are unavailable. |
+| `a` | Browse the project's maintenance actions and enter parameters. |
+| `o` | Inspect active operations and the last result. |
+| `t` / `T` | Start a declared tool or attach to a running one. Press Ctrl-A, then Esc to detach. |
+| `c` | Browse a service's [declared configuration files](docs/USAGE.md#在-tui-查看服务配置文件) read-only. |
+| `A` | Open **About dw** for the client version, platform, and GitHub download link. |
+| `?` / `q` | Show help or disconnect. Press `Esc` to close a popup. |
+
+The action menu lists **all project actions**. In the demo, `hello` always targets `api`. The `mark` action uses `targets_from: runtime`, so its form starts with the marked services or the current row. Review the expanded targets before pressing `y` to confirm.
+
+<a id="background-services-come-first"></a>
+
+## Connect your own services
+
+Choose the service mode according to how the program starts. Both modes can coexist in one project.
+
+| Mode | What to configure | What dw tracks |
+| --- | --- | --- |
+| `foreground` | A long-running `foreground.run.command` that stays in the foreground | The launched process, its exit status, stdout, and stderr |
+| `daemon` | `daemon.start`, `daemon.stop`, and either `daemon.pid_file` or a read-only `daemon.inspect` command | The actual background instance before and after each operation |
+
+A complete foreground example for `dw.yaml` follows. Run `dw config validate -f dw.yaml` to check it without starting a process.
+
+```yaml
+schema_version: 2
+project_id: heartbeat-demo
+services:
+  heartbeat:
+    mode: foreground
+    foreground:
+      run:
+        command: [/bin/sh, -c, 'while true; do echo heartbeat; sleep 2; done']
+        literal_args: [2]
+      stop_timeout: 5s
+```
+
+Each `command` is an argument array. Here `literal_args: [2]` passes the third element to the shell without dw interpolation. See [project configuration](docs/USAGE.md#为自己的项目写配置) for working directories, environment files, dependencies, and overrides.
+
+For a daemon, provide a reliable main-process PID file or an [inspection script](examples/demo/admin/daemon.py). A missing PID file defaults to `unknown`. Set `missing_means_absent: true` only when the file exists for the entire lifetime of the service. Existing start and stop scripts can use `response: exit_code`. The [script protocol](docs/SCRIPT-PROTOCOL.md) describes the three-field `dw-script-v2` response and legacy v1 support.
+
+<a id="run-on-a-machine-or-in-a-container"></a>
+
+## Deploy and operate the manager
+
+Choose a persistent, writable local directory. For example, run `export DW_ROOT="$HOME/.dw"` and then `dw deployment init` once. Start the manager in the same shell. An explicit `--root` overrides `DW_ROOT`, which takes precedence over a [deployment-root file](docs/USAGE.md#固定程序使用的部署目录) beside the executable.
+
+| Manager command | When to use it |
+| --- | --- |
+| `dw start -f dw.yaml` | Run detached so supervision continues after you close the terminal. |
+| `dw run -f dw.yaml` | Keep dw in the foreground under systemd, launchd, or a container supervisor. |
+
+- **Recovery.** Configure retry limits, backoff, and hang checks per service. A manual stop persists across manager restarts. Use `dw recovery pause -s db` and `dw recovery resume -s db` to suspend and restore automatic recovery during maintenance.
+- **Configuration changes.** `dw config reload -f dw.yaml --wait` previews compatible changes and preserves running instances and sessions. `dw config apply -f dw.yaml --wait` restarts the manager and interrupts foreground services. Review the [reload boundaries](docs/USAGE.md#修改并应用配置) first.
+- **Shutdown.** `dw manager shutdown --wait` stops foreground services and leaves daemons running for later adoption. An external supervisor or container shutdown can still terminate them. Use `--stop-daemons` to name daemons to stop or `--all-daemons` to stop all included daemons.
+
+### Architecture
 
 ```mermaid
 flowchart TB
@@ -50,71 +184,23 @@ flowchart TB
   class adapter,daemons background
 ```
 
-Each machine or independent container has at most one resident manager, managing one project with multiple services. A fixed OS lease enforces this across users and deployment directories; clients discover its actual root and connect over local Unix sockets. Select the state directory with `--root`, `DW_ROOT`, or a `deployment-root` file beside the executable (in that order). Changing that directory cannot start a second manager. Relative paths in that file are resolved from the executable's directory. See the [usage guide](docs/USAGE.md#固定程序使用的部署目录) for setup and system defaults.
+The manager owns the project's state and recovery decisions. Clients discover it through a local Unix socket and can reconnect with `dw tui --session <ID>`. Use `dw session list` to find retained sessions.
 
-The arrows show communication and control. Background services retain their own process lifecycle, while dw locates, observes, and manages their instances.
+## Upgrading to 1.0.0
 
-<a id="background-services-come-first"></a>
+Upgrading from 0.22.0 requires no configuration or state migration. The YAML schema stays at version 2 and the on-disk state format stays at version 4. For older installations, review the [changelog](CHANGELOG.md) before upgrading. Configurations from 0.5 and earlier must [replace `argv` with `command`](docs/USAGE.md#从-05-及更早版本升级配置).
 
-## 🌙 Background services come first
-
-A background service may already have its own launcher, PID file, and log files. To bring it under management, provide three capabilities:
-
-| Capability | What the service provides | What dw does |
-| --- | --- | --- |
-| Locate | A reliable main-process PID file or a read-only `inspect` script | Identifies the actual business process and observes whether it is running. |
-| Start | A command that launches the service into the background | Adopts an existing live instance, or starts one after confirming it is absent. |
-| Stop | A command that stops the intended instance | Checks the command result and confirms the service and its known members have exited. |
-
-Existing start and stop scripts can report results through exit codes. Inspection scripts can use the three-field `dw-script-v2` response (`ret_code`, `message`, `pid`); `dw-script-v1` remains supported. See the [daemon setup guide](docs/USAGE.md#后台服务的最小托管能力) for configuration and process-identity requirements.
-
-When the manager shuts down normally, daemon services keep running unless explicitly selected for stopping. The next manager checks surviving instances and adopts them again. Foreground services are stopped during normal manager shutdown. Services inside a container also remain subject to the container's lifetime.
-
-A live process can still be initializing. Application readiness must be checked with the application's own probes.
-
-<a id="run-on-a-machine-or-in-a-container"></a>
-
-## 🖥️ Run on a machine or in a container
-
-Choose how the **manager** runs independently of whether individual services use `daemon` or `foreground` mode:
-
-| Environment | Manager command | Behaviour |
-| --- | --- | --- |
-| A machine where management should continue after the terminal closes | `dw start -f dw.yaml` | Starts a detached resident manager. |
-| A container entrypoint or an external supervisor such as systemd / launchd | `dw run -f dw.yaml` | Keeps the manager in the foreground. |
-
-Both modes use the same service configuration, control rules, and CLI/TUI clients. Initialize a writable deployment root before starting; use a persistent directory when state must survive restarts. The [usage guide](docs/USAGE.md) covers setup and shutdown, including how to explicitly stop daemon services.
-
-<a id="control-and-visibility-in-one-place"></a>
-
-## 🎛️ Control and visibility in one place
-
-- **Coordinate services:** start, stop, and restart services or groups with dependency ordering.
-- **Recover from failures:** configure restart budgets and hang checks, pause recovery for maintenance, and preserve manual stop intent across manager restarts.
-- **See what is running:** inspect process state, main-process CPU usage, RSS memory, uptime, live output, declared log files, and persisted log history.
-- **Reload configuration:** use `dw config reload -f dw.yaml --wait` to update supported settings while preserving the manager, running services, and frontend sessions. See the [reload boundaries](docs/USAGE.md#修改并应用配置).
-- **Operate the project:** run parameterized maintenance tasks and detachable interactive tools through the same manager.
-
-Use the CLI for scripts and the TUI for interactive work. JSON status output and documented [exit codes](docs/USAGE.md#退出码) support automation; asynchronous commands need `--wait` when the caller must know the final result.
-
-<a id="get-started"></a>
-
-## 🚀 Get started
-
-Build from the repository root:
+## Development and verification
 
 ```sh
-cargo build --release --locked
-export PATH="$PWD/target/release:$PATH"
-dw --version
+cargo fmt --all -- --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+cargo run --locked -- --version
 ```
 
-The Linux production baseline is **Tencent Linux x86_64, kernel 3.10, glibc 2.17**. Build release binaries against glibc 2.17 and verify them on a VM with the same kernel; a build on a newer Linux distribution is not a substitute. See the [Linux deployment and release guide](docs/LINUX.md) for the build, release checks, and systemd limitations.
+Tests exercise real processes, Unix sockets, and pseudo-terminals. Run them on a machine or independent container without another dw manager.
 
-Follow the [usage guide](docs/USAGE.md) to run the included database/API/worker example, connect your own services, and inspect their status and logs. The [example configuration](examples/demo/dw.yaml) includes both service modes, dependencies, recovery, a maintenance task, and a terminal tool; its [Python daemon adapter](examples/demo/admin/daemon.py) demonstrates script integration.
+The Linux production target is **Tencent Linux x86_64, kernel 3.10, glibc 2.17**. Verify release binaries on a matching VM. See the [Linux deployment guide](docs/LINUX.md) for build checks, systemd 219, and container limitations.
 
-Version 0.6 uses `schema_version: 2` and the `command` array for every configured command. Older `argv` configuration fields are rejected; follow the [configuration upgrade steps](docs/USAGE.md#从-05-及更早版本升级配置) before switching an existing deployment.
-
-For implementation details, see the [technical design](docs/TECHNICAL-DESIGN.md), [module designs](docs/design/README.md), and [script protocol](docs/SCRIPT-PROTOCOL.md).
-
-Development checks use `cargo fmt --all -- --check`, `cargo clippy --locked --all-targets -- -D warnings`, and `cargo test`. Tests need an environment that allows OS process inspection, local Unix sockets, and PTYs.
+[Implementation map](docs/IMPLEMENTATION.md) · [Technical design](docs/TECHNICAL-DESIGN.md) · [Module designs](docs/design/README.md) · [Acceptance checks](docs/PRD-ACCEPTANCE.md)

@@ -1,4 +1,4 @@
-use super::gate::{Fence, consume_attempt, finish_step, permit_ok, run_gated};
+use super::gate::{Fence, GateAction, consume_attempt, finish_step, permit_ok, run_gated_action};
 use super::inspection::identity_alive;
 use super::service::{fail, svc_uid};
 use crate::app::{ExitInfo, FgRuntime, HangStatus, Live, M, Observation};
@@ -114,7 +114,7 @@ pub(super) async fn start_foreground(m: &M, op_id: &str, s: &ServiceConfig, mut 
     m.hooks().point(&format!("{}:{sid}", crate::app::hooks::GATE_RELEASE)).await;
     if why.is_none() {
         let mut c = m.lock();
-        match permit_ok(&mut c, op_id, Some(sid), Some(fence), false) {
+        match permit_ok(&c, op_id, Some(sid), Some(fence), GateAction::Command { allow_cancelled: false }) {
             Err(e) => why = Some(e),
             Ok(()) => match prepared.gate.try_release() {
                 Release::Released => {
@@ -302,9 +302,27 @@ pub(super) async fn stop_foreground(m: &M, op_id: &str, s: &ServiceConfig, mut i
     let mut rx = fg.exited.clone();
     let mut action = "signal".to_string();
     if let Some(stop) = &f.stop {
-        let g = run_gated(m, op_id, Some(sid), "stop", stop, None, None, stop.timeout_or(f.stop_timeout.0).dur(), true).await;
+        let g = run_gated_action(
+            m,
+            op_id,
+            Some(sid),
+            "stop",
+            stop,
+            None,
+            None,
+            stop.timeout_or(f.stop_timeout.0).dur(),
+            GateAction::Stop,
+        )
+        .await;
+        if !g.released {
+            return fail(it, g.describe());
+        }
         action = format!("stop command: {}", g.describe());
     } else {
+        let c = m.lock();
+        if let Err(e) = permit_ok(&c, op_id, Some(sid), None, GateAction::Stop) {
+            return fail(it, e);
+        }
         let _ = platform::signal_group(fg.pgid, f.stop_signal);
     }
     let mut exited = wait_exit(&mut rx, f.stop_timeout.dur()).await;
@@ -429,7 +447,13 @@ async fn stop_orphan(m: &M, op_id: &str, sid: &str, inst: InstanceRecord, grace:
     match platform::verify(inst.pid, &inst.os_identity) {
         ProcLookup::Found(_) => {
             mark_expected_end(m, sid, op_id).await;
-            let _ = platform::signal_verified(inst.pid, &inst.os_identity, libc::SIGTERM);
+            {
+                let c = m.lock();
+                if let Err(e) = permit_ok(&c, op_id, Some(sid), None, GateAction::Stop) {
+                    return fail(it, e);
+                }
+                let _ = platform::signal_verified(inst.pid, &inst.os_identity, libc::SIGTERM);
+            }
             let deadline = tokio::time::Instant::now() + grace;
             while tokio::time::Instant::now() < deadline && matches!(platform::verify(inst.pid, &inst.os_identity), ProcLookup::Found(ref p) if !p.zombie) {
                 tokio::time::sleep(Duration::from_millis(100)).await;

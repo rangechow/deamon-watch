@@ -1,0 +1,31 @@
+name: Rust checks
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Prepare Rust
+        run: rustup toolchain install stable --profile minimal --component clippy,rustfmt
+      - name: Check formatting
+        run: cargo +stable fmt --all -- --check
+      - name: Check lints
+        run: cargo +stable clippy --locked --all-targets -- -D warnings
+      - name: Run process, socket and terminal tests
+        run: cargo +stable test --locked --no-fail-fast
+        env:
+          DW_TEST_REQUIRE_PTY: "1"
+      - name: Verify the binary version
+        run: cargo +stable run --locked -- --version

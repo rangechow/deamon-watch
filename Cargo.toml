@@ -1,7 +1,8 @@
 [package]
 name = "dw"
-version = "0.19.0"
+version = "1.0.0"
 edition = "2024"
+repository = "https://github.com/rangechow/deamon-watch"
 
 [dependencies]
 anyhow = "1.0.105"
@@ -20,6 +21,7 @@ hyper-util = { version = "0.1.21", features = ["tokio", "client-legacy", "http1"
 libc = "0.2.191"
 portable-pty = "0.9.0"
 ratatui = { version = "0.30.2", features = ["unstable-rendered-line-info"] }
+rustix = { version = "1.1.6", features = ["fs"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.154", features = ["raw_value", "preserve_order"] }
 sha2 = "0.11.3"

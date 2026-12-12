@@ -6,6 +6,7 @@
 
 mod attach;
 mod background;
+mod inbox;
 mod screen;
 mod ui;
 

@@ -45,7 +45,7 @@ pub async fn attach_cli(client: &Client, task_id: &str, read_only: bool) -> i32 
             ))
             .await;
     }
-    let (ktx, mut krx) = tokio::sync::mpsc::unbounded_channel::<Event>();
+    let (ktx, mut krx) = tokio::sync::mpsc::channel::<Event>(128);
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let st2 = stop.clone();
     let mut terminal = ratatui::init();
@@ -53,7 +53,7 @@ pub async fn attach_cli(client: &Client, task_id: &str, read_only: bool) -> i32 
         while !st2.load(std::sync::atomic::Ordering::Relaxed) {
             if event::poll(Duration::from_millis(100)).unwrap_or(false)
                 && let Ok(e) = event::read()
-                && ktx.send(e).is_err()
+                && ktx.blocking_send(e).is_err()
             {
                 break;
             }
@@ -152,6 +152,7 @@ pub async fn attach_cli(client: &Client, task_id: &str, read_only: bool) -> i32 
         .await;
     let _ = w.close().await;
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    krx.close(); // wake a key reader applying backpressure on a full queue
     let _ = reader.join();
     ratatui::restore();
     if let Some(s) = session {

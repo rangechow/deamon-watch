@@ -1,6 +1,6 @@
 # deamon-watch 技术设计方案
 
-实现说明（dw 0.3.0）：DeploymentLease 使用固定 `/tmp` 系统域锁（Linux 按 PID namespace 区分容器），不随 `--root`、`DW_ROOT` 或用户改变；RootLease 为选定目录内的 `manager.lock`，ProjectLease 为项目的 `project.lock`。客户端先通过固定只读发现套接字核验内核对端 PID／UID，取得实际部署目录；域锁文件内容不作为可信路由。前台 exec 交接继承三把锁，普通业务与工具均不继承。必要声明清理失败写入 `pending_cleanups` 和安全阻塞，只有显式 `recovery retry-cleanup` 成功才解除；执行器消失不能替代清理成功。逐项验收见 [PRD-ACCEPTANCE.md](PRD-ACCEPTANCE.md)。
+实现说明（dw 1.0.0）：DeploymentLease 使用固定 `/tmp` 系统域锁（Linux 按 PID namespace 区分容器），不随 `--root`、`DW_ROOT` 或用户改变；RootLease 为选定目录内的 `manager.lock`，ProjectLease 为项目的 `project.lock`。客户端先通过固定只读发现套接字核验内核对端 PID／UID，取得实际部署目录；域锁文件内容不作为可信路由。前台 exec 交接继承三把锁，普通业务与工具均不继承。必要声明清理失败写入 `pending_cleanups` 和安全阻塞，只有显式 `recovery retry-cleanup` 成功才解除；执行器消失不能替代清理成功。逐项验收见 [PRD-ACCEPTANCE.md](PRD-ACCEPTANCE.md)。
 
 文档版本：0.8<br>
 状态：Rust 实现语言已确认；技术设计草案，供评审<br>

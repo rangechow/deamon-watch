@@ -1,9 +1,10 @@
 //! Validate public operation requests and resolve names against one configuration revision.
 use super::admission::{Admission, Internal, admit_inner, reject, replay, request_digest};
 use super::{StoredPlan, runtime_args};
-use crate::app::M;
+use crate::app::{Core, M, budget::Class};
 use crate::store::model::{Action, Source, StopMode};
 use std::collections::BTreeMap;
+use tokio::sync::OwnedSemaphorePermit;
 
 #[derive(Debug, Clone, Default, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -29,6 +30,56 @@ pub struct SubmitReq {
 pub(super) struct PublicInput {
     pub plan: Option<StoredPlan>,
     pub runtime_args: Option<Vec<String>>,
+    pub permit: Option<OwnedSemaphorePermit>,
+    pub fences: Option<Vec<u64>>,
+}
+
+struct Waiting<'a>(&'a M);
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        self.0.budget.leave(Class::Control);
+    }
+}
+
+pub(super) fn target_epochs(c: &Core, targets: &[String]) -> Vec<u64> {
+    targets.iter().map(|sid| c.rt.get(sid).map_or(0, |rt| rt.epoch)).collect()
+}
+
+impl PublicInput {
+    async fn reserve(&mut self, m: &M, int: &Internal) -> Result<(), Admission> {
+        if matches!(int.action, Action::Stop | Action::StopUntilRecovery) {
+            return Ok(());
+        }
+        if let Some(permit) = m.commits.try_admit(false) {
+            self.permit = Some(permit);
+            return Ok(());
+        }
+        {
+            let c = m.lock();
+            // Duplicates, merges and conflicts are handled immediately by
+            // admit_locked, without waiting for the owner to finish.
+            if c.reloading
+                || c.restricted.is_some()
+                || c.exiting.is_some()
+                || int
+                    .targets
+                    .iter()
+                    .any(|sid| c.rt.get(sid).and_then(|r| r.claim.as_deref()).is_some_and(|id| c.claim_active(id)))
+            {
+                return Ok(());
+            }
+            self.fences = Some(target_epochs(&c, &int.targets));
+        }
+        if !m.budget.enter(Class::Control) {
+            return Err(reject("capacity_exceeded", "too many submissions waiting for storage"));
+        }
+        let _waiting = Waiting(m);
+        self.permit = m.commits.wait_for_shared().await;
+        if self.permit.is_none() {
+            return Err(reject("capacity_exceeded", "state writer busy; retry after pending commits complete"));
+        }
+        Ok(())
+    }
 }
 
 /// Public admission for API requests.
@@ -164,14 +215,21 @@ pub async fn submit(m: &M, req: SubmitReq, source: Source) -> Admission {
     };
     // A retry must not re-inspect a daemon after an accepted operation changed the
     // instance, or require its plan to be replayed. Admission checks again under lock.
+    let existing = {
+        let c = m.lock();
+        req.request_id.as_ref().and_then(|id| c.state.requests.get(id)).map(|record| {
+            m.admissions.track(replay(
+                &c,
+                record,
+                &request_digest(m, &int, &config_revision, req.timeout_ms, req.runtime_args.as_deref()),
+            ))
+        })
+    };
+    if let Some(response) = existing {
+        return response.resolve().await;
+    }
     {
         let c = m.lock();
-        if let Some(existing) = req.request_id.as_ref().and_then(|id| c.state.requests.get(id)) {
-            return replay(
-                existing,
-                &request_digest(m, &int, &config_revision, req.timeout_ms, req.runtime_args.as_deref()),
-            );
-        }
         if let Some(args) = &req.runtime_args {
             if let Err(e) = runtime_args::snapshot(&c, &int.action, &int.targets, Some(args)) {
                 return reject("invalid_request", e);
@@ -194,9 +252,14 @@ pub async fn submit(m: &M, req: SubmitReq, source: Source) -> Admission {
     {
         return reject("conflict", reason);
     }
-    let input = PublicInput {
+    let mut input = PublicInput {
         plan,
         runtime_args: req.runtime_args,
+        permit: None,
+        fences: None,
     };
+    if let Err(rejection) = input.reserve(m, &int).await {
+        return rejection;
+    }
     admit_inner(m, int, req.request_id, req.origin_session_id, req.timeout_ms, Some(input)).await
 }

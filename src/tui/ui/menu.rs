@@ -4,7 +4,7 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
-type Sender = tokio::sync::mpsc::UnboundedSender<Cmd>;
+type Sender = tokio::sync::mpsc::Sender<Cmd>;
 #[derive(Clone)]
 pub(super) enum Choice {
     Service(String),
@@ -172,7 +172,7 @@ impl Ui {
                     match item.choice {
                         Choice::Service(action) => self.preview(action, self.targets(), BTreeMap::new(), cmd),
                         Choice::Recovery(verb) => {
-                            let _ = cmd.send(Cmd::Recovery { verb, targets: self.targets() });
+                            self.post(cmd, Cmd::Recovery { verb, targets: self.targets() });
                         }
                         Choice::Task(name) => self.open_task(name, cmd),
                         Choice::StartTool(name) => self.preview(format!("tool:{name}"), vec![], BTreeMap::new(), cmd),
@@ -194,7 +194,7 @@ impl Ui {
         }
     }
     pub(super) fn preview(&mut self, action: String, targets: Vec<String>, params: BTreeMap<String, String>, cmd: &Sender) {
-        let _ = cmd.send(Cmd::Plan { action, targets, params });
+        self.post(cmd, Cmd::Plan { action, targets, params });
     }
     pub(super) fn confirm_end_session(&mut self) {
         self.confirm = Some((
@@ -206,19 +206,22 @@ impl Ui {
         self.focus = Focus::Confirm;
     }
     fn attach(&mut self, id: String, cmd: &Sender) {
-        self.term_generation += 1;
+        self.next_terminal_generation();
         self.term = None;
-        self.term_lease = false;
         self.input_seq = 0;
         self.term_status = "connecting…".into();
         self.term_finished = false;
         self.term_task = Some(id.clone());
-        let _ = cmd.send(Cmd::Attach {
-            generation: self.term_generation,
-            task_id: id,
-            read_only: self.read_only,
-        });
-        self.focus = Focus::Tool;
+        if self.post(
+            cmd,
+            Cmd::Attach {
+                generation: self.term_generation,
+                task_id: id,
+                read_only: self.read_only,
+            },
+        ) {
+            self.focus = Focus::Tool;
+        }
     }
     fn open_task(&mut self, name: String, cmd: &Sender) {
         let action = &self.config["actions"][&name];

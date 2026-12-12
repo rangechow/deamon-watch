@@ -49,7 +49,9 @@ fn decode_checks_inner(cx: &mut Ctx, node: Option<&Node>, path: &str, cwd: &Path
     let enabled = h.bool_or(cx, "enabled", true);
 
     let kind = match (h.get("exec"), h.get("http")) {
-        (Some(e), None) => decode_command(cx, e, &h.p("exec"), CmdKind::Check, Steps::Forbidden, cwd, senv, res).map(|c| CheckKind::Exec { command: c }),
+        (Some(e), None) => {
+            decode_command(cx, e, &h.p("exec"), CmdKind::Check, Steps::Forbidden, cwd, senv, res).map(|c| CheckKind::Exec { command: Box::new(c) })
+        }
         (None, Some(hn)) => Obj::new(cx, hn, &h.p("http"), &["url", "expect_status", "body_contains"]).and_then(|ho| {
             let url = ho.str_req(cx, "url")?;
             let url = interpolate(&url, senv).map_err(|e| cx.err("missing_env", None, &ho.p("url"), e)).ok()?;

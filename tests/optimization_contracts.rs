@@ -94,15 +94,14 @@ impl Drop for Env {
             .ok()
             .and_then(|b| serde_json::from_slice::<Value>(&b).ok());
         let _ = self.run(&["manager", "shutdown", "--all-daemons", "--wait", "--wait-timeout", "5s"]);
-        if let Some(d) = discovery {
-            if let (Some(pid), Ok(identity)) = (
+        if let Some(d) = discovery
+            && let (Some(pid), Ok(identity)) = (
                 d["pid"].as_i64(),
                 serde_json::from_value::<dw::platform::OsIdentity>(d["process_identity"].clone()),
-            ) {
-                if !matches!(dw::platform::verify(pid as i32, &identity), dw::platform::ProcLookup::Absent) {
-                    let _ = dw::platform::signal_verified(pid as i32, &identity, libc::SIGKILL);
-                }
-            }
+            )
+            && !matches!(dw::platform::verify(pid as i32, &identity), dw::platform::ProcLookup::Absent)
+        {
+            let _ = dw::platform::signal_verified(pid as i32, &identity, libc::SIGKILL);
         }
     }
 }

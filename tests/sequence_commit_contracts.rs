@@ -15,6 +15,8 @@ use std::time::Duration;
 
 #[derive(Clone, Copy, Debug)]
 enum Fault {
+    RejectStart,
+    UnknownStop,
     Admission,
     LifecyclePreparation,
     CompletedStage,
@@ -23,10 +25,17 @@ enum Fault {
 impl Fault {
     fn matches(self, state: &State) -> bool {
         state.operations.iter().any(|op| {
+            if matches!(self, Self::RejectStart) {
+                return op.action == Action::Start;
+            }
+            if matches!(self, Self::UnknownStop) {
+                return op.action == Action::Stop;
+            }
             if !matches!(op.action, Action::Sequence(_)) {
                 return false;
             }
             match self {
+                Self::RejectStart | Self::UnknownStop => unreachable!(),
                 Self::Admission => op.phase == Phase::Queued,
                 Self::LifecyclePreparation => op.extra["stage_running"]["kind"] == "operation",
                 Self::CompletedStage => op.extra["stages"][0]["outcome"] == "success" && op.extra["stage_running"].is_null(),
@@ -132,7 +141,11 @@ sequences:
                     } else if writer.fault.is_some_and(|fault| fault.matches(&request.state)) {
                         let fault = writer.fault.take().unwrap();
                         writer.rejected = Some(request.state);
-                        Err(CommitError::Rejected(format!("injected {fault:?} failure")))
+                        if matches!(fault, Fault::UnknownStop) {
+                            Err(CommitError::Unknown("directory sync pending".into()))
+                        } else {
+                            Err(CommitError::Rejected(format!("injected {fault:?} failure")))
+                        }
                     } else {
                         writer.revision += 1;
                         writer.committed = request.state;
@@ -348,4 +361,281 @@ fn rejected_completed_stage_checkpoint_never_releases_the_next_stage() {
     assert_eq!(saved_op.outcome, Some(Outcome::Unknown));
     assert_eq!(saved_op.extra["stages"][0]["outcome"], "success");
     assert!(!h.marker("second_ran"), "storage recovery must not resume an unfinished sequence");
+}
+
+fn request(action: &str) -> ops::SubmitReq {
+    ops::SubmitReq {
+        action: action.into(),
+        targets: vec!["svc".into()],
+        request_id: Some("1:paused".into()),
+        ..Default::default()
+    }
+}
+
+fn submit_async(h: &Harness, req: ops::SubmitReq) -> tokio::task::JoinHandle<ops::Admission> {
+    let m = h.m.clone();
+    h.rt.spawn(async move { ops::submit(&m, req, Source::Manual).await })
+}
+
+#[test]
+fn detached_submitter_does_not_strand_a_queued_operation() {
+    let h = Harness::new(Fault::Admission);
+    h.writer.lock().unwrap().fault = None;
+    let hooks = h.m.test_hooks();
+    hooks.arm(dw::app::hooks::COMMIT);
+    let req = request("stop");
+    let submitter = submit_async(&h, req.clone());
+    assert!(hooks.wait_arrived(dw::app::hooks::COMMIT, 1, Duration::from_secs(3)));
+    submitter.abort();
+    assert!(h.rt.block_on(submitter).unwrap_err().is_cancelled());
+    let retry = submit_async(&h, req.clone());
+    let merged = submit_async(
+        &h,
+        ops::SubmitReq {
+            request_id: Some("1:second".into()),
+            ..req
+        },
+    );
+    std::thread::sleep(Duration::from_millis(50));
+    let premature = retry.is_finished() || merged.is_finished();
+    hooks.release(dw::app::hooks::COMMIT);
+    assert!(!premature, "neither dedupe nor merging may acknowledge an uncommitted operation");
+    let ops::Admission::Existing { operation_id } = h.rt.block_on(retry).unwrap() else {
+        panic!("missing accepted operation")
+    };
+    assert!(matches!(h.rt.block_on(merged).unwrap(), ops::Admission::MergedInto { operation_id: id } if id == operation_id));
+    assert_eq!(h.terminal(&operation_id).outcome, Some(Outcome::Success));
+    let c = h.m.lock();
+    assert_eq!(c.state.operations.len(), 1);
+    assert!(c.rt["svc"].claim.is_none());
+    assert_eq!(c.commits_in_flight, 0);
+}
+
+#[test]
+fn duplicate_waits_for_the_same_failed_admission() {
+    let h = Harness::new(Fault::Admission);
+    let hooks = h.m.test_hooks();
+    hooks.arm(dw::app::hooks::COMMIT);
+    let req = request("sequence:start_seq");
+    let first = submit_async(&h, req.clone());
+    assert!(hooks.wait_arrived(dw::app::hooks::COMMIT, 1, Duration::from_secs(3)));
+    let retry = submit_async(&h, req);
+    std::thread::sleep(Duration::from_millis(50));
+    let premature = retry.is_finished();
+    hooks.release(dw::app::hooks::COMMIT);
+    assert!(!premature);
+    for call in [first, retry] {
+        let result = h.rt.block_on(call).unwrap();
+        assert!(
+            matches!(&result, ops::Admission::Rejected{ code, .. } if code == "storage_unavailable"),
+            "{result:?}"
+        );
+    }
+    let c = h.m.lock();
+    assert!(c.state.requests.is_empty() && c.state.operations.is_empty());
+    assert!(c.rt["svc"].claim.is_none());
+}
+
+#[test]
+fn slow_ack_bounds_snapshots_and_keeps_stop_capacity() {
+    let h = Harness::new(Fault::Admission);
+    let hooks = h.m.test_hooks();
+    hooks.arm(dw::app::hooks::COMMIT);
+    let tasks: Vec<_> = (0..32)
+        .map(|_| {
+            let m = h.m.clone();
+            h.rt.spawn(async move { m.persist(|c| c.state.id_seq += 1).await })
+        })
+        .collect();
+    assert!(hooks.wait_arrived(dw::app::hooks::COMMIT, 3, Duration::from_secs(3)));
+    let stop = submit_async(&h, request("stop"));
+    assert!(hooks.wait_arrived(dw::app::hooks::COMMIT, 4, Duration::from_secs(3)));
+    std::thread::sleep(Duration::from_millis(50));
+    let outstanding = h.m.lock().commits_in_flight;
+    let reserved = h.m.lock().state.requests.contains_key("1:paused");
+    hooks.release(dw::app::hooks::COMMIT);
+    assert_eq!(outstanding, 4);
+    assert!(reserved, "stop needs a separate commit slot");
+    for task in tasks {
+        h.rt.block_on(task).unwrap().unwrap();
+    }
+    let ops::Admission::Accepted { operation_id } = h.rt.block_on(stop).unwrap() else {
+        panic!("stop refused")
+    };
+    h.terminal(&operation_id);
+    assert!(h.m.is_restricted().is_none());
+}
+
+#[test]
+fn unknown_stop_keeps_stop_intent_and_request_identity_without_dispatch() {
+    let h = Harness::new(Fault::UnknownStop);
+    h.m.lock().state.services.get_mut("svc").unwrap().desired = Desired::Running;
+    let req = request("stop");
+    for _ in 0..2 {
+        let result = h.rt.block_on(ops::submit(&h.m, req.clone(), Source::Manual));
+        assert!(matches!(&result,ops::Admission::Rejected{code,..} if code=="storage_unavailable"), "{result:?}");
+    }
+    assert!(h.m.is_restricted().is_some());
+    h.rt.block_on(h.m.storage_retry()).unwrap();
+    let ops::Admission::Existing { operation_id } = h.rt.block_on(ops::submit(&h.m, req, Source::Manual)) else {
+        panic!("lost original request")
+    };
+    let c = h.m.lock();
+    let op = c.state.op(&operation_id).unwrap();
+    assert_eq!(op.outcome, Some(Outcome::Unknown));
+    assert!(op.is_terminal() && op.steps.is_empty());
+    assert_eq!(c.state.services["svc"].desired, Desired::Stopped);
+    assert!(c.rt["svc"].claim.is_none());
+    assert_eq!(c.state, h.writer.lock().unwrap().committed);
+}
+
+#[test]
+fn stop_preempts_a_launch_waiting_for_writer_capacity() {
+    use dw::app::budget::Class;
+    let h = Harness::new(Fault::Admission);
+    let hooks = h.m.test_hooks();
+    let writes = occupy_writer(&h);
+    let launch = submit_async(
+        &h,
+        ops::SubmitReq {
+            request_id: Some("1:start".into()),
+            ..request("start")
+        },
+    );
+    let until = std::time::Instant::now() + Duration::from_secs(2);
+    while h.m.budget.report()[&Class::Control].used == 0 {
+        assert!(std::time::Instant::now() < until);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let stop = submit_async(&h, request("stop"));
+    assert!(hooks.wait_arrived(dw::app::hooks::COMMIT, 4, Duration::from_secs(2)));
+    hooks.release(dw::app::hooks::COMMIT);
+    for write in writes {
+        h.rt.block_on(write).unwrap().unwrap();
+    }
+    let answer = h.rt.block_on(launch).unwrap();
+    assert!(matches!(&answer,ops::Admission::Rejected{code,..} if code=="superseded"), "{answer:?}");
+    let ops::Admission::Accepted { operation_id } = h.rt.block_on(stop).unwrap() else {
+        panic!("stop refused")
+    };
+    h.terminal(&operation_id);
+    assert_eq!(h.m.budget.report()[&Class::Control].used, 0);
+    assert_eq!(h.m.lock().state.operations.len(), 1);
+    assert_eq!(h.m.lock().state.services["svc"].desired, Desired::Stopped);
+}
+
+#[test]
+fn storage_reopens_only_after_changes_during_retry_are_durable() {
+    let h = Harness::new(Fault::Admission);
+    assert!(matches!(h.submit("start_seq"), ops::Admission::Rejected { .. }));
+    let m = h.m.clone();
+    let hooks = m.test_hooks();
+    hooks.arm(dw::app::hooks::COMMIT);
+    let retry = h.rt.spawn(async move { m.storage_retry().await });
+    assert!(hooks.wait_arrived(dw::app::hooks::COMMIT, 1, Duration::from_secs(2)));
+    assert!(h.rt.block_on(h.m.persist(|c| c.state.id_seq += 1)).is_err());
+    hooks.release(dw::app::hooks::COMMIT);
+    assert!(h.rt.block_on(retry).unwrap().is_err());
+    assert!(h.m.is_restricted().is_some());
+    h.rt.block_on(h.m.storage_retry()).unwrap();
+    assert!(h.m.is_restricted().is_none());
+    assert_eq!(h.m.lock().state, h.writer.lock().unwrap().committed);
+}
+
+#[test]
+fn overlapping_refusals_restore_intent_in_reverse_order() {
+    let h = Harness::new(Fault::RejectStart);
+    let before = h.m.lock().state.services["svc"].clone();
+    let hooks = h.m.test_hooks();
+    hooks.arm("commit_ack:1");
+    hooks.arm("commit_ack:2");
+    let start = submit_async(
+        &h,
+        ops::SubmitReq {
+            request_id: Some("1:first".into()),
+            ..request("start")
+        },
+    );
+    assert!(hooks.wait_arrived("commit_ack:1", 1, Duration::from_secs(2)));
+    let stop = submit_async(&h, request("stop"));
+    assert!(hooks.wait_arrived("commit_ack:2", 1, Duration::from_secs(2)));
+    hooks.release("commit_ack:1");
+    let until = std::time::Instant::now() + Duration::from_secs(2);
+    while h.m.is_restricted().is_none() {
+        assert!(std::time::Instant::now() < until);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    hooks.release("commit_ack:2");
+    for call in [start, stop] {
+        assert!(matches!(h.rt.block_on(call).unwrap(),ops::Admission::Rejected{code,..} if code=="storage_unavailable"));
+    }
+    h.retry_storage();
+    assert_eq!(h.committed().services["svc"], before);
+    assert!(h.committed().requests.is_empty());
+    h.assert_released();
+}
+
+fn occupy_writer(h: &Harness) -> Vec<tokio::task::JoinHandle<Result<(), String>>> {
+    let hooks = h.m.test_hooks();
+    hooks.arm(dw::app::hooks::COMMIT);
+    let writes: Vec<_> = (0..3)
+        .map(|_| {
+            let m = h.m.clone();
+            h.rt.spawn(async move { m.persist(|c| c.state.id_seq += 1).await })
+        })
+        .collect();
+    assert!(hooks.wait_arrived(dw::app::hooks::COMMIT, 3, Duration::from_secs(2)));
+    writes
+}
+
+#[test]
+fn one_unexpected_exit_is_reconsidered_after_writer_pressure() {
+    let h = Harness::new(Fault::Admission);
+    {
+        let mut c = h.m.lock();
+        let recovery = &mut Arc::make_mut(&mut c.cfg).services.get_mut("svc").unwrap().recovery;
+        recovery.enabled = true;
+        recovery.max_attempts = 2;
+        let svc = c.state.services.get_mut("svc").unwrap();
+        svc.desired = Desired::Running;
+        svc.budget.limit = 2;
+        c.state.suppressions.clear();
+        c.rt("svc").obs.liveness = dw::app::Live::Absent;
+    }
+    let hooks = h.m.test_hooks();
+    hooks.arm(dw::app::hooks::RUN_OP);
+    let writes = occupy_writer(&h);
+    h.rt.block_on(dw::app::observe::reconsider(&h.m, "svc"));
+    assert!(h.m.lock().state.operations.is_empty());
+    hooks.release(dw::app::hooks::COMMIT);
+    for write in writes {
+        h.rt.block_on(write).unwrap().unwrap();
+    }
+    assert!(hooks.wait_arrived(dw::app::hooks::RUN_OP, 1, Duration::from_secs(2)));
+    let c = h.m.lock();
+    assert_eq!(c.state.operations.len(), 1);
+    assert_eq!(c.state.operations[0].source, Source::Recovery);
+}
+
+#[test]
+fn one_exit_signal_survives_full_writer() {
+    let h = Harness::new(Fault::Admission);
+    let hooks = h.m.test_hooks();
+    hooks.arm(dw::app::hooks::RUN_OP);
+    let writes = occupy_writer(&h);
+    let stop = submit_async(&h, request("stop"));
+    assert!(hooks.wait_arrived(dw::app::hooks::COMMIT, 4, Duration::from_secs(2)));
+    hooks.arm("signal_waiting_for_storage");
+    let m = h.m.clone();
+    let signal = h.rt.spawn(async move { dw::app::lifecycle::begin_signal_exit(&m).await });
+    assert!(hooks.wait_arrived("signal_waiting_for_storage", 1, Duration::from_secs(2)));
+    hooks.release("signal_waiting_for_storage");
+    assert!(!signal.is_finished());
+    hooks.release(dw::app::hooks::COMMIT);
+    for write in writes {
+        h.rt.block_on(write).unwrap().unwrap();
+    }
+    accepted(h.rt.block_on(stop).unwrap());
+    let exit = accepted(h.rt.block_on(async { tokio::time::timeout(Duration::from_secs(3), signal).await.unwrap().unwrap() }));
+    assert_eq!(h.m.lock().exiting, Some(exit));
 }

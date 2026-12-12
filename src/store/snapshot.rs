@@ -59,6 +59,12 @@ pub struct CommitAck {
     pub payload_bytes: u64,
 }
 
+struct PendingCommit {
+    reason: String,
+    ack: CommitAck,
+    payload_sha256: String,
+}
+
 #[derive(Debug, Clone)]
 pub enum CommitError {
     /// The authoritative file was provably not replaced.
@@ -110,7 +116,33 @@ pub struct Store {
     revision: u64,
     max_bytes: u64,
     /// When set, the last commit's outcome is unknown; further commits are refused.
-    unknown: Option<String>,
+    unknown: Option<PendingCommit>,
+    #[cfg(test)]
+    pub(super) fail_directory_syncs: usize,
+}
+
+const PROJECT_DIRS: &[&str] = &["backups", "configs", "receipts", "invocations", "output", "events"];
+
+/// Confirm a missing project really is new. Empty scaffolding (including the lock)
+/// is expected during first startup. Errors inspecting old data are never absence.
+fn has_project_records(dir: &Path) -> std::io::Result<bool> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with("state") || name.starts_with(".state.json.tmp-") || name.starts_with(".project.json.tmp-") || name == "project.json" {
+            return Ok(true);
+        }
+        if PROJECT_DIRS.contains(&name.as_ref()) && std::fs::read_dir(entry.path())?.next().transpose()?.is_some() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 impl Store {
@@ -123,7 +155,7 @@ impl Store {
 
     pub fn ensure_dirs(dir: &Path) -> std::io::Result<()> {
         use std::os::unix::fs::DirBuilderExt;
-        for sub in ["", "backups", "configs", "receipts", "invocations", "output", "events"] {
+        for sub in std::iter::once("").chain(PROJECT_DIRS.iter().copied()) {
             let p = dir.join(sub);
             if !p.exists() {
                 std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&p)?;
@@ -136,23 +168,16 @@ impl Store {
     pub fn load(dir: &Path, project_id: &str) -> LoadResult {
         let mp = Self::marker_path(dir);
         let sp = Self::state_path(dir);
-        let marker_exists = mp.exists();
-        let state_exists = sp.exists();
+        let (marker_exists, state_exists) = match (mp.try_exists(), sp.try_exists()) {
+            (Ok(marker), Ok(state)) => (marker, state),
+            (Err(error), _) | (_, Err(error)) => return LoadResult::Restricted(format!("cannot inspect project state: {error}")),
+        };
         if !marker_exists && !state_exists {
-            // Any other leftover records mean an interrupted/foreign initialization.
-            let leftovers = std::fs::read_dir(dir)
-                .map(|rd| {
-                    rd.filter_map(|e| e.ok()).any(|e| {
-                        let n = e.file_name();
-                        let n = n.to_string_lossy();
-                        n.starts_with("state") || n == "receipts" && std::fs::read_dir(e.path()).map(|mut r| r.next().is_some()).unwrap_or(false)
-                    })
-                })
-                .unwrap_or(false);
-            if leftovers {
-                return LoadResult::Restricted("project marker missing but other state records exist".into());
-            }
-            return LoadResult::New;
+            return match has_project_records(dir) {
+                Ok(false) => LoadResult::New,
+                Ok(true) => LoadResult::Restricted("project marker missing but other state records exist".into()),
+                Err(error) => LoadResult::Restricted(format!("cannot rule out prior project state: {error}")),
+            };
         }
         if !marker_exists {
             return LoadResult::Restricted("state.json exists without project.json marker".into());
@@ -175,7 +200,7 @@ impl Store {
         }
         // Older formats are parsed leniently enough to be upgraded; a newer one is refused
         // (never written by us) and anything unreadable is restricted.
-        match Self::read_state_versioned(&sp, &marker) {
+        match Self::read_state_versioned(&sp, &marker, None) {
             Ok((state, revision, commit_id, ver)) if ver == FORMAT_VERSION => LoadResult::Loaded {
                 state: Box::new(state),
                 revision,
@@ -192,7 +217,7 @@ impl Store {
 
     /// Like [`read_state`](Self::read_state) but accepts older format versions so that the
     /// caller can migrate them. Payload integrity is still enforced.
-    fn read_state_versioned(path: &Path, marker: &ProjectMarker) -> Result<(State, u64, String, u32), String> {
+    fn read_state_versioned(path: &Path, marker: &ProjectMarker, expected: Option<&PendingCommit>) -> Result<(State, u64, String, u32), String> {
         let bytes = std::fs::read(path).map_err(|e| format!("state.json unreadable: {e}"))?;
         let env: EnvelopeIn = serde_json::from_slice(&bytes).map_err(|e| format!("state.json corrupt: {e}"))?;
         if env.format_version > FORMAT_VERSION {
@@ -209,6 +234,14 @@ impl Store {
         let prev: u64 = env.previous_revision.parse().map_err(|_| "bad previous_revision")?;
         if revision == 0 || prev.checked_add(1) != Some(revision) {
             return Err("state.json revision chain invalid".into());
+        }
+        if let Some(pending) = expected
+            && (revision != pending.ack.revision
+                || env.commit_id != pending.ack.commit_id
+                || env.format_version != FORMAT_VERSION
+                || env.payload_sha256 != pending.payload_sha256)
+        {
+            return Err("state.json does not match the unresolved commit".into());
         }
         let state: State = serde_json::from_slice(raw).map_err(|e| format!("state payload invalid: {e}"))?;
         if state.project_id != marker.project_id || state.store_id != marker.store_id {
@@ -248,7 +281,7 @@ impl Store {
     }
 
     pub(super) fn read_state(path: &Path, marker: &ProjectMarker) -> Result<(State, u64, String), String> {
-        let (state, revision, commit_id, version) = Self::read_state_versioned(path, marker)?;
+        let (state, revision, commit_id, version) = Self::read_state_versioned(path, marker, None)?;
         if version != FORMAT_VERSION {
             return Err(format!("unsupported state format {version}"));
         }
@@ -258,6 +291,9 @@ impl Store {
     /// Initialize a brand-new project directory (caller holds both locks).
     pub fn initialize(dir: &Path, deployment_id: &str, project_id: &str, max_bytes: u64) -> Result<(Store, State), String> {
         Self::ensure_dirs(dir).map_err(|e| e.to_string())?;
+        if has_project_records(dir).map_err(|e| format!("cannot rule out prior project state: {e}"))? {
+            return Err("refusing to initialize a directory with existing project records".into());
+        }
         let store_id = format!("store-{}", &random_hex128()[..16]);
         let marker = ProjectMarker {
             format_version: FORMAT_VERSION,
@@ -268,14 +304,7 @@ impl Store {
         };
         atomic_write(&Self::marker_path(dir), &serde_json::to_vec_pretty(&marker).unwrap(), 0o600).map_err(|e| format!("cannot write project.json: {e}"))?;
         let state = State::new(deployment_id, project_id, &store_id);
-        let mut st = Store {
-            dir: dir.to_path_buf(),
-            project_id: project_id.into(),
-            store_id,
-            revision: 0,
-            max_bytes,
-            unknown: None,
-        };
+        let mut st = Store::open(dir, project_id, &store_id, 0, max_bytes);
         st.commit(&state, 0).map_err(|e| e.to_string())?;
         Ok((st, state))
     }
@@ -288,6 +317,8 @@ impl Store {
             revision,
             max_bytes,
             unknown: None,
+            #[cfg(test)]
+            fail_directory_syncs: 0,
         }
     }
 
@@ -295,7 +326,7 @@ impl Store {
         self.revision
     }
     pub fn unknown(&self) -> Option<&str> {
-        self.unknown.as_deref()
+        self.unknown.as_ref().map(|pending| pending.reason.as_str())
     }
 
     /// Commit a complete snapshot built from `expected_revision`. Synchronous; called from the
@@ -313,8 +344,7 @@ impl Store {
         if self.dir.join(".fail-commits").exists() {
             return Err(CommitError::Rejected("injected failure (.fail-commits present)".into()));
         }
-        if let Some(u) = &self.unknown {
-            // Try to resolve: if state.json now carries our revision, accept it.
+        if let Some(u) = self.unknown() {
             return Err(CommitError::Unknown(format!("previous commit unresolved: {u}")));
         }
         let payload = serde_json::to_string(state).map_err(|e| CommitError::Rejected(e.to_string()))?;
@@ -322,7 +352,10 @@ impl Store {
             return Err(CommitError::Rejected(format!("snapshot too large ({} bytes)", payload.len())));
         }
         let raw = RawValue::from_string(payload).map_err(|e| CommitError::Rejected(e.to_string()))?;
-        let revision = self.revision + 1;
+        let revision = self
+            .revision
+            .checked_add(1)
+            .ok_or_else(|| CommitError::Rejected("state revision exhausted".into()))?;
         let commit_id = format!("commit-{}", &random_hex128()[..16]);
         let env = EnvelopeOut {
             format_version: FORMAT_VERSION,
@@ -367,28 +400,54 @@ impl Store {
             let _ = std::fs::remove_file(&tmp);
             return Err(CommitError::Rejected(format!("rename failed: {e}")));
         }
-        if let Err(e) = sync_dir(&self.dir) {
+        let ack = CommitAck {
+            revision,
+            payload_bytes: env.payload_bytes,
+            commit_id: commit_id.clone(),
+        };
+        let payload_sha256 = env.payload_sha256;
+        if let Err(e) = self.sync_commit_directory() {
             let msg = format!("directory sync failed after rename: {e}");
-            self.unknown = Some(msg.clone());
+            self.unknown = Some(PendingCommit {
+                reason: msg.clone(),
+                ack,
+                payload_sha256,
+            });
             return Err(CommitError::Unknown(msg));
         }
         self.revision = revision;
-        Ok(CommitAck {
-            revision,
-            commit_id,
-            payload_bytes: raw.get().len() as u64,
-        })
+        Ok(ack)
+    }
+
+    fn sync_commit_directory(&mut self) -> std::io::Result<()> {
+        #[cfg(test)]
+        if self.fail_directory_syncs != 0 {
+            self.fail_directory_syncs -= 1;
+            return Err(std::io::Error::other("injected directory sync failure"));
+        }
+        sync_dir(&self.dir)
     }
 
     /// Attempt to resolve an unknown commit by re-reading state.json.
     pub fn resolve_unknown(&mut self) -> Result<u64, String> {
+        if self.unknown.is_none() {
+            return Ok(self.revision);
+        }
+        self.resolve_pending().map(|ack| ack.revision)
+    }
+
+    pub(super) fn resolve_pending(&mut self) -> Result<CommitAck, String> {
+        let pending = self.unknown.as_ref().ok_or("no unresolved commit")?;
         let marker: ProjectMarker =
             serde_json::from_slice(&std::fs::read(Self::marker_path(&self.dir)).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
-        let (_, rev, _) = Self::read_state(&Self::state_path(&self.dir), &marker)?;
-        sync_dir(&self.dir).map_err(|e| e.to_string())?;
-        self.revision = rev;
-        self.unknown = None;
-        Ok(rev)
+        if marker.project_id != self.project_id || marker.store_id != self.store_id || marker.format_version > FORMAT_VERSION {
+            return Err("project.json changed during unresolved commit".into());
+        }
+        Self::read_state_versioned(&Self::state_path(&self.dir), &marker, Some(pending))?;
+        self.sync_commit_directory().map_err(|e| e.to_string())?;
+        let ack = self.unknown.take().expect("checked pending commit").ack;
+        self.revision = ack.revision;
+        Ok(ack)
     }
 
     fn backup(&self, target: &Path) -> std::io::Result<()> {

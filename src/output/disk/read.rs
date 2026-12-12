@@ -39,7 +39,9 @@ pub fn read_persisted_page(
     if newest_window {
         files.reverse();
     }
-    let mut out = Vec::new();
+    let mut out: Vec<DiskLine> = Vec::new();
+    let mut delivered = 0;
+    let mut gap = PendingGap::default();
     for path in files {
         let file = File::open(path)?;
         let mut accept = |line: &[u8]| {
@@ -48,9 +50,26 @@ pub fn read_persisted_page(
                 && run.is_none_or(|r| r == record.run)
                 && after_seq.is_none_or(|a| record.seq > a)
             {
+                if newest_window {
+                    // Reading backwards, a marker without its following record
+                    // is an interrupted append. Do not displace the newest line.
+                    if record.lost.is_some()
+                        && out
+                            .last()
+                            .is_none_or(|next| next.lost.is_some() || next.run != record.run || next.seq != record.seq)
+                    {
+                        return false;
+                    }
+                } else if let Some(n) = record.lost {
+                    gap.note(record, n);
+                    return false;
+                } else if let Some(marker) = gap.before(&record, after_seq, out.last()) {
+                    out.push(marker);
+                }
                 out.push(record);
+                delivered += 1;
             }
-            out.len() == tail
+            delivered == tail
         };
         let full = if newest_window {
             let mut reader = ReverseLines::new(file)?;
@@ -80,6 +99,36 @@ pub fn read_persisted_page(
         out.reverse();
     }
     Ok(out)
+}
+
+/// Older writers could enqueue a gap but lose the record sharing its seq.
+/// Hold at most one range across rotations, and only emit it with a real
+/// record. Thus an orphan at EOF cannot create a page that repeats forever,
+/// and N records produce at most N additional markers.
+#[derive(Default)]
+struct PendingGap(Option<(String, u64)>);
+
+impl PendingGap {
+    fn note(&mut self, marker: DiskLine, lost: u64) {
+        let start = marker.seq.saturating_sub(lost).max(1);
+        if let Some((run, first)) = &mut self.0
+            && *run == marker.run
+        {
+            *first = (*first).min(start);
+        } else {
+            self.0 = Some((marker.run, start));
+        }
+    }
+
+    fn before(&mut self, record: &DiskLine, after: Option<u64>, last: Option<&DiskLine>) -> Option<DiskLine> {
+        let (run, start) = self.0.take()?;
+        if run != record.run {
+            return None;
+        }
+        let previous = last.filter(|line| line.run == run).map(|line| line.seq).or(after).unwrap_or(0);
+        let lost = record.seq.saturating_sub(start.max(previous.saturating_add(1)));
+        (lost > 0).then(|| record.gap_before(lost))
+    }
 }
 
 /// Read backwards in fixed-size blocks, reconstructing UTF-8 only after finding a whole line.

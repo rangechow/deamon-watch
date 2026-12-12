@@ -1,7 +1,7 @@
 use super::auth::{Cap, Entry, Peer, authorize};
 use super::response::{ApiError, envelope, err};
 use super::server::Ctx;
-use crate::app::{Live, PROTOCOL_VERSION, op_view, service_views};
+use crate::app::{Live, PROTOCOL_VERSION, op_view};
 use crate::util::now_ms;
 use axum::Json;
 use axum::extract::{ConnectInfo, Query, State};
@@ -56,9 +56,13 @@ pub(super) async fn health(State(ctx): State<Ctx>, ConnectInfo(peer): ConnectInf
     let m = &ctx.m;
     // a response requires the core lock: proves the control state is responsive
     let t0 = std::time::Instant::now();
-    let restricted = m.lock().restricted.clone();
+    let (restricted, commits) = {
+        let c = m.lock();
+        (c.restricted.clone(), m.commit_stats(&c))
+    };
     Ok(Json(json!({
         "ok": restricted.is_none(),
+        "commits": commits,
         "restricted": restricted,
         "core_lock_ms": t0.elapsed().as_millis(),
         "loop_progress_age_ms": now_ms() - m.loop_progress_ms.load(std::sync::atomic::Ordering::Relaxed),
@@ -89,14 +93,14 @@ pub(super) async fn services(
             }
         }
     }
-    let c = m.lock();
-    let views = service_views(&c);
-    let ops: Vec<Value> = c.state.operations.iter().filter(|o| !o.is_terminal()).map(op_view).collect();
+    let c = m.service_snapshot();
+    let views = c.views();
+    let ops: Vec<Value> = c.operations.iter().map(op_view).collect();
     let mut j = envelope(m, None, "success", views.into_iter().map(|v| serde_json::to_value(v).unwrap()).collect());
     j.0["view_revision"] = json!(c.view_rev.to_string());
     j.0["state_revision"] = json!(c.state_revision.to_string());
-    j.0["config_revision"] = json!(c.candidate.config_revision);
-    j.0["observed_at_ms"] = json!(now_ms());
+    j.0["config_revision"] = json!(c.revision);
+    j.0["observed_at_ms"] = json!(c.observed_at_ms);
     j.0["message_budget"] = json!(m.budget.report());
     j.0["manager_status"] = json!(if let Some(r) = &c.restricted {
         format!("restricted: {r}")
@@ -105,15 +109,14 @@ pub(super) async fn services(
     } else {
         "serving".to_string()
     });
-    j.0["active_operations"] = json!(ops);
+    j.0["active_operations"] = Value::Array(ops);
     j.0["exiting_operation"] = json!(c.exiting);
     j.0["groups"] = json!(c.cfg.groups);
     j.0["tools_declared"] = json!(c.cfg.tools.keys().collect::<Vec<_>>());
     j.0["tasks_declared"] = json!(c.cfg.actions.keys().collect::<Vec<_>>());
-    let live = m.tools.lock().unwrap();
+    let live = m.tools.lock().unwrap().clone();
     j.0["running_tools"] = json!(
-        c.state
-            .tasks
+        c.tasks
             .iter()
             .rev()
             .take(50)

@@ -1,11 +1,13 @@
-use super::startup::{BootOpts, Handoff};
+mod handoff;
+
+use super::startup::BootOpts;
 use crate::app::ops::{interrupt_sequence_progress, record_cancellation, release_finished_task_pauses};
 use crate::app::{HangState, Live, M, Observation, register_service};
 use crate::config::{Management, Mode};
 use crate::platform::{self, ProcLookup};
-use crate::store::Store;
 use crate::store::model::*;
-use crate::util::{now_ms, now_rfc3339};
+use crate::util::now_ms;
+pub(super) use handoff::complete_handoff;
 
 /// Reconcile persisted control state with this new run. Returns services to start for
 /// the first time.
@@ -37,6 +39,7 @@ pub(super) async fn reconcile(m: &M, opts: &BootOpts, cand: &crate::config::Froz
     let digest = cand.candidate_digest.clone();
     let rev = cand.config_revision.clone();
     let mut abandoned = vec![];
+    let publications = handoff::interrupted_publications(m);
     m.persist(|c| {
         let now = now_ms();
         // end previous run records
@@ -68,7 +71,7 @@ pub(super) async fn reconcile(m: &M, opts: &BootOpts, cand: &crate::config::Froz
                 if let Some(record) = c.state.op_mut(&id) { record.result_pending = false; }
                 continue;
             }
-            let is_handoff_apply = apply_op.as_deref() == Some(id.as_str());
+            let is_handoff_apply = o.action == Action::Apply && apply_op.as_deref() == Some(id.as_str());
             if is_handoff_apply {
                 continue;
             }
@@ -133,6 +136,13 @@ pub(super) async fn reconcile(m: &M, opts: &BootOpts, cand: &crate::config::Froz
             }
             if is_exit {
                 abandoned.push(id.clone());
+            }
+        }
+        // A process can exit between the handoff commit and receipt publication.
+        // Verify those receipts before exposing the stored terminal operation.
+        for (id, confirmed) in publications {
+            if let Some(op) = c.state.op_mut(&id) {
+                handoff::settle(op, confirmed);
             }
         }
         // A new run releases only suppressions rooted at previous-run exits (completed,
@@ -270,36 +280,4 @@ pub(super) async fn reconcile(m: &M, opts: &BootOpts, cand: &crate::config::Froz
     }
     let _ = sel_err;
     Ok(initial)
-}
-
-pub(super) async fn complete_handoff(m: &M, h: &Handoff) {
-    let run = m.ident.manager_run_id.clone();
-    let ok = {
-        let c = m.lock();
-        c.state
-            .op(&h.apply_op)
-            .map(|o| o.extra.get("nonce").and_then(|v| v.as_str()) == Some(h.nonce.as_str()))
-            .unwrap_or(false)
-    };
-    let digest = m.lock().candidate.candidate_digest.clone();
-    let _ = m
-        .persist(|c| {
-            if let Some(o) = c.state.op_mut(&h.apply_op) {
-                o.phase = Phase::Terminal;
-                o.ended_ms = Some(now_ms());
-                if ok {
-                    o.outcome = Some(Outcome::Success);
-                    o.extra["stage"] = serde_json::json!("applied");
-                    o.extra["new_run_id"] = serde_json::json!(run);
-                    o.extra["applied_candidate"] = serde_json::json!(digest);
-                } else {
-                    o.outcome = Some(Outcome::Failed);
-                    o.error = Some("handoff nonce mismatch".into());
-                }
-            }
-        })
-        .await;
-    let rec = serde_json::json!({"kind": "config_apply_handoff", "operation_id": h.apply_op, "new_run_id": run, "applied": ok, "candidate_digest": digest, "at": now_rfc3339()});
-    let _ = Store::publish_receipt(&m.ident.deployment_root, &format!("../receipts/apply-{}", h.apply_op), &rec);
-    m.event("apply", &format!("config apply {} completed in new run {run}: applied={ok}", h.apply_op));
 }

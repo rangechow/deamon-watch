@@ -9,6 +9,7 @@
 //! after re-checking fences, intents and cancellation.
 
 pub mod budget;
+mod commits;
 pub mod hooks;
 pub mod lifecycle;
 mod manager;

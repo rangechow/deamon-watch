@@ -598,7 +598,7 @@ checksum = "75b325c5dbd37f80359721ad39aca5a29fb04c89279657cffdda8736d0c0b9d2"
 
 [[package]]
 name = "dw"
-version = "0.19.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -617,6 +617,7 @@ dependencies = [
  "libc",
  "portable-pty",
  "ratatui",
+ "rustix",
  "serde",
  "serde_json",
  "sha2 0.11.3",

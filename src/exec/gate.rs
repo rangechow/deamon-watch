@@ -1,4 +1,3 @@
-use crate::platform;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 
 pub const GATE_FD: RawFd = 3;
@@ -44,14 +43,36 @@ fn write_err(msg: &str) {
     }
 }
 
+// Systems without pipe2 must exclude just the short descriptor setup from
+// concurrent child creation. Multiple spawns are still allowed in parallel.
+#[cfg(not(target_os = "linux"))]
+static PIPE_SETUP: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+pub(crate) fn with_spawn_guard<T>(spawn: impl FnOnce() -> T) -> T {
+    #[cfg(not(target_os = "linux"))]
+    let _guard = PIPE_SETUP.read().unwrap_or_else(|e| e.into_inner());
+    spawn()
+}
+
 pub(super) fn pipe_cloexec() -> std::io::Result<(OwnedFd, OwnedFd)> {
+    #[cfg(not(target_os = "linux"))]
+    let _guard = PIPE_SETUP.write().unwrap_or_else(|e| e.into_inner());
     let mut fds = [0 as libc::c_int; 2];
-    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+    // A sibling fork between pipe() and F_SETFD could keep the exec-error
+    // writer open for the sibling's entire lifetime, preventing startup EOF.
+    #[cfg(target_os = "linux")]
+    let status = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) };
+    #[cfg(not(target_os = "linux"))]
+    let status = unsafe { libc::pipe(fds.as_mut_ptr()) };
+    if status != 0 {
         return Err(std::io::Error::last_os_error());
     }
     let (r, w) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
-    platform::set_cloexec(r.as_raw_fd(), true)?;
-    platform::set_cloexec(w.as_raw_fd(), true)?;
+    #[cfg(not(target_os = "linux"))]
+    {
+        crate::platform::set_cloexec(r.as_raw_fd(), true)?;
+        crate::platform::set_cloexec(w.as_raw_fd(), true)?;
+    }
     Ok((r, w))
 }
 
@@ -100,5 +121,20 @@ impl GateHandle {
     /// Drop without releasing: the runner reads EOF and exits without executing.
     pub fn abandon(&mut self) {
         self.fd = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn neither_end_of_a_gate_pipe_survives_an_unrelated_exec() {
+        let (read, write) = pipe_cloexec().unwrap();
+        for end in [read, write] {
+            let flags = unsafe { libc::fcntl(end.as_raw_fd(), libc::F_GETFD) };
+            assert!(flags >= 0);
+            assert_ne!(flags & libc::FD_CLOEXEC, 0);
+        }
     }
 }

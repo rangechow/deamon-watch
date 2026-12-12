@@ -36,13 +36,19 @@ pub struct LedgerReport {
 }
 
 #[derive(Default, Debug)]
+struct Holding {
+    reserved: u64,
+    used: u64,
+}
+
+#[derive(Default, Debug)]
 struct Pool {
     used: u64,
     reserved: u64,
     limit: u64,
     dropped: u64,
     /// Reserved or in-use slots per work item, so a release can never free someone else's.
-    holders: BTreeMap<String, u64>,
+    holders: BTreeMap<String, Holding>,
 }
 
 #[derive(Debug)]
@@ -73,11 +79,11 @@ impl Ledger {
     pub fn try_reserve(&self, class: Class, id: &str, n: u64) -> bool {
         let mut p = self.pools.lock().unwrap();
         let Some(pool) = p.get_mut(&class) else { return false };
-        if pool.used + pool.reserved + n > pool.limit {
+        if n > pool.limit - pool.used - pool.reserved {
             return false;
         }
         pool.reserved += n;
-        *pool.holders.entry(id.to_string()).or_default() += n;
+        pool.holders.entry(id.to_string()).or_default().reserved += n;
         true
     }
 
@@ -86,8 +92,10 @@ impl Ledger {
     pub fn commit(&self, class: Class, id: &str) {
         let mut p = self.pools.lock().unwrap();
         let Some(pool) = p.get_mut(&class) else { return };
-        let n = pool.holders.get(id).copied().unwrap_or(0);
-        pool.reserved = pool.reserved.saturating_sub(n);
+        let Some(holder) = pool.holders.get_mut(id) else { return };
+        let n = std::mem::take(&mut holder.reserved);
+        holder.used += n;
+        pool.reserved -= n;
         pool.used += n;
     }
 
@@ -95,8 +103,11 @@ impl Ledger {
     pub fn release(&self, class: Class, id: &str) {
         let mut p = self.pools.lock().unwrap();
         let Some(pool) = p.get_mut(&class) else { return };
-        let n = pool.holders.remove(id).unwrap_or(0);
-        pool.reserved = pool.reserved.saturating_sub(n);
+        let Some(holder) = pool.holders.get_mut(id) else { return };
+        pool.reserved -= std::mem::take(&mut holder.reserved);
+        if holder.used == 0 {
+            pool.holders.remove(id);
+        }
     }
 
     /// Free the slots of work whose completion has been delivered. An id that this ledger
@@ -104,11 +115,9 @@ impl Ledger {
     pub fn finish(&self, class: Class, id: &str) {
         let mut p = self.pools.lock().unwrap();
         let Some(pool) = p.get_mut(&class) else { return };
-        let Some(n) = pool.holders.remove(id) else { return };
-        // Reserved-but-never-committed slots come from `reserved`, committed ones from `used`.
-        let from_reserved = pool.reserved.min(n);
-        pool.reserved -= from_reserved;
-        pool.used = pool.used.saturating_sub(n - from_reserved);
+        let Some(holder) = pool.holders.remove(id) else { return };
+        pool.reserved -= holder.reserved;
+        pool.used -= holder.used;
     }
 
     /// Record a dropped item in a droppable class (output only).
@@ -123,7 +132,7 @@ impl Ledger {
     pub fn enter(&self, class: Class) -> bool {
         let mut p = self.pools.lock().unwrap();
         let Some(pool) = p.get_mut(&class) else { return false };
-        if pool.used >= pool.limit {
+        if pool.used + pool.reserved >= pool.limit {
             return false;
         }
         pool.used += 1;
@@ -132,8 +141,10 @@ impl Ledger {
 
     pub fn leave(&self, class: Class) {
         let mut p = self.pools.lock().unwrap();
-        if let Some(pool) = p.get_mut(&class) {
-            pool.used = pool.used.saturating_sub(1);
+        if let Some(pool) = p.get_mut(&class)
+            && pool.used > pool.holders.values().map(|h| h.used).sum::<u64>()
+        {
+            pool.used -= 1;
         }
     }
 
@@ -158,7 +169,7 @@ impl Ledger {
     pub fn completion_available(&self, n: u64) -> bool {
         let p = self.pools.lock().unwrap();
         p.get(&Class::Completion)
-            .map(|pool| pool.used + pool.reserved + n <= pool.limit)
+            .map(|pool| n <= pool.limit - pool.used - pool.reserved)
             .unwrap_or(false)
     }
 }
@@ -186,6 +197,29 @@ mod tests {
         let r = l.report();
         let c = r[&Class::Completion];
         assert_eq!((c.reserved, c.used, c.limit), (1, 0, 2));
+    }
+
+    #[test]
+    fn interleaved_completion_only_frees_the_owners_slots() {
+        use Class::Completion;
+        let ledger = Ledger::new(&[(Completion, 2)]);
+        for _ in 0..128 {
+            assert!(ledger.try_reserve(Completion, "a", 1));
+            ledger.commit(Completion, "a");
+            ledger.commit(Completion, "a");
+            assert!(ledger.try_reserve(Completion, "b", 1));
+            ledger.finish(Completion, "a");
+            ledger.finish(Completion, "a");
+            let pool = ledger.report()[&Completion];
+            assert_eq!((pool.used, pool.reserved), (0, 1));
+            ledger.commit(Completion, "b");
+            ledger.release(Completion, "b");
+            assert!(ledger.try_reserve(Completion, "b", 1));
+            ledger.release(Completion, "b");
+            assert_eq!(ledger.report()[&Completion].used, 1);
+            ledger.finish(Completion, "b");
+            assert!(ledger.completion_available(2));
+        }
     }
 
     #[test]

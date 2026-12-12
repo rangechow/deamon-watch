@@ -3,7 +3,7 @@
 
 use crate::app::{Core, HangState, M, observe};
 use crate::config::{self, FrozenCandidate, LoadOptions, ProjectConfig};
-use crate::store::{Store, model::ConfigRef};
+use crate::store::model::ConfigRef;
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -133,7 +133,8 @@ pub fn preview_reload(m: &M, files: &[PathBuf]) -> Result<(FrozenCandidate, Valu
 }
 
 pub async fn submit_reload(m: &M, files: &[PathBuf], confirm_digest: &str, expected_config_revision: &str) -> Result<Value, Error> {
-    let candidate = load_candidate(m, files)?;
+    let (manager, files) = (m.clone(), files.to_vec());
+    let candidate = super::config_io::blocking(move || load_candidate(&manager, &files)).await?;
     if candidate.candidate_digest != confirm_digest {
         return Err(("stale_plan".into(), "candidate changed since preview; preview again".into()));
     }
@@ -146,15 +147,21 @@ pub async fn submit_reload(m: &M, files: &[PathBuf], confirm_digest: &str, expec
 }
 
 async fn replace(m: &M, candidate: FrozenCandidate, expected: &str) -> Result<Value, Error> {
-    {
-        let mut c = m.lock();
+    let validate = |c: &Core, candidate: &FrozenCandidate| {
         if c.candidate.config_revision != expected {
             return Err(("stale_plan".into(), "running configuration changed since preview; preview again".into()));
         }
-        idle(&c)?;
-        check(&c, &candidate)?;
-        Store::publish_config(&m.ident.state_dir, &candidate.candidate_digest, &serde_json::to_vec(&candidate).unwrap())
-            .map_err(|e| ("storage_unavailable".into(), format!("publish candidate: {e}")))?;
+        idle(c)?;
+        check(c, candidate)
+    };
+    validate(&m.lock(), &candidate)?;
+    // The immutable file has no public effect until its reference commits.
+    // Recheck everything after the unlocked write, including concurrent reloads.
+    let candidate = super::config_io::publish(m, candidate).await?;
+    m.hooks().point("reload_candidate_written").await;
+    {
+        let mut c = m.lock();
+        validate(&c, &candidate)?;
         c.reloading = true;
         m.touch(&mut c);
     }
@@ -166,12 +173,10 @@ async fn replace(m: &M, candidate: FrozenCandidate, expected: &str) -> Result<Va
     let mut result = commit_and_publish(m, candidate).await;
     if let Ok(value) = &mut result {
         let admission = super::sidecars::activate(m, &sidecar_targets).await;
-        if let Some(ref admission) = admission {
-            if let crate::app::ops::Admission::Rejected { message, .. } = admission {
-                if let Some(warnings) = value["warnings"].as_array_mut() {
-                    warnings.push(json!(format!("configuration loaded; sidecar startup not admitted: {message}")));
-                }
-            }
+        if let Some(crate::app::ops::Admission::Rejected { message, .. }) = &admission
+            && let Some(warnings) = value["warnings"].as_array_mut()
+        {
+            warnings.push(json!(format!("configuration loaded; sidecar startup not admitted: {message}")));
         }
         value["sidecar_startup"] = serde_json::to_value(admission).unwrap();
     }

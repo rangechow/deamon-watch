@@ -19,7 +19,7 @@ pub fn err(code: &str, msg: impl Into<String>) -> ApiError {
         "invalid_request" | "config_invalid" => (StatusCode::BAD_REQUEST, "requires_user_action"),
         "forbidden" => (StatusCode::FORBIDDEN, "none"),
         "not_found" => (StatusCode::NOT_FOUND, "none"),
-        "conflict" | "stale_plan" | "stale_run" | "busy" | "confirmation_required" => (StatusCode::CONFLICT, "requires_user_action"),
+        "conflict" | "superseded" | "stale_plan" | "stale_run" | "busy" | "confirmation_required" => (StatusCode::CONFLICT, "requires_user_action"),
         "request_expired" | "cursor_expired" => (StatusCode::GONE, "none"),
         "capacity_exceeded" => (StatusCode::TOO_MANY_REQUESTS, "retry_read"),
         "unsupported" => (StatusCode::UNPROCESSABLE_ENTITY, "none"),

@@ -92,6 +92,14 @@ pub(crate) async fn reverify_tools(m: &M, targets: &[String]) -> (Vec<String>, V
 }
 
 pub async fn start_tool(m: &M, tool: &str, session: Option<String>, confirmed_plan_id: Option<String>) -> Result<serde_json::Value, (String, String)> {
+    let (manager, name) = (m.clone(), tool.to_owned());
+    // A disconnected client cannot leave a prepared tool without a cleanup owner.
+    tokio::spawn(async move { start_owned(&manager, &name, session, confirmed_plan_id).await })
+        .await
+        .map_err(|e| ("internal_error".into(), format!("tool admission worker failed: {e}")))?
+}
+
+async fn start_owned(m: &M, tool: &str, session: Option<String>, confirmed_plan_id: Option<String>) -> Result<serde_json::Value, (String, String)> {
     let cfg = m.cfg();
     let Some(t) = cfg.tools.get(tool).cloned() else {
         return Err(("not_found".into(), format!("unknown tool '{tool}'")));

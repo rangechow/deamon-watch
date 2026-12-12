@@ -11,15 +11,16 @@
 
 use super::{LogRecord, StreamKind};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
+use std::sync::mpsc::{SyncSender, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 mod read;
+mod retention;
 pub use read::{read_persisted, read_persisted_at, read_persisted_page};
 
 const MAX_OPEN_FILES: usize = 64;
@@ -40,6 +41,24 @@ pub struct DiskLine {
     /// Set on a synthetic line reporting records lost before reaching the disk.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lost: Option<u64>,
+}
+
+impl DiskLine {
+    /// The on-disk marker uses the following record's sequence number.
+    /// Keeping this encoding lets existing readers consume new logs.
+    fn gap_before(&self, lost: u64) -> Self {
+        Self {
+            run: self.run.clone(),
+            source_id: self.source_id.clone(),
+            seq: self.seq,
+            ts_ms: self.ts_ms,
+            stream: StreamKind::Event,
+            generation: None,
+            text: format!("[dw] {lost} record(s) were not persisted"),
+            truncated: false,
+            lost: Some(lost),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -69,6 +88,23 @@ impl Default for DiskLimits {
 
 struct Msg {
     line: DiskLine,
+    lost_before: u64,
+}
+
+impl Msg {
+    /// Serialize a gap and its record in the same rotation and append unit.
+    /// A crash or I/O failure can still interrupt the append, so cursor
+    /// readers also defer a trailing marker until a real record follows.
+    fn encode(&self) -> std::io::Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        if self.lost_before != 0 {
+            serde_json::to_writer(&mut bytes, &self.line.gap_before(self.lost_before))?;
+            bytes.push(b'\n');
+        }
+        serde_json::to_writer(&mut bytes, &self.line)?;
+        bytes.push(b'\n');
+        Ok(bytes)
+    }
 }
 
 #[derive(Default)]
@@ -79,6 +115,9 @@ struct Stats {
     /// Blocks skipped because free space fell below the low-water mark.
     low_space_skips: AtomicU64,
     open_files: AtomicU64,
+    operation_files: AtomicU64,
+    operation_bytes: AtomicU64,
+    operation_files_removed: AtomicU64,
 }
 
 /// Free bytes on the filesystem holding `path` (best effort; None when unknown).
@@ -96,6 +135,8 @@ pub fn free_bytes(path: &Path) -> Option<u64> {
 #[derive(Clone)]
 pub struct DiskSink {
     tx: SyncSender<Msg>,
+    sweeps: SyncSender<retention::Sweep>,
+    last_sweep: Arc<Mutex<Option<Instant>>>,
     run: Arc<str>,
     stats: Arc<Stats>,
     pending_loss: Arc<Mutex<HashMap<String, u64>>>,
@@ -119,19 +160,47 @@ impl DiskSink {
     pub fn start(dir: &Path, run_id: &str, limits: DiskLimits) -> std::io::Result<DiskSink> {
         std::fs::create_dir_all(dir)?;
         let (tx, rx) = sync_channel::<Msg>(limits.queue.max(1));
+        // Keep housekeeping independent of log bursts and the low-water gate.
+        let (sweeps, pending) = sync_channel::<retention::Sweep>(1);
+        let pending_loss = Arc::new(Mutex::new(HashMap::<String, u64>::new()));
+        let losses = pending_loss.clone();
         let stats = Arc::new(Stats::default());
         let last_error = Arc::new(Mutex::new(None));
         let (st, le, d) = (stats.clone(), last_error.clone(), dir.to_path_buf());
         std::thread::Builder::new().name("dw-output-disk".into()).spawn(move || {
             let mut files: HashMap<String, (std::fs::File, u64, Instant)> = HashMap::new();
+            // Writer failures must carry forward in receive order, including
+            // when more records have already been accepted by the channel.
+            let mut unwritten = HashMap::<String, u64>::new();
             loop {
+                if let Ok(sweep) = pending.try_recv() {
+                    losses
+                        .lock()
+                        .unwrap()
+                        .retain(|source, _| !source.strip_prefix("op:").is_some_and(|id| sweep.eligible(id)));
+                    unwritten.retain(|source, _| !source.strip_prefix("op:").is_some_and(|id| sweep.eligible(id)));
+                    match sweep.run(&d, limits.max_age_secs, |stem| {
+                        files.remove(stem);
+                    }) {
+                        Ok(report) => {
+                            st.operation_files.store(report.files as u64, Ordering::Relaxed);
+                            st.operation_bytes.store(report.bytes, Ordering::Relaxed);
+                            st.operation_files_removed.fetch_add(report.removed, Ordering::Relaxed);
+                        }
+                        Err(error) => {
+                            st.errors.fetch_add(1, Ordering::Relaxed);
+                            *le.lock().unwrap() = Some(format!("cannot prune operation logs: {error}"));
+                        }
+                    }
+                }
                 files.retain(|_, (_, _, used)| used.elapsed() < IDLE_CLOSE);
                 st.open_files.store(files.len() as u64, Ordering::Relaxed);
-                let m = match rx.recv_timeout(Duration::from_secs(1)) {
+                let mut m = match rx.recv_timeout(Duration::from_secs(1)) {
                     Ok(m) => m,
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
                     Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                 };
+                m.lost_before = m.lost_before.saturating_add(unwritten.remove(&m.line.source_id).unwrap_or_default());
                 // Low-water protection: once the disk is nearly full, stop persisting output
                 // (control state is written elsewhere and keeps working). The skip is counted
                 // and reported, never silent.
@@ -141,6 +210,7 @@ impl DiskSink {
                 {
                     st.low_space_skips.fetch_add(1, Ordering::Relaxed);
                     st.dropped.fetch_add(1, Ordering::Relaxed);
+                    unwritten.insert(m.line.source_id, m.lost_before.saturating_add(1));
                     let _ = le.lock().map(|mut g| {
                         if g.is_none() {
                             *g = Some(format!(
@@ -152,9 +222,8 @@ impl DiskSink {
                     continue;
                 }
                 let name = sanitize(&m.line.source_id);
-                let mut bytes = serde_json::to_vec(&m.line).unwrap_or_default();
-                bytes.push(b'\n');
                 let r = (|| -> std::io::Result<()> {
+                    let bytes = m.encode()?;
                     let path = d.join(format!("{name}.ndjson"));
                     if !files.contains_key(&name) {
                         if files.len() >= MAX_OPEN_FILES
@@ -185,10 +254,12 @@ impl DiskSink {
                 })();
                 match r {
                     Ok(()) => {
-                        st.written.fetch_add(1, Ordering::Relaxed);
+                        st.written.fetch_add(1 + u64::from(m.lost_before != 0), Ordering::Relaxed);
                     }
                     Err(e) => {
                         st.errors.fetch_add(1, Ordering::Relaxed);
+                        st.dropped.fetch_add(1, Ordering::Relaxed);
+                        unwritten.insert(m.line.source_id, m.lost_before.saturating_add(1));
                         *le.lock().unwrap() = Some(e.to_string());
                         files.remove(&name);
                     }
@@ -198,34 +269,30 @@ impl DiskSink {
         })?;
         Ok(DiskSink {
             tx,
+            sweeps,
+            last_sweep: Arc::new(Mutex::new(None)),
             run: Arc::from(run_id),
             stats,
-            pending_loss: Arc::new(Mutex::new(HashMap::new())),
+            pending_loss,
             last_error,
             dir: dir.to_path_buf(),
         })
     }
 
+    pub(crate) fn prune_due(&self) -> bool {
+        self.last_sweep.lock().unwrap().is_none_or(|at| at.elapsed() >= retention::SWEEP_INTERVAL)
+    }
+
+    /// Called by manager housekeeping after taking a single consistent view of
+    /// unresolved operation IDs. The writer owns all filesystem work.
+    pub(crate) fn prune_operations(&self, through: u64, keep: BTreeSet<String>) {
+        if self.sweeps.try_send(retention::Sweep { through, keep }).is_ok() {
+            *self.last_sweep.lock().unwrap() = Some(Instant::now());
+        }
+    }
+
     /// Enqueue without blocking.
     pub fn record(&self, r: &LogRecord) {
-        // report earlier losses for this source first
-        let lost = self.pending_loss.lock().unwrap().remove(&r.source_id);
-        if let Some(n) = lost {
-            let gap = DiskLine {
-                run: self.run.to_string(),
-                source_id: r.source_id.clone(),
-                seq: r.seq,
-                ts_ms: r.ts_ms,
-                stream: StreamKind::Event,
-                generation: None,
-                text: format!("[dw] {n} record(s) were not persisted (disk writer overloaded)"),
-                truncated: false,
-                lost: Some(n),
-            };
-            if self.tx.try_send(Msg { line: gap }).is_err() {
-                *self.pending_loss.lock().unwrap().entry(r.source_id.clone()).or_default() += n;
-            }
-        }
         let line = DiskLine {
             run: self.run.to_string(),
             source_id: r.source_id.clone(),
@@ -237,12 +304,13 @@ impl DiskSink {
             truncated: r.truncated,
             lost: None,
         };
-        match self.tx.try_send(Msg { line }) {
-            Ok(()) => {}
-            Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {
-                self.stats.dropped.fetch_add(1, Ordering::Relaxed);
-                *self.pending_loss.lock().unwrap().entry(r.source_id.clone()).or_default() += 1;
-            }
+        // One slot carries both the loss count and its record. Even a queue
+        // with capacity one can recover from saturation without losing either.
+        let mut losses = self.pending_loss.lock().unwrap();
+        let lost_before = losses.remove(&r.source_id).unwrap_or_default();
+        if self.tx.try_send(Msg { line, lost_before }).is_err() {
+            self.stats.dropped.fetch_add(1, Ordering::Relaxed);
+            losses.insert(r.source_id.clone(), lost_before.saturating_add(1));
         }
     }
 
@@ -254,6 +322,9 @@ impl DiskSink {
             "errors": self.stats.errors.load(Ordering::Relaxed),
             "low_space_skips": self.stats.low_space_skips.load(Ordering::Relaxed),
             "open_files": self.stats.open_files.load(Ordering::Relaxed),
+            "operation_files_at_sweep": self.stats.operation_files.load(Ordering::Relaxed),
+            "operation_bytes_at_sweep": self.stats.operation_bytes.load(Ordering::Relaxed),
+            "operation_files_removed": self.stats.operation_files_removed.load(Ordering::Relaxed),
             "free_bytes": free_bytes(&self.dir),
             "last_error": self.last_error.lock().unwrap().clone(),
         })
@@ -294,7 +365,8 @@ pub fn prune_by_age(dir: &Path, max_age_secs: u64) -> usize {
             let p = e.path();
             let name = e.file_name().to_string_lossy().into_owned();
             // never delete the file currently being written
-            if !name.ends_with(".ndjson")
+            if !name.starts_with("op_op-")
+                && !name.ends_with(".ndjson")
                 && name.contains(".ndjson.")
                 && let Ok(md) = e.metadata()
                 && md.modified().map(|m| m < cutoff).unwrap_or(false)
@@ -334,6 +406,83 @@ mod tests {
             text: format!("line {seq} 中文"),
             truncated: false,
         }
+    }
+
+    #[test]
+    fn one_queue_slot_and_one_file_rotation_cover_the_gap_and_record() {
+        let d = tempfile::tempdir().unwrap();
+        let mut sink = DiskSink::start(
+            d.path(),
+            "run",
+            DiskLimits {
+                queue: 1,
+                max_file_bytes: 1, // force rotation between every pair of messages
+                low_water_bytes: 0,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        // Hold the first message ourselves so the next two are deterministically
+        // rejected, then forward the accepted units to the real disk writer.
+        let (tx, rx) = sync_channel(1);
+        let writer = std::mem::replace(&mut sink.tx, tx);
+        for seq in 1..=3 {
+            sink.record(&rec(seq, "x"));
+        }
+        assert!(writer.send(rx.try_recv().unwrap()).is_ok());
+        sink.record(&rec(4, "x"));
+        let next = rx.try_recv().unwrap();
+        assert_eq!((next.line.seq, next.lost_before), (4, 2));
+        assert!(writer.send(next).is_ok());
+        assert!(rx.try_recv().is_err());
+        assert_eq!(sink.stats.dropped.load(Ordering::Relaxed), 2);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while sink.stats.written.load(Ordering::Relaxed) < 3 {
+            assert!(Instant::now() < deadline, "{}", sink.status());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let body = std::fs::read_to_string(d.path().join("x.ndjson")).unwrap();
+        let lines: Vec<DiskLine> = body.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+        assert_eq!(lines.len(), 2);
+        assert_eq!((lines[0].seq, lines[0].lost), (4, Some(2)));
+        assert_eq!((lines[1].seq, lines[1].lost), (4, None));
+    }
+
+    #[test]
+    fn writer_sweeps_previous_runs_and_closes_unlinked_handles_without_waiting_for_rotation() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        let old = std::time::SystemTime::now() - Duration::from_secs(100);
+        std::fs::File::create(d.join("op_op-1.ndjson")).unwrap().set_modified(old).unwrap();
+        let sink = DiskSink::start(
+            d,
+            "run-2",
+            DiskLimits {
+                max_age_secs: 30,
+                low_water_bytes: 0,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let wait = |v: &AtomicU64, n| {
+            let deadline = Instant::now() + Duration::from_secs(4);
+            while v.load(Ordering::Relaxed) != n {
+                assert!(Instant::now() < deadline, "writer did not reach {n}: {}", sink.status());
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        sink.record(&rec(1, "op:op-2"));
+        wait(&sink.stats.written, 1);
+        let path = d.join("op_op-2.ndjson");
+        std::fs::File::options().write(true).open(&path).unwrap().set_modified(old).unwrap();
+        assert!(sink.prune_due());
+        sink.prune_operations(2, BTreeSet::new());
+        assert!(!sink.prune_due());
+        wait(&sink.stats.operation_files_removed, 2);
+        assert!(!path.exists());
+        sink.record(&rec(2, "op:op-2"));
+        wait(&sink.stats.written, 2);
+        assert_eq!(read_persisted(d, "op:op-2", 10, None).unwrap()[0].seq, 2);
     }
 
     #[test]

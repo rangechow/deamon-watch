@@ -1,5 +1,6 @@
 use super::checks::{decode_checks, hang_disabled};
 use super::command::{CmdKind, Steps, decode_command};
+use super::configs::decode_configs;
 use super::daemon::decode_daemon;
 use super::diagnostics::Ctx;
 use super::environment::{env_files, env_layer, interpolate};
@@ -44,6 +45,7 @@ pub(super) fn decode_service(
             "checks",
             "recovery",
             "logs",
+            "configs",
             "hooks",
         ],
     )?;
@@ -210,6 +212,7 @@ pub(super) fn decode_service(
         cx.err("invalid_value", None, &o.p("recovery.on_hang"), "on_hang: restart requires checks.hang");
     }
     let logs = decode_logs(cx, &o, &cwd, &senv, res, sid);
+    let configs = decode_configs(cx, &o, &cwd, &senv, res, sid);
     let hooks = decode_hooks(cx, o.get("hooks"), &o.p("hooks"), &cwd, &senv, res);
     let display_name = o.str_opt(cx, "display_name").unwrap_or_else(|| sid.to_string());
     let resource_key = o.str_opt(cx, "resource_key");
@@ -232,6 +235,7 @@ pub(super) fn decode_service(
         hang_check,
         recovery,
         logs,
+        configs,
         hooks,
     })
 }

@@ -1,6 +1,7 @@
 //! Validate partial default templates and apply them before service resolution.
 
 use super::checks::decode_checks;
+use super::configs::decode_configs;
 use super::daemon::{decode_confirmation, decode_daemon};
 use super::diagnostics::{ConfigError, Ctx};
 use super::fields::Obj;
@@ -26,6 +27,7 @@ pub(super) fn validate_defaults(cx: &mut Ctx, node: Option<&Node>, root: &Path, 
             "daemon",
             "checks",
             "logs",
+            "configs",
             "hooks",
             "recovery",
             "stop_timeout",
@@ -58,6 +60,7 @@ pub(super) fn validate_defaults(cx: &mut Ctx, node: Option<&Node>, root: &Path, 
         decode_daemon(&mut partial, d, "defaults.daemon", root, env, Management::Managed, res);
     }
     decode_checks(&mut partial, o.get("checks"), "defaults.checks", root, env, res);
+    decode_configs(&mut partial, &o, root, env, res, "service");
     decode_hooks(&mut partial, o.get("hooks"), "defaults.hooks", root, env, res);
     cx.errors.extend(partial.errors.into_iter().filter(|e| e.code != "missing_env"));
     // Log lists replace as a whole, so each entry must be complete even in a template.
@@ -77,7 +80,7 @@ pub(super) fn apply_defaults(defaults: Option<&Node>, svc: &Node, path: &str, er
     let mode = svc.get("mode").or_else(|| d.get("mode"));
     let daemon_mode = mode.is_some_and(|n| matches!(&n.kind, NodeKind::Scalar(Scalar::Str(s)) if s == "daemon"));
     let mut template = vec![];
-    for key in ["allow_runtime_args", "mode", "recovery", "checks", "logs", "hooks", "daemon"] {
+    for key in ["allow_runtime_args", "mode", "recovery", "checks", "logs", "configs", "hooks", "daemon"] {
         if (key != "daemon" || daemon_mode)
             && let Some(n) = d.get(key)
         {

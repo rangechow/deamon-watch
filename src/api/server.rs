@@ -1,5 +1,6 @@
 use super::auth::{Entry, Peer};
 use super::config::{config, config_apply, config_preview, config_reload, config_reload_preview};
+use super::config_files::config_files;
 use super::logs::{events, log_sources, logs};
 use super::manager::{manager_recover, shutdown, storage_retry};
 use super::operations::{cancel_op, get_op, get_request, list_ops, list_suppressions, plans, recovery, release_suppression, submit};
@@ -59,6 +60,7 @@ fn router(ctx: Ctx) -> Router {
         .route("/v1/service-verbs", get(verbs))
         .route("/v1/dependencies", get(dependencies))
         .route("/v1/config", get(config))
+        .route("/v1/config-files", get(config_files))
         .route("/v1/config/preview", post(config_preview))
         .route("/v1/config/apply", post(config_apply))
         .route("/v1/config/reload-preview", post(config_reload_preview))

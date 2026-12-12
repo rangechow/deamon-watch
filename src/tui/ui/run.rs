@@ -1,10 +1,10 @@
 //! Frontend lifecycle: reconnect manager-owned context; exiting a client preserves it.
 use super::Ui;
 use crate::client::Client;
-use crate::tui::background::{Cmd, Msg, background};
+use crate::tui::background::{Cmd, background};
+use crate::tui::inbox;
 use ratatui::crossterm::event::{self, Event};
 use serde_json::json;
-use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 pub fn run(project: Option<String>, read_only: bool) -> i32 {
@@ -38,36 +38,48 @@ pub fn run_with_session(project: Option<String>, read_only: bool, session_id: Op
         }
     };
     let sid = session["session_id"].as_str().unwrap_or_default().to_string();
-    let (msg_tx, msg_rx) = mpsc::channel::<Msg>();
-    let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel::<Cmd>();
+    let (msg_tx, mut msg_rx) = inbox::channel();
+    let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel::<Cmd>(256);
     rt.spawn(background(client.clone(), msg_tx, cmd_rx, sid.clone()));
     let mut ui = Ui::new(project, read_only || session["read_only"] == true, session);
     ui.restore_context();
-    let _ = cmd_tx.send(Cmd::Activity(ui.context()));
+    let _ = cmd_tx.try_send(Cmd::Activity(ui.context()));
     let mut terminal = ratatui::init();
     ui.size = event_size();
     let mut last_source = String::new();
     let mut dirty = false;
     let mut last_activity = Instant::now() - Duration::from_secs(1);
     let code = loop {
-        while let Ok(m) = msg_rx.try_recv() {
+        for m in msg_rx.batch() {
             ui.apply(m, &cmd_tx);
         }
         if ui.session_ended.is_some() {
             break 0;
         }
+        ui.flush_terminal_updates(&cmd_tx);
         let src = ui.current_source();
         if src != last_source && !src.is_empty() {
             ui.log_generation += 1;
             ui.log_lines.clear();
             ui.log_scroll = 0;
-            let _ = cmd_tx.send(Cmd::Follow {
-                generation: ui.log_generation,
-                source: src.clone(),
-            });
-            last_source = src;
+            if cmd_tx
+                .try_send(Cmd::Follow {
+                    generation: ui.log_generation,
+                    source: src.clone(),
+                })
+                .is_ok()
+            {
+                last_source = src;
+            }
         }
         let _ = terminal.draw(|f| ui.draw(f));
+        // This thread is the only sender. Leave keyboard events in the input
+        // stream until we can forward the next key without losing its sequence.
+        // Continue draining replies and redrawing while a terminal is stalled.
+        if cmd_tx.capacity() == 0 && !cmd_tx.is_closed() {
+            std::thread::sleep(Duration::from_millis(10));
+            continue;
+        }
         if event::poll(Duration::from_millis(50)).unwrap_or(false) {
             match event::read() {
                 Ok(Event::Key(k)) if k.kind == event::KeyEventKind::Press => {
@@ -78,24 +90,18 @@ pub fn run_with_session(project: Option<String>, read_only: bool, session_id: Op
                 }
                 Ok(Event::Resize(c, r)) => {
                     ui.size = (c, r);
-                    if ui.term_lease {
-                        let _ = cmd_tx.send(Cmd::TermSend(crate::terminal::TermClientFrame::Resize {
-                            cols: c.saturating_sub(2),
-                            rows: r.saturating_sub(5),
-                        }));
-                    }
+                    ui.request_terminal_resize(&cmd_tx);
                 }
                 _ => {}
             }
         }
         // Only actual keyboard activity extends idle time. Polling and tool output do not.
-        if dirty && last_activity.elapsed() >= Duration::from_millis(250) {
-            let _ = cmd_tx.send(Cmd::Activity(ui.context()));
+        if dirty && last_activity.elapsed() >= Duration::from_millis(250) && cmd_tx.try_send(Cmd::Activity(ui.context())).is_ok() {
             last_activity = Instant::now();
             dirty = false;
         }
     };
-    let _ = cmd_tx.send(Cmd::Detach);
+    let _ = cmd_tx.try_send(Cmd::Detach);
     ratatui::restore();
     let result = if code == 10 {
         rt.block_on(client.delete(&format!("/v1/frontend-sessions/{sid}"))).map(|_| ())

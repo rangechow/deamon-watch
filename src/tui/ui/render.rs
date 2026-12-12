@@ -82,13 +82,22 @@ impl Ui {
             Some((t, n)) if t.elapsed() < Duration::from_secs(6) => n.clone(),
             _ => match self.focus {
                 Focus::Tool => " Ctrl-A Esc: back to dw │ Ctrl-A Ctrl-A: send Ctrl-A │ keys go to the tool".into(),
+                Focus::About => " Esc close │ ↑↓/PgUp/PgDn scroll │ Home/End │ ? help".into(),
                 Focus::Detail | Focus::Operations | Focus::Help => " ↑↓/PgUp/PgDn scroll │ Home/End │ Enter/Esc close │ d detail │ o operations".into(),
-                _ if area.width < 52 => " ↑↓ select │ v view │ ? help │ q quit".into(),
-                _ if self.panel == Panel::Detail && area.width < 92 => " ↑↓ select │ ← logs │ PgUp/PgDn scroll │ ? help │ q quit".into(),
-                _ if self.panel == Panel::Detail => " ↑↓ select │ ← logs │ PgUp/PgDn scroll │ Home/End │ Enter popup │ +/- zoom │ ? help │ q quit".into(),
-                _ if area.width < 80 => " ↑↓ select │ → detail │ Tab source │ ? help │ q quit".into(),
-                _ if area.width < 120 => " ↑↓ select │ → detail │ Tab source │ o ops │ r restart │ ? help │ q quit".into(),
-                _ => " ↑↓ select │ v view │ Enter popup │ o ops │ s/x/r/L control │ Tab source │ f follow │ / filter │ +/- zoom │ ? help │ q quit".into(),
+                _ if self.browser.is_some() && area.width < 70 => " ↑↓ Enter │ ⌫ up │ Tab source │ R refresh │ Esc back".into(),
+                _ if self.browser.is_some() && area.width < 108 => " ↑↓ move │ Enter open │ Backspace up │ Tab source │ R refresh │ Esc back".into(),
+                _ if self.browser.is_some() => " ↑↓/PgUp/PgDn move │ Enter open │ Backspace up │ Tab source │ R refresh │ +/- zoom │ Esc back │ ? help".into(),
+                _ if area.width < 48 => " ↑↓ │ A About │ ? help │ q quit".into(),
+                _ if area.width < 66 => " ↑↓ select │ v view │ A About │ ? help │ q quit".into(),
+                _ if self.panel == Panel::Detail && area.width < 102 => " ↑↓ select │ ← logs │ PgUp/PgDn scroll │ A About │ ? help │ q quit".into(),
+                _ if self.panel == Panel::Detail => {
+                    " ↑↓ select │ ← logs │ PgUp/PgDn scroll │ Home/End │ Enter popup │ +/- zoom │ A About │ ? help │ q quit".into()
+                }
+                _ if area.width < 80 => " ↑↓ select │ → detail │ Tab source │ A About │ ? help │ q quit".into(),
+                _ if area.width < 130 => " ↑↓ move │ → detail │ Tab source │ o ops │ r restart │ A About │ ? help │ q quit".into(),
+                _ => {
+                    " ↑↓ select │ v view │ d detail │ o ops │ s/x/r/L control │ Tab source │ f follow │ / filter │ +/- zoom │ A About │ ? help │ q quit".into()
+                }
             },
         };
         f.render_widget(Paragraph::new(foot).style(Style::default().fg(Color::White).bg(Color::DarkGray)), rows[2]);

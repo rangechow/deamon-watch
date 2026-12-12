@@ -17,13 +17,16 @@ pub(super) async fn log_sources(State(ctx): State<Ctx>, ConnectInfo(peer): Conne
     let items = ctx.m.logs.list().into_iter().map(|s| serde_json::to_value(s).unwrap()).collect();
     let mut j = envelope(&ctx.m, None, "success", items);
     if let Some(d) = ctx.m.logs.disk() {
-        j.0["persistence"] = d.status();
-        j.0["persisted_files"] = json!(crate::output::disk::list_persisted(&d.dir));
+        let (status, files) = tokio::task::spawn_blocking(move || (d.status(), crate::output::disk::list_persisted(&d.dir)))
+            .await
+            .map_err(|e| err("internal_error", e.to_string()))?;
+        j.0["persistence"] = status;
+        j.0["persisted_files"] = json!(files);
     }
     Ok(j)
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 pub(super) struct LogQ {
     tail: Option<usize>,
     after: Option<u64>,
@@ -90,15 +93,16 @@ fn persisted_body_blocking(dir: &std::path::Path, source: &str, q: LogQ) -> std:
     // A cursor means "continue from here": return the next records in reading order.
     // Without one, `tail` means "the newest N lines" (what a human asked for).
 
-    let mut lines = crate::output::disk::read_persisted_page(dir, source, want, q.run.as_deref(), q.after, q.after.is_none() && q.limit.is_none())?;
-    if q.limit.is_some() {
-        lines.truncate(limit);
-    }
+    let lines = if want == 0 {
+        Vec::new()
+    } else {
+        crate::output::disk::read_persisted_page(dir, source, want, q.run.as_deref(), q.after, q.after.is_none() && q.limit.is_none())?
+    };
     let mut out = String::new();
-    let last = lines.last().map(|l| l.seq).unwrap_or(0);
+    let last = lines.iter().rev().find(|l| l.lost.is_none()).map(|l| l.seq).or(q.after).unwrap_or(0);
     for l in lines {
         let f = if let Some(n) = l.lost {
-            json!({"type": "gap", "source_id": l.source_id, "from_seq": 0, "to_seq": 0, "reason": format!("{n} record(s) not persisted"), "run": l.run})
+            json!({"type": "gap", "source_id": l.source_id, "from_seq": l.seq.saturating_sub(n).max(1), "to_seq": l.seq.saturating_sub(1), "reason": format!("{n} record(s) not persisted"), "run": l.run})
         } else {
             json!({"type": "record", "run": l.run, "record": {"source_id": l.source_id, "seq": l.seq, "ts_ms": l.ts_ms, "stream": l.stream, "generation": l.generation, "text": l.text, "truncated": l.truncated}})
         };
@@ -110,38 +114,39 @@ fn persisted_body_blocking(dir: &std::path::Path, source: &str, q: LogQ) -> std:
     Ok(out)
 }
 
-fn stream_logs_src(m: &M, src: std::sync::Arc<crate::output::LogSource>, q: LogQ) -> Result<Response, ApiError> {
-    let follow = q.follow.unwrap_or(false);
-    let tail = if q.after.is_none() { Some(q.tail.unwrap_or(200)) } else { q.tail };
-    if !follow {
-        let page = src.history(q.after, tail, 5000);
-        let mut out = String::new();
-        if let Some((a, b)) = page.gap {
-            out.push_str(
-                &serde_json::to_string(&LogFrame::Gap {
-                    source_id: src.id().to_string(),
-                    from_seq: a,
-                    to_seq: b,
-                    reason: "evicted".into(),
-                })
-                .unwrap(),
-            );
-            out.push('\n');
-        }
-        for r in page.records {
-            out.push_str(&serde_json::to_string(&LogFrame::Record { record: r }).unwrap());
-            out.push('\n');
-        }
+fn memory_body(src: &crate::output::LogSource, q: LogQ) -> String {
+    // Explicit limit starts a page in reading order, just like persisted history.
+    // CLI also sends its default tail=100 even for cursor requests.
+    let tail = (q.after.is_none() && q.limit.is_none()).then_some(q.tail.unwrap_or(200));
+    let page = src.history(q.after, tail, q.limit.unwrap_or(5000).min(5000));
+    let last = page.records.last().map(|r| r.seq).or(q.after).unwrap_or(0);
+    let mut out = String::new();
+    if let Some((a, b)) = page.gap {
         out.push_str(
-            &serde_json::to_string(&LogFrame::End {
+            &serde_json::to_string(&LogFrame::Gap {
                 source_id: src.id().to_string(),
-                last_seq: page.high_water,
+                from_seq: a,
+                to_seq: b,
+                reason: "evicted".into(),
             })
             .unwrap(),
         );
         out.push('\n');
-        return Ok(([("content-type", "application/x-ndjson")], out).into_response());
     }
+    for r in page.records {
+        out.push_str(&serde_json::to_string(&LogFrame::Record { record: r }).unwrap());
+        out.push('\n');
+    }
+    out.push_str(&json!({"type": "end", "source_id": src.id(), "last_seq": last, "high_water": page.high_water}).to_string());
+    out.push('\n');
+    out
+}
+
+fn stream_logs_src(m: &M, src: std::sync::Arc<crate::output::LogSource>, q: LogQ) -> Result<Response, ApiError> {
+    if !q.follow.unwrap_or(false) {
+        return Ok(([("content-type", "application/x-ndjson")], memory_body(&src, q)).into_response());
+    }
+    let tail = if q.after.is_none() { Some(q.tail.unwrap_or(200)) } else { q.tail };
     let mut sub = src.subscribe(q.after, tail);
     let shutdown = m.shutdown.clone();
     let stream = async_stream(move |tx: tokio::sync::mpsc::Sender<Result<bytes::Bytes, std::io::Error>>| async move {
@@ -185,11 +190,150 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::output::{LogLimits, LogSource, StreamKind};
     use std::io::Write;
     use std::sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     };
+
+    fn frames(body: &str) -> Vec<Value> {
+        body.lines().map(|line| serde_json::from_str(line).unwrap()).collect()
+    }
+
+    #[test]
+    fn memory_pagination_returns_the_delivered_cursor_and_never_skips_a_page() {
+        let src = LogSource::new("x", LogLimits::default());
+        for _ in 0..6_000 {
+            src.push(StreamKind::Stdout, None, "line", false);
+        }
+        let read = |after, limit| {
+            frames(&memory_body(
+                &src,
+                LogQ {
+                    after,
+                    limit,
+                    tail: Some(100),
+                    ..Default::default()
+                },
+            ))
+        };
+        let first = read(Some(0), Some(10_000));
+        assert_eq!(first.len(), 5001);
+        assert_eq!(first[4999]["record"]["seq"], 5000);
+        assert_eq!(first[5000]["last_seq"], 5000);
+        assert_eq!(first[5000]["high_water"], 6000);
+        let second = read(first[5000]["last_seq"].as_u64(), Some(2));
+        assert_eq!(second.len(), 3);
+        assert_eq!(second[0]["record"]["seq"], 5001);
+        assert_eq!(second[2]["last_seq"], 5002);
+        for (after, limit) in [(6000, 1), (6001, 2), (10, 0)] {
+            let empty = read(Some(after), Some(limit));
+            assert_eq!(empty.len(), 1);
+            assert_eq!(empty[0]["last_seq"], after);
+        }
+        assert_eq!(read(None, None)[0]["record"]["seq"], 5901);
+        assert_eq!(read(None, Some(2))[0]["record"]["seq"], 1);
+    }
+
+    #[test]
+    fn expired_cursor_reports_a_gap_and_advances_only_over_delivered_records() {
+        let src = LogSource::new(
+            "x",
+            LogLimits {
+                history_records: 2,
+                ..Default::default()
+            },
+        );
+        for _ in 0..5 {
+            src.push(StreamKind::Stdout, None, "line", false);
+        }
+        let page = frames(&memory_body(
+            &src,
+            LogQ {
+                after: Some(1),
+                limit: Some(1),
+                ..Default::default()
+            },
+        ));
+        assert_eq!(page[0]["type"], "gap");
+        assert_eq!(page[0]["from_seq"], 2);
+        assert_eq!(page[0]["to_seq"], 3);
+        assert_eq!(page[1]["record"]["seq"], 4);
+        assert_eq!(page[2]["last_seq"], 4);
+    }
+
+    #[test]
+    fn persisted_loss_marker_cannot_skip_the_record_at_the_same_seq() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut record = json!({"source_id":"x","run":"r","seq":4,"stream":"stdout","text":"ok","ts_ms":0});
+        let mut gap = record.clone();
+        gap["lost"] = json!(2);
+        let mut lines = format!("{gap}\n{record}\n");
+        record["seq"] = json!(5);
+        lines.push_str(&format!("{record}\n"));
+        std::fs::write(dir.path().join("x.ndjson"), lines).unwrap();
+        let page = |after, limit| {
+            frames(
+                &persisted_body_blocking(
+                    dir.path(),
+                    "x",
+                    LogQ {
+                        after: Some(after),
+                        limit: Some(limit),
+                        ..Default::default()
+                    },
+                )
+                .unwrap(),
+            )
+        };
+        let first = page(1, 1);
+        assert_eq!(first[0]["type"], "gap");
+        assert_eq!(first[0]["from_seq"], 2);
+        assert_eq!(first[0]["to_seq"], 3);
+        assert_eq!(first[1]["record"]["seq"], 4);
+        assert_eq!(first[2]["last_seq"], 4);
+        assert_eq!(page(4, 1)[0]["record"]["seq"], 5);
+        assert_eq!(page(5, 1)[0]["last_seq"], 5);
+        assert_eq!(page(1, 0)[0]["last_seq"], 1);
+    }
+
+    #[test]
+    fn persisted_orphan_waits_for_a_record_and_excess_markers_are_bounded() {
+        let dir = tempfile::tempdir().unwrap();
+        let gap = json!({"source_id":"x","run":"r","seq":4,"stream":"event","text":"loss","ts_ms":0,"lost":2});
+        let real = json!({"source_id":"x","run":"r","seq":4,"stream":"stdout","text":"ok","ts_ms":0});
+        std::fs::write(dir.path().join("x.ndjson.1"), format!("{gap}\n").repeat(1024)).unwrap();
+        let page = |after| {
+            frames(
+                &persisted_body_blocking(
+                    dir.path(),
+                    "x",
+                    LogQ {
+                        after: Some(after),
+                        limit: Some(1),
+                        ..Default::default()
+                    },
+                )
+                .unwrap(),
+            )
+        };
+        let pending = page(3);
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0]["type"], "end");
+        assert_eq!(pending[0]["last_seq"], 3);
+        std::fs::write(dir.path().join("x.ndjson"), format!("{real}\n")).unwrap();
+        let next = page(3);
+        assert_eq!(next.len(), 2);
+        assert_eq!(next[0]["record"]["seq"], 4);
+        assert_eq!(next[1]["last_seq"], 4);
+        let full = page(1);
+        assert_eq!(full.len(), 3);
+        assert_eq!(full[0]["from_seq"], 2);
+        assert_eq!(full[0]["to_seq"], 3);
+        assert_eq!(full[1]["record"]["seq"], 4);
+        assert_eq!(full[2]["last_seq"], 4);
+    }
 
     #[tokio::test(flavor = "current_thread")]
     async fn slow_persisted_read_leaves_the_runtime_available() {

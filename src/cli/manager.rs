@@ -137,9 +137,18 @@ pub(super) async fn cmd_apply(files: Vec<PathBuf>, yes: bool, wait: bool, wait_t
             if nc.run_id() != old_run {
                 if let Ok(ov) = nc.get(&format!("/v1/operations/{op}")).await {
                     let o = &ov["items"][0];
-                    if o["phase"] == "terminal" {
-                        let applied =
-                            o["outcome"] == "success" && o["extra"]["applied_candidate"] == digest.as_str() && nc.hello["candidate_digest"] == digest.as_str();
+                    if o["phase"] == "terminal" && o["result_pending"] != true {
+                        let applied = o["outcome"] == "success"
+                            && o["action"] == "apply"
+                            && o["manager_run_id"] == old_run
+                            && o["extra"]["stage"] == "applied"
+                            && o["extra"]["new_run_id"] == nc.run_id()
+                            && o["extra"]["applied_candidate"] == digest
+                            && nc.hello["candidate_digest"] == digest
+                            && nc.hello["store_id"] == cl.hello["store_id"]
+                            && nc.hello["deployment_id"] == cl.hello["deployment_id"]
+                            && nc.hello["project_id"] == cl.hello["project_id"]
+                            && nc.hello["launch_mode"] == cl.hello["launch_mode"];
                         out.print(&ov, |_| {
                             format!(
                                 "config apply {op}: {} (new run {}, pid {})",

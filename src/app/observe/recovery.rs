@@ -47,7 +47,7 @@ pub(super) async fn maybe_reset_stable_window(m: &M, sid: &str) {
     let Some((uptime, used, next)) = decision else { return };
     let applied = m
         .persist(move |c| {
-            if c.reloading || crate::app::ops::blocking_drain(&c, &[sid.into()]).is_some() {
+            if c.reloading || crate::app::ops::blocking_drain(c, &[sid.into()]).is_some() {
                 return false;
             }
             let Some(r) = c.state.services.get_mut(sid) else { return false };
@@ -92,10 +92,17 @@ pub async fn reconsider(m: &M, sid: &str) {
 pub async fn consider_recovery(m: &M, sid: &str, hang: bool) {
     let cfg;
     let config_revision;
+    let hang_evidence;
     let decision: Result<Source, Vec<String>> = {
         let c = m.lock();
         cfg = c.cfg.clone();
         config_revision = c.candidate.config_revision.clone();
+        hang_evidence = if hang {
+            let Some(proof) = super::hang::evidence(&c, sid) else { return };
+            Some(proof)
+        } else {
+            None
+        };
         let Some(s) = cfg.services.get(sid) else { return };
         let mut why = vec![];
         let Some(r) = c.state.services.get(sid).filter(|r| r.included) else { return };
@@ -237,13 +244,17 @@ pub async fn consider_recovery(m: &M, sid: &str, hang: bool) {
             } else {
                 None
             };
+            let mut extra = serde_json::json!({"trigger": if hang {"hang"} else {"absent"}, "recovery_config_revision": config_revision, "resume_stop_operation_id": resume_stop});
+            if let Some(proof) = hang_evidence {
+                extra["hang_evidence"] = proof;
+            }
             let int = Internal {
                 action,
                 source,
                 targets: vec![sid.to_string()],
                 attempt: source != Source::Resume,
                 params: BTreeMap::new(),
-                extra: serde_json::json!({"trigger": if hang {"hang"} else {"absent"}, "recovery_config_revision": config_revision, "resume_stop_operation_id": resume_stop}),
+                extra,
             };
             match admit(m, int, None, None, Some(s.recovery.confirm_timeout.0 + 120_000)).await {
                 Admission::Accepted { operation_id } => m.event("recovery", &format!("{sid}: {:?} operation {operation_id} accepted", source)),

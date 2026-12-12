@@ -249,18 +249,23 @@ pub(super) async fn apply_verdict(m: &M, sid: &str, inst: &InstanceRecord, genr:
         if c.reloading {
             return;
         }
-        let cur_inst = c.state.services.get(sid).and_then(|r| r.instance.as_ref()).map(|i| i.instance_id.clone());
+        let same_instance = c.state.services.get(sid).and_then(|r| r.instance.as_ref()).is_some_and(|current| {
+            current.generation == inst.generation
+                && current.instance_id == inst.instance_id
+                && current.pid == inst.pid
+                && current.os_identity == inst.os_identity
+        });
         let started = c.rt(sid).started_at_ms;
         let rt = c.rt(sid);
         let Some(hs) = rt.hang.as_mut() else { return };
-        if hs.generation != genr || cur_inst.as_deref() != Some(inst.instance_id.as_str()) {
+        if hs.generation != genr || !same_instance {
             return; // stale result: different instance or check generation
         }
         hs.last_at_ms = now_ms();
         hs.last_reason = v.1.clone();
         fold_instance_verdict(hs, &inst.instance_id, v.0, h.failure_threshold, h.success_threshold);
         let in_grace = now_ms() - started < h.startup_grace.0 as i64;
-        let t = hs.confirmed_instance_id.as_deref() == Some(inst.instance_id.as_str()) && hs.confirmed_hung == Some(true) && !in_grace;
+        let t = !in_grace && super::hang::failed_streak(hs, &inst.instance_id, h.failure_threshold);
         m.touch(&mut c);
         t
     };
@@ -323,6 +328,23 @@ mod tests {
 
     fn hs() -> HangState {
         HangState::new(true)
+    }
+
+    #[test]
+    fn historical_hang_cannot_authorize_a_restart_without_a_current_failed_streak() {
+        let mut h = hs();
+        for (verdict, authorized) in [
+            (Verdict::Fail, false),
+            (Verdict::Fail, true),
+            (Verdict::Pass, false),
+            (Verdict::Unknown, false),
+            (Verdict::Fail, false),
+            (Verdict::Fail, true),
+        ] {
+            fold_instance_verdict(&mut h, "a", verdict, 2, 2);
+            assert_eq!(super::super::hang::failed_streak(&h, "a", 2), authorized);
+            assert!(!super::super::hang::failed_streak(&h, "b", 2));
+        }
     }
 
     #[test]

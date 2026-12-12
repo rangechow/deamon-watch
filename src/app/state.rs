@@ -124,6 +124,8 @@ pub struct ExitInfo {
 pub struct SvcRt {
     /// In-memory dispatch fence: incremented by stop/cancel/exit/group failure.
     pub epoch: u64,
+    /// The failed strong component revoked subsequent business steps of this operation.
+    pub failed_group_op: Option<String>,
     /// Operation currently owning the target.
     pub claim: Option<String>,
     pub obs: Observation,
@@ -179,7 +181,7 @@ impl Core {
 }
 
 /// Register a service the first time it is explicitly included.
-pub fn register_service(state: &mut State, sid: &str, mode: Mode, limit: u32) -> ServiceRecord {
+pub fn register_service(_state: &mut State, sid: &str, mode: Mode, limit: u32) -> ServiceRecord {
     ServiceRecord {
         service_id: sid.to_string(),
         uid: new_id(&format!("svc-{sid}")),
@@ -195,14 +197,4 @@ pub fn register_service(state: &mut State, sid: &str, mode: Mode, limit: u32) ->
         registered_ms: now_ms(),
         mode,
     }
-    .tap(|_| state.id_seq += 0)
 }
-
-trait Tap: Sized {
-    fn tap(self, f: impl FnOnce(&Self)) -> Self {
-        f(&self);
-        self
-    }
-}
-
-impl<T> Tap for T {}

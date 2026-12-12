@@ -77,6 +77,8 @@ flowchart LR
 
 从 dw 0.11.0 起，`@all` / `group:all` 是选择阶段的内置回退：不存在显式 groups.all 时，按当前 services 声明顺序展开全部服务，与其他选择按首次出现去重。显式 groups.all 保留既有成员与空组错误，裸 all 仍按服务/组 ID 解析；空项目及空选择报错。该逻辑不向 ProjectConfig.groups 注入合成分组，不改变冻结格式，不增加组成员嵌套或 after 隐式引用；各操作继续冻结准入时的目标集合并校验管理范围。热加载后下一次选择读取新配置。启动显式范围、控制、等待与退出共享选择器，退出保留原有排序及后台范围验证，TUI 的 @all 筛选遵循相同优先级。
 
+从 dw 0.21.0 起，`configs` 和 `defaults.configs` 沿用日志列表的继承、覆盖和清空规则。每项包含同一服务内唯一的 `id` 和字面 `path`。解析时先绑定服务 ID，再展开服务环境，最后相对服务工作目录定位。校验、启动和配置热加载都只处理声明，浏览的文件不参与配置候选摘要。有效列表非空时冻结候选使用格式 5，空列表在序列化时省略。目录和文件在[浏览请求](07-API-AND-CLIENTS.md#6-查询分页与两类等待)到达时读取。
+
 从 dw 0.12.0 起，服务及 `defaults.hooks` 接受 `on_down`、`on_up`、`on_hang`、`on_recovery_exhausted` 状态通知。按字段继承命令、超时、环境和重复间隔，数组整体替换；每层都校验未知字段和显式非法值。每个有效通知必须有非空 `command`，使用退出码响应，禁止嵌套 before/after_success/after_failure/cleanup。timeout 默认 up 为 10 秒、其他为 30 秒；repeat_interval 仅 down/exhausted 可用且必须为正时长。通知普通参数参与服务 ID 绑定，cwd/env 沿用服务命令规则。公开配置显示平铺 command 数组并脱敏 env，内部冻结保存完整执行对象；空 hooks 在序列化时省略，旧候选摘要与 schema 2 保持兼容。旧服务级 hooks.prepare 等动作步骤仍拒绝。
 
 配置覆盖没有“删除 mapping 键”的隐式操作符。需要移除服务时，在构成最终配置的文件中移除其定义；设置 enabled=false 只禁用自动行为，不等同解除管理。管理方式变更须让最终配置满足目标模式的结构约束，不用残留旧模式配置猜测如何迁移。

@@ -280,7 +280,7 @@ pub fn spawn_tool(task_id: &str, spec: ToolSpec) -> Result<Arc<TerminalTask>, St
     if !spec.cwd.is_dir() {
         return Err(format!("cwd is not a directory: {}", spec.cwd.display()));
     }
-    let mut child = pair.slave.spawn_command(cmd).map_err(|e| format!("spawn {:?}: {e}", spec.argv[0]))?;
+    let mut child = crate::exec::with_spawn_guard(|| pair.slave.spawn_command(cmd)).map_err(|e| format!("spawn {:?}: {e}", spec.argv[0]))?;
     // Close our copy of the slave so the reader sees EOF once the tool
     // (and its descendants) close the terminal.
     drop(pair.slave);
@@ -630,7 +630,7 @@ pub(crate) fn spawn_piped(task_id: &str, spec: ToolSpec) -> Result<Arc<TerminalT
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .process_group(0);
-    let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+    let mut child = crate::exec::with_spawn_guard(|| cmd.spawn()).map_err(|e| e.to_string())?;
     let stdin = child.stdin.take().unwrap();
     let stdout = child.stdout.take().unwrap();
     let pid = Some(child.id() as i32);

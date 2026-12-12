@@ -1,6 +1,6 @@
 //! One-level command steps shared by lifecycle commands and maintenance commands.
 
-use super::gate::{run_gated, run_steps};
+use super::gate::{GateAction, run_gated_action, run_steps};
 use super::request::build_request;
 use super::service::{item, uid_of};
 use crate::app::M;
@@ -46,7 +46,7 @@ pub(crate) async fn closing_steps(
     }
     for (i, cleanup) in command.cleanup.iter().enumerate() {
         let step_label = format!("{label}.cleanup[{i}]");
-        let result = run_plain_step(m, op_id, sid, &step_label, cleanup, cleanup.timeout_or(60_000).dur(), true).await;
+        let result = run_plain_step(m, op_id, sid, &step_label, cleanup, cleanup.timeout_or(60_000).dur(), GateAction::Cleanup).await;
         if result.outcome != Some(Outcome::Success) || result.cleanup.as_deref() == Some("incomplete") {
             let reason = result
                 .message
@@ -77,7 +77,7 @@ pub(crate) async fn run_command(
     allow_cancelled: bool,
 ) -> (TargetResult, Vec<CleanupFailure>) {
     let mut it = match run_steps(m, op_id, Some(sid), "before", &command.before, allow_cancelled).await {
-        Ok(()) => run_plain_step(m, op_id, sid, label, command, timeout, allow_cancelled).await,
+        Ok(()) => run_plain_step(m, op_id, sid, label, command, timeout, GateAction::Command { allow_cancelled }).await,
         Err(e) => {
             let mut it = item(sid, &uid_of(m, sid));
             it.outcome = Some(if !allow_cancelled && m.lock().state.op(op_id).is_some_and(|o| o.cancel_requested) {
@@ -96,12 +96,13 @@ pub(crate) async fn run_command(
     (it, failures)
 }
 
-async fn run_plain_step(m: &M, op_id: &str, sid: &str, label: &str, command: &CommandSpec, timeout: Duration, allow_cancelled: bool) -> TargetResult {
+async fn run_plain_step(m: &M, op_id: &str, sid: &str, label: &str, command: &CommandSpec, timeout: Duration, action: GateAction) -> TargetResult {
     let req = command.response.is_structured().then(|| {
         let c = m.lock();
         build_request(m, &c, sid, ScriptAction::Restart, Some(op_id), Some(label), None, timeout, command.response)
     });
-    let g = run_gated(m, op_id, Some(sid), label, command, req.as_ref(), None, timeout, allow_cancelled).await;
+    let g = run_gated_action(m, op_id, Some(sid), label, command, req.as_ref(), None, timeout, action).await;
+    let allow_cancelled = action.allow_cancelled();
     let ok = g.ok(&command.success_exit_codes);
     let mut it = item(sid, &uid_of(m, sid));
     let cancelled = g.res.as_ref().is_some_and(|r| r.cancelled) || (!allow_cancelled && m.lock().state.op(op_id).is_some_and(|o| o.cancel_requested));

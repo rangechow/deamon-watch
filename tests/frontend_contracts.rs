@@ -81,6 +81,13 @@ tools:
         assert!(o.status.success(), "{args:?}: {}", String::from_utf8_lossy(&o.stderr));
         serde_json::from_slice(&o.stdout).unwrap()
     }
+    fn reload(&self, overlay: &str) {
+        // Keep the exact root used at startup, including the /var prefix on macOS.
+        let base = self.work.path().join("dw.yaml");
+        let layer = self.work.path().join("overlay.yaml");
+        std::fs::write(&layer, overlay).unwrap();
+        self.ok(&["config", "reload", "-f", base.to_str().unwrap(), "-f", layer.to_str().unwrap(), "--yes"]);
+    }
     fn until(&self, mut f: impl FnMut() -> bool) {
         let deadline = Instant::now() + Duration::from_secs(10);
         while !f() {
@@ -360,6 +367,15 @@ fn real_tui_table_metrics_popups_and_restart_results_keep_logs_visible() {
         rows[table].contains("PID") && rows[table].contains("CPU%") && rows[table].contains("MEM"),
         "{screen}"
     );
+    tui.wait("A About");
+    tui.send(b"A");
+    tui.wait("About dw");
+    tui.wait(concat!("dw ", env!("CARGO_PKG_VERSION")));
+    tui.wait("https://github.com/rangechow/deamon-watch");
+    tui.wait("selected: a");
+    tui.send(b"\x1b");
+    tui.wait_absent("About dw");
+    tui.wait("log: svc:a");
     // Unlike the popup, the lower detail view leaves the service list interactive.
     tui.send(b"\x1b[C");
     tui.wait("detail: a");
@@ -401,6 +417,113 @@ fn real_tui_table_metrics_popups_and_restart_results_keep_logs_visible() {
     tui.wait("log: svc:b");
     tui.send(b"q");
     assert_eq!(tui.finish(), 0);
+}
+
+#[test]
+fn read_only_config_api_limits_previews_to_the_declared_source_and_revision() {
+    let e = Env::with_config(|work| {
+        std::fs::create_dir(work.join("private-conf")).unwrap();
+        std::fs::write(work.join("private-conf/app.ini"), "only-in-file=42\n").unwrap();
+        std::fs::write(work.join("outside.ini"), "not-declared").unwrap();
+        r#"
+schema_version: 2
+project_id: frontend-contracts
+services:
+  a:
+    enabled: false
+    mode: foreground
+    foreground: {run: {command: [/bin/sleep, '300']}}
+    configs: [{id: main, path: private-conf}]
+"#
+        .into()
+    });
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let reader = rt.block_on(dw::client::Client::connect(Some("frontend-contracts"), false)).unwrap();
+    let get = |path: &str| {
+        rt.block_on(reader.get(path)).map_err(|error| match error {
+            dw::client::ClientError::Api { code, body, .. } => {
+                assert_eq!(body["items"], serde_json::json!([]));
+                code
+            }
+            other => panic!("{other}"),
+        })
+    };
+    let snapshot = get("/v1/services").unwrap();
+    assert_eq!(snapshot["items"][0]["config_sources"], serde_json::json!(["main"]));
+    assert!(!snapshot.to_string().contains("private-conf"));
+    let revision = snapshot["config_revision"].as_str().unwrap();
+    let request = |service: &str, source: &str, path: &str| get(&format!("/v1/config-files?service={service}&source={source}&revision={revision}&path={path}"));
+    let directory = request("a", "main", "").unwrap();
+    assert_eq!(directory["items"][0]["entries"][0]["name"], "app.ini");
+    assert_eq!(request("a", "main", "app.ini").unwrap()["items"][0]["text"], "only-in-file=42\n");
+    for response in [&reader.hello, &snapshot, &directory, &get("/v1/config").unwrap()] {
+        assert!(!response.to_string().contains("only-in-file"));
+    }
+    assert_eq!(request("unknown", "main", "app.ini").unwrap_err(), "not_found");
+    assert_eq!(request("a", "unknown", "app.ini").unwrap_err(), "not_found");
+    assert_eq!(request("a", "main", "%2E%2E%2Foutside.ini").unwrap_err(), "invalid_request");
+
+    e.reload("services:\n  a: {configs: []}\n");
+    assert_eq!(request("a", "main", "app.ini").unwrap_err(), "conflict");
+    assert!(get("/v1/services").unwrap()["items"][0].get("config_sources").is_none());
+}
+
+#[test]
+fn real_tui_browses_service_configs_and_keeps_previews_out_of_logs_and_sessions() {
+    let e = Env::with_config(|work| {
+        let app = work.join("app");
+        std::fs::create_dir_all(app.join("conf/nested")).unwrap();
+        std::fs::write(app.join("conf/nested/base.ini"), "base=true\n").unwrap();
+        std::fs::write(app.join("conf/nested/port +&%.ini"), "preview-only=first\n").unwrap();
+        std::fs::write(app.join("other.ini"), "preview-only=other\n").unwrap();
+        r#"
+schema_version: 2
+project_id: frontend-contracts
+services:
+  a:
+    mode: foreground
+    cwd: app
+    foreground: {run: {command: [/bin/sh, -c, 'echo retained-service-log; exec /bin/sleep 300']}, stop_timeout: 1s}
+    configs: [{id: main, path: conf}, {id: extra, path: other.ini}]
+"#
+        .into()
+    });
+    let mut tui = Frontend::open(&e, None);
+    tui.wait("retained-service-log");
+    tui.send(b"c");
+    tui.wait("nested");
+    tui.send(b"\r");
+    tui.wait("port +&%.ini");
+    tui.send(b"j\r");
+    tui.wait("preview-only=first");
+    std::fs::write(e.work.path().join("app/conf/nested/port +&%.ini"), "preview-only=updated\n").unwrap();
+    tui.send(b"R");
+    tui.wait("preview-only=updated");
+    tui.send(b"\x7f");
+    tui.wait("base.ini");
+    tui.send(b"\t");
+    tui.wait("preview-only=other");
+    tui.send(b"\x1b");
+    tui.wait("retained-service-log");
+    assert!(!tui.text().contains("preview-only"));
+
+    // Wait for the new service declaration in the same frontend before browsing the replaced source.
+    std::fs::write(e.work.path().join("app/revised.ini"), "preview-only=reloaded\n").unwrap();
+    e.until(|| e.json(&["status"])["items"][0]["operation"].is_null());
+    e.reload("services:\n  a: {display_name: revised-app, configs: [{id: main, path: revised.ini}]}\n");
+    tui.send(b"v");
+    tui.wait("revised-app");
+    tui.send(b"vc");
+    tui.wait("preview-only=reloaded");
+    tui.send(b"q");
+    assert_eq!(tui.finish(), 0);
+    assert!(!e.json(&["session", "list"]).to_string().contains("preview-only"));
+    let logs = e.run(&["logs", "--service", "a"]);
+    let text = String::from_utf8_lossy(&logs.stdout);
+    assert!(
+        logs.status.success() && text.contains("retained-service-log") && !text.contains("preview-only"),
+        "{text}"
+    );
 }
 
 #[test]

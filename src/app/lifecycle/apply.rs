@@ -2,7 +2,7 @@ use super::shutdown::begin_checked_exit;
 use crate::app::M;
 use crate::app::ops::Admission;
 use crate::config::{self, LoadOptions, Mode};
-use crate::store::Store;
+
 use crate::store::model::*;
 use std::path::PathBuf;
 
@@ -65,12 +65,12 @@ pub fn preview_apply(m: &M, files: &[PathBuf]) -> Result<(crate::config::FrozenC
 }
 
 pub async fn submit_apply(m: &M, files: &[PathBuf], confirm_digest: &str, request_id: Option<String>) -> Result<Admission, (String, String)> {
-    let (cand, _) = preview_apply(m, files)?;
+    let (manager, files) = (m.clone(), files.to_vec());
+    let (cand, _) = super::config_io::blocking(move || preview_apply(&manager, &files)).await?;
     if cand.candidate_digest != confirm_digest {
         return Err(("stale_plan".into(), "candidate changed since preview; preview again".into()));
     }
-    let bytes = serde_json::to_vec(&cand).unwrap();
-    Store::publish_config(&m.ident.state_dir, &cand.candidate_digest, &bytes).map_err(|e| ("storage_unavailable".to_string(), e.to_string()))?;
+    let cand = super::config_io::publish(m, cand).await?;
     let apply = serde_json::json!({"candidate_digest": cand.candidate_digest, "config_revision": cand.config_revision, "old_run_id": m.ident.manager_run_id});
     Ok(begin_checked_exit(m, vec![], false, Some(apply), request_id, Some(&cand.config)).await)
 }

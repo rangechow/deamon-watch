@@ -1800,6 +1800,30 @@ fn persisted_log_pagination_and_retention() {
     assert!(!seqs2.is_empty(), "{page2}");
     assert!(seqs2.iter().all(|s| *s > last), "cursor must advance: {seqs2:?} after {last}");
     assert!(!seqs.iter().any(|s| seqs2.contains(s)), "pages must not overlap");
+    // The default CLI tail must not override the page limit or the delivered
+    // cursor in either reader. Follow end.last_seq through the empty page.
+    for persisted in [false, true] {
+        let mut cursor = 0;
+        let mut delivered = Vec::new();
+        for count in [11, 11, 8, 0] {
+            let after = cursor.to_string();
+            let mut args = vec!["logs", "--service", "a", "--after", &after, "--limit", "11", "--format", "json"];
+            if persisted {
+                args.push("--persisted");
+            }
+            let (code, out, err) = e.dw(&args);
+            assert_eq!(code, 0, "{out}{err}");
+            assert!(err.is_empty(), "{err}");
+            let mut frames: Vec<Value> = out.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+            let end = frames.pop().unwrap();
+            assert_eq!(end["type"], "end");
+            assert_eq!(frames.len(), count);
+            delivered.extend(frames.iter().map(|v| v["record"]["seq"].as_u64().unwrap()));
+            cursor = end["last_seq"].as_u64().unwrap();
+            assert_eq!(Some(&cursor), delivered.last());
+        }
+        assert_eq!(delivered, (1..=30).collect::<Vec<_>>());
+    }
     let (code, _, _) = e.dw(&["manager", "shutdown", "--wait"]);
     assert_eq!(code, 0);
 }

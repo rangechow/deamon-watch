@@ -229,6 +229,75 @@ fn lower_panel_switches_without_stealing_selection_or_losing_logs() {
 }
 
 #[test]
+fn about_shows_the_client_version_and_download_url_even_without_services() {
+    let (mut u, tx, mut rx) = ui();
+    u.apply(Msg::Snapshot(state(&[])), &tx);
+    u.on_key(key(KeyCode::Char('A')), &tx);
+    assert_eq!(u.focus, Focus::About);
+    let rows = lines(&frame(&mut u, 80, 24));
+    println!("About (80x24):\n{}", rows.join("\n"));
+    for text in ["About", env!("CARGO_PKG_VERSION"), "Download", "https://github.com/rangechow/deamon-watch"] {
+        assert!(rows.iter().any(|row| row.contains(text)), "missing {text}: {rows:#?}");
+    }
+    for (w, h) in [(1, 1), (8, 4), (32, 10)] {
+        frame(&mut u, w, h);
+    }
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn about_popup_blocks_commands_and_preserves_the_session_context() {
+    let (mut u, tx, mut rx) = ui();
+    populated(&mut u);
+    u.marked.insert("a".into());
+    u.log_source_idx = 1;
+    u.filter = Some("business".into());
+    let context = u.context();
+    for exit in [KeyCode::Esc, KeyCode::Enter, KeyCode::Char('q'), KeyCode::Char('A')] {
+        u.on_key(key(KeyCode::Char('A')), &tx);
+        for ch in ['r', 's', 'x', 'p', 'f', 'w', 'C', '/', ' ', 'v', 'm', 'a'] {
+            u.on_key(key(KeyCode::Char(ch)), &tx);
+        }
+        assert_eq!(u.focus, Focus::About);
+        assert_eq!(u.context(), context);
+        assert!(!u.log_paused && !u.log_wrap);
+        assert_eq!(u.on_key(key(exit), &tx), None);
+        assert_eq!(u.focus, Focus::List);
+    }
+    assert!(render(&mut u).contains("business-log-message"));
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn about_scrolls_independently_over_the_config_browser() {
+    let (mut u, tx, mut rx) = ui();
+    u.snap["items"][0]["config_sources"] = json!(["main"]);
+    u.on_key(key(KeyCode::Right), &tx);
+    u.on_key(key(KeyCode::Char('c')), &tx);
+    assert!(matches!(rx.try_recv().unwrap(), Cmd::Browse { .. }));
+    u.on_key(key(KeyCode::Char('A')), &tx);
+    assert_eq!(u.focus, Focus::About);
+    for (down, up) in [
+        (KeyCode::Down, KeyCode::Up),
+        (KeyCode::PageDown, KeyCode::PageUp),
+        (KeyCode::End, KeyCode::Home),
+    ] {
+        u.on_key(key(down), &tx);
+        frame(&mut u, 32, 7);
+        assert!(u.popup_scroll > 0);
+        u.on_key(key(up), &tx);
+        assert_eq!(u.popup_scroll, 0);
+    }
+    u.on_key(key(KeyCode::Tab), &tx);
+    u.on_key(key(KeyCode::Esc), &tx);
+    assert_eq!(u.focus, Focus::List);
+    assert!(render(&mut u).contains("config: b:main"));
+    u.on_key(key(KeyCode::Esc), &tx);
+    assert!(render(&mut u).contains("detail: b"));
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
 fn detail_scroll_is_independent_clamped_and_reset_on_navigation() {
     let (mut u, tx, _) = ui();
     u.snap["items"][0]["blockers"] = json!((0..36).map(|i| format!("reason-{i:02}")).collect::<Vec<_>>());

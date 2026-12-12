@@ -1,6 +1,6 @@
 use super::handoff::spawn_handoff_helper;
 use super::tools::finish_tool_record;
-use crate::app::ops::{Admission, Internal, admit};
+use crate::app::ops::{Admission, Internal, reserve_exit};
 use crate::app::{Core, M, ServeOutcome, svc};
 use crate::config::Mode;
 use crate::store::model::*;
@@ -98,61 +98,64 @@ pub(super) async fn try_begin_exit(
             });
         }
     }
-    let (targets, keep, stop_list) = {
-        let c = m.lock();
-        if let Some(e) = &c.exiting {
-            return Ok(Admission::Existing { operation_id: e.clone() });
-        }
-        let mut t = vec![];
-        let mut keep = vec![];
-        let mut stop_list = vec![];
-        for (sid, r) in &c.state.services {
-            if !r.included {
-                continue;
-            }
-            let is_fg = cfg.services.get(sid).map(|s| s.mode == Mode::Foreground).unwrap_or(r.mode == Mode::Foreground);
-            if is_fg {
-                t.push(sid.clone());
-            } else if requested.iter().any(|d| d == sid) {
-                t.push(sid.clone());
-                stop_list.push(sid.clone());
-            } else {
-                keep.push(sid.clone());
-            }
-        }
-        // A requested id that is not an included background service cannot be honoured; the
-        // expansion must match the current scope exactly rather than quietly stop something
-        // else (or nothing).
-        for d in &requested {
-            let ok = cfg.services.get(d).map(|s| s.mode == Mode::Daemon).unwrap_or(false) && c.state.services.get(d).map(|r| r.included).unwrap_or(false);
-            if !ok {
-                return Ok(Admission::Rejected {
-                    code: "invalid_request".into(),
-                    message: format!("'{d}' is not an included background service"),
-                    blocking_operation: None,
-                });
-            }
-        }
-        (t, keep, stop_list)
-    };
-    let action = if apply.is_some() { Action::Apply } else { Action::Exit };
-    // Freeze the *expanded* per-service list into the operation snapshot: anything newly
-    // included after this point is not part of this exit.
-    let extra = serde_json::json!({
-        "stop_foreground": targets.iter().filter(|t| !stop_list.contains(t)).collect::<Vec<_>>(),
-        "stop_daemons": stop_list,
-        "keep_daemons": keep,
-        "stage": "exit_preparing",
-        "apply": apply,
-        "nonce": random_hex128(),
-        "launch_mode": m.ident.launch_mode,
-    });
-    // fence + exiting flag before persistence
-    let op_id_hint = {
+    let response = {
         let mut c = m.lock();
         if c.reloading || !Arc::ptr_eq(&cfg, &c.cfg) {
             return Err(());
         }
+        let (targets, keep, stop_list) = {
+            let mut t = vec![];
+            let mut keep = vec![];
+            let mut stop_list = vec![];
+            for (sid, r) in &c.state.services {
+                if !r.included {
+                    continue;
+                }
+                let is_fg = cfg.services.get(sid).map(|s| s.mode == Mode::Foreground).unwrap_or(r.mode == Mode::Foreground);
+                if is_fg {
+                    t.push(sid.clone());
+                } else if requested.iter().any(|d| d == sid) {
+                    t.push(sid.clone());
+                    stop_list.push(sid.clone());
+                } else {
+                    keep.push(sid.clone());
+                }
+            }
+            // A requested id that is not an included background service cannot be honoured; the
+            // expansion must match the current scope exactly rather than quietly stop something
+            // else (or nothing).
+            for d in &requested {
+                let ok = cfg.services.get(d).map(|s| s.mode == Mode::Daemon).unwrap_or(false) && c.state.services.get(d).map(|r| r.included).unwrap_or(false);
+                if !ok {
+                    return Ok(Admission::Rejected {
+                        code: "invalid_request".into(),
+                        message: format!("'{d}' is not an included background service"),
+                        blocking_operation: None,
+                    });
+                }
+            }
+            (t, keep, stop_list)
+        };
+        let action = if apply.is_some() { Action::Apply } else { Action::Exit };
+        // Freeze the *expanded* per-service list into the operation snapshot: anything newly
+        // included after this point is not part of this exit.
+        let extra = serde_json::json!({
+            "stop_foreground": targets.iter().filter(|t| !stop_list.contains(t)).collect::<Vec<_>>(),
+            "stop_daemons": stop_list,
+            "keep_daemons": keep,
+            "stage": "exit_preparing",
+            "apply": apply,
+            "nonce": random_hex128(),
+            "launch_mode": m.ident.launch_mode,
+        });
+        let int = Internal {
+            action,
+            source: Source::ManagerExit,
+            targets,
+            attempt: false,
+            params: BTreeMap::new(),
+            extra,
+        };
         if let Some(next) = next_config
             && let Err(message) = crate::app::ops::check_config(&c.state, next)
         {
@@ -162,30 +165,10 @@ pub(super) async fn try_begin_exit(
                 blocking_operation: None,
             });
         }
-        crate::app::svc::bump_fence(&mut c, &targets);
-        c.exiting = Some("pending".into());
-        String::new()
+        // Claims, dispatch fences, exiting ID and the durable snapshot share one lock.
+        reserve_exit(m, &mut c, int, request_id)
     };
-    let _ = op_id_hint;
-    let int = Internal {
-        action,
-        source: Source::ManagerExit,
-        targets: targets.clone(),
-        attempt: false,
-        params: BTreeMap::new(),
-        extra,
-    };
-    let r = admit(m, int, request_id, None, Some(15 * 60_000)).await;
-    match &r {
-        Admission::Accepted { operation_id } => {
-            let mut c = m.lock();
-            c.exiting = Some(operation_id.clone());
-        }
-        _ => {
-            m.lock().exiting = None;
-        }
-    }
-    Ok(r)
+    Ok(response.resolve().await)
 }
 
 pub async fn run_exit(m: &M, op: &Operation) {

@@ -1353,8 +1353,12 @@ fn failed_sidecar_reload_rolls_back_inclusion_and_never_spawns_a_process() {
     let (path, candidate, revision) = reload_candidate(&h, &text);
     let failure = h.m.ident.state_dir.join(".fail-commits");
     std::fs::write(&failure, "fail").unwrap();
-    let result =
-        h.rt.block_on(lifecycle::submit_reload(&h.m, &[path.clone()], &candidate.candidate_digest, &revision));
+    let result = h.rt.block_on(lifecycle::submit_reload(
+        &h.m,
+        std::slice::from_ref(&path),
+        &candidate.candidate_digest,
+        &revision,
+    ));
     assert_eq!(result.unwrap_err().0, "storage_unavailable");
     assert!(!h.m.lock().state.services.contains_key("companion"));
     assert!(!h.m.cfg().services.contains_key("companion"));
@@ -1445,4 +1449,77 @@ fn runtime_args_distinguish_inflight_restarts_and_roll_back_rejected_changes() {
     h.rt.block_on(h.m.storage_retry()).unwrap();
     let hstate = h.m.lock();
     assert_eq!(hstate.state.op(&id).unwrap().launch_args.for_service("a"), ["--port", "9000"]);
+}
+
+#[test]
+fn reload_rechecks_ownership_after_unlocked_candidate_publication() {
+    let h = Harness::new(&fg_cfg(""));
+    h.wait_alive("a");
+    h.wait_idle();
+    let (path, candidate, revision) = reload_candidate(&h, &fg_cfg("").replace("max_attempts: 2", "max_attempts: 6"));
+    let m = h.m.clone();
+    let current = revision.clone();
+    let hooks = h.hooks();
+    hooks.arm("reload_candidate_written");
+    let reload =
+        h.rt.spawn(async move { lifecycle::submit_reload(&m, &[path], &candidate.candidate_digest, &current).await });
+    assert!(hooks.wait_arrived("reload_candidate_written", 1, Duration::from_secs(5)));
+    hooks.arm(dw::app::hooks::RUN_OP);
+    let stop = h.stop(&["a"]);
+    hooks.release("reload_candidate_written");
+    let result = h.rt.block_on(reload).unwrap();
+    hooks.release(dw::app::hooks::RUN_OP);
+    accepted(stop);
+    assert_eq!(result.unwrap_err().0, "conflict");
+    assert_eq!(h.m.lock().candidate.config_revision, revision);
+    h.wait_idle();
+}
+
+#[test]
+fn api_does_not_publish_unconfirmed_admission_or_lose_detached_work() {
+    let h = Harness::new(&fg_cfg(""));
+    h.wait_alive("a");
+    h.wait_idle();
+    let m = h.m.clone();
+    let rid = format!("{}:pending-api", m.lock().state.request_generation);
+    let path = format!("/v1/requests/{rid}");
+    let hooks = h.hooks();
+    hooks.arm(dw::app::hooks::COMMIT);
+    let submit = h.rt.spawn(async move {
+        ops::submit(
+            &m,
+            ops::SubmitReq {
+                action: "stop".into(),
+                targets: vec!["a".into()],
+                request_id: Some(rid),
+                ..Default::default()
+            },
+            dw::store::model::Source::Manual,
+        )
+        .await
+    });
+    assert!(hooks.wait_arrived(dw::app::hooks::COMMIT, 1, Duration::from_secs(5)));
+    let get = |url: &str| {
+        h.rt.block_on(dw::client::raw(&h.m.ident.read_socket, "GET", url, None, true, Duration::from_secs(2)))
+            .map_err(|e| match e {
+                dw::client::ClientError::Api { status, .. } => status,
+                other => panic!("{other}"),
+            })
+    };
+    let pending = get(&path);
+    let services = get("/v1/services");
+    let health = get("/v1/health");
+    let active = get("/v1/operations?active=true");
+    submit.abort();
+    let _ = h.rt.block_on(submit);
+    hooks.release(dw::app::hooks::COMMIT);
+    assert_eq!(pending.unwrap_err(), 409);
+    assert_eq!(services.unwrap().1["active_operations"], serde_json::json!([]));
+    assert_eq!(active.unwrap().1["items"], serde_json::json!([]));
+    let metrics = health.unwrap().1;
+    assert_eq!(metrics["commits"]["capacity"], 4);
+    assert_eq!(metrics["commits"]["in_flight"], 1);
+    h.wait_idle();
+    assert_eq!(get(&path).unwrap().1["outcome"], "accepted");
+    assert!(!h.alive("a"));
 }

@@ -1,5 +1,5 @@
 use super::foreground::mark_expected_end;
-use super::gate::{Fence, GatedResult, run_gated};
+use super::gate::{Fence, GateAction, GatedResult, run_gated, run_gated_action};
 use super::inspection::{Inspected, inspect_daemon, record_inspection};
 use super::request::build_request;
 use super::service::{fail, item, uid_of};
@@ -208,7 +208,12 @@ pub(super) async fn stop_daemon(m: &M, op_id: &str, s: &ServiceConfig, mut it: T
         build_request(m, &c, sid, ScriptAction::Stop, Some(op_id), None, expected.clone(), timeout, command.response)
     };
     let req_opt = command.response.is_structured().then_some(&req);
-    let g = run_gated(m, op_id, Some(sid), "stop", command, req_opt, None, timeout, true).await;
+    let g = run_gated_action(m, op_id, Some(sid), "stop", command, req_opt, None, timeout, GateAction::Stop).await;
+    if !g.released {
+        it = fail(it, g.describe());
+        super::command::finish_command(m, op_id, sid, "stop", command, &mut it).await;
+        return it;
+    }
     let (ok, desc) = script_outcome(&g, command, req_opt);
     let cleaned = g.res.as_ref().map(|r| r.cleaned).unwrap_or(true);
     let indeterminate = g.res.as_ref().map(|r| r.timed_out || r.cancelled).unwrap_or(false) || desc.starts_with("Unknown");
@@ -322,7 +327,15 @@ pub async fn daemon_simple_action(m: &M, op_id: &str, sid: &str, action: ScriptA
     } else {
         (spec, None)
     };
-    let g = run_gated(m, op_id, Some(sid), action.as_str(), &spec, req_opt, Some(fence), timeout, false).await;
+    let effect = if action == ScriptAction::Restart {
+        GateAction::Restart
+    } else {
+        GateAction::Command { allow_cancelled: false }
+    };
+    let g = run_gated_action(m, op_id, Some(sid), action.as_str(), &spec, req_opt, Some(fence), timeout, effect).await;
+    if !g.released {
+        return fail(it, g.describe());
+    }
     let (ok, desc) = script_outcome(&g, &spec, req_opt);
     it.action_result = Some(if ok { "success".into() } else { desc.clone() });
     let old_id = old.as_ref().map(|o| o.instance_id.clone());

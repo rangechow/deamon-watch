@@ -122,7 +122,7 @@ pub fn prepare(spec: &CommandSpec, extra_env: &BTreeMap<String, String>, stdio: 
             Ok(())
         });
     }
-    let child = cmd.spawn()?;
+    let child = super::with_spawn_guard(|| cmd.spawn())?;
     drop(gate_r);
     drop(err_w);
     let pid = child.id().map(|p| p as i32).unwrap_or(0);

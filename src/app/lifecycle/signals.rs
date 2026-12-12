@@ -5,7 +5,7 @@ use crate::app::ops::Admission;
 use crate::app::{M, ServeOutcome};
 
 /// Request normal exit after any in-progress reload. Embedded managers can use this
-/// when their host owns signal delivery. Only configuration races are retried.
+/// when their host owns signal delivery. Retain signals across a reload or a full writer.
 pub async fn begin_signal_exit(m: &M) -> Admission {
     let mut views = m.view_tx.subscribe();
     loop {
@@ -23,6 +23,13 @@ pub async fn begin_signal_exit(m: &M) -> Admission {
         // admission locks the core. Retry with its current config instead of consuming
         // the signal and leaving the manager running.
         if let Ok(admission) = try_begin_exit(m, vec![], false, None, None, None).await {
+            if matches!(&admission, Admission::Rejected{code,message,..} if code=="capacity_exceeded" && message==crate::app::commits::WRITER_BUSY) {
+                m.hooks().point("signal_waiting_for_storage").await;
+                tokio::select! {
+                    _=m.shutdown.cancelled()=>return admission,
+                    _=m.commits.wait_for_stop_capacity()=>continue,
+                }
+            }
             return admission;
         }
         m.hooks().point("signal_exit_retry").await;

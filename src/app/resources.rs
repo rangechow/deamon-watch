@@ -94,7 +94,7 @@ pub(super) fn spawn_sampler(m: &M) {
                 });
                 previous.insert(sid, sample);
             }
-            m.touch(&mut c);
+            m.notify_view(&mut c);
         }
     });
 }

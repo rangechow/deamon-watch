@@ -3,6 +3,8 @@
 
 mod auth;
 mod config;
+mod config_files;
+mod config_reader;
 mod logs;
 mod manager;
 mod operations;

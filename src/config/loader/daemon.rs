@@ -68,7 +68,7 @@ pub(super) fn decode_daemon(
             );
             None
         }
-        (Some(c), None) => Some(Inspector::Script { command: c }),
+        (Some(c), None) => Some(Inspector::Script { command: Box::new(c) }),
         (None, Some(p)) => Some(p),
         (None, None) => {
             if !cx.partial {

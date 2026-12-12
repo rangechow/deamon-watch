@@ -12,12 +12,12 @@ use serde_json::{Value, json};
 
 pub(super) async fn config(State(ctx): State<Ctx>, ConnectInfo(peer): ConnectInfo<Peer>, h: HeaderMap) -> Result<Json<Value>, ApiError> {
     authorize(&ctx, &peer, &h, Cap::Read)?;
-    let c = ctx.m.lock();
+    let candidate = ctx.m.lock().candidate.clone();
     let mut j = envelope(&ctx.m, None, "success", vec![]);
-    j.0["config"] = crate::config::redacted(&c.cfg);
-    j.0["config_revision"] = json!(c.candidate.config_revision);
-    j.0["candidate_digest"] = json!(c.candidate.candidate_digest);
-    j.0["sources"] = json!(c.candidate.sources);
+    j.0["config"] = crate::config::redacted(&candidate.config);
+    j.0["config_revision"] = json!(candidate.config_revision);
+    j.0["candidate_digest"] = json!(candidate.candidate_digest);
+    j.0["sources"] = json!(candidate.sources);
     Ok(j)
 }
 
@@ -37,7 +37,10 @@ pub(super) async fn config_preview(
 ) -> Result<Json<Value>, ApiError> {
     authorize(&ctx, &peer, &h, Cap::Read)?;
     let files: Vec<_> = r.files.iter().map(std::path::PathBuf::from).collect();
-    let (_, p) = lifecycle::preview_apply(&ctx.m, &files).map_err(|(c, m)| err(&c, m))?;
+    let manager = ctx.m.clone();
+    let (_, p) = lifecycle::config_worker(move || lifecycle::preview_apply(&manager, &files))
+        .await
+        .map_err(|(c, m)| err(&c, m))?;
     let mut j = envelope(&ctx.m, None, "success", vec![]);
     j.0["preview"] = p;
     Ok(j)
@@ -76,7 +79,10 @@ pub(super) async fn config_reload_preview(
 ) -> Result<Json<Value>, ApiError> {
     authorize(&ctx, &peer, &h, Cap::Read)?;
     let files: Vec<_> = r.files.iter().map(std::path::PathBuf::from).collect();
-    let (_, preview) = lifecycle::preview_reload(&ctx.m, &files).map_err(|(c, m)| err(&c, m))?;
+    let manager = ctx.m.clone();
+    let (_, preview) = lifecycle::config_worker(move || lifecycle::preview_reload(&manager, &files))
+        .await
+        .map_err(|(c, m)| err(&c, m))?;
     let mut response = envelope(&ctx.m, None, "success", vec![]);
     response.0["preview"] = preview;
     Ok(response)

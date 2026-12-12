@@ -79,17 +79,19 @@ pub(super) async fn list_ops(
     Query(q): Query<ListQ>,
 ) -> Result<Json<Value>, ApiError> {
     authorize(&ctx, &peer, &h, Cap::Read)?;
-    let c = ctx.m.lock();
     let lim = q.limit.unwrap_or(50).min(500);
-    let items: Vec<Value> = c
-        .state
-        .operations
-        .iter()
-        .rev()
-        .filter(|o| !q.active.unwrap_or(false) || !o.is_terminal())
-        .take(lim)
-        .map(op_view)
-        .collect();
+    let selected: Vec<_> = {
+        let c = ctx.m.lock();
+        c.state
+            .operations
+            .iter()
+            .rev()
+            .filter(|o| (!q.active.unwrap_or(false) || !o.is_terminal()) && !ctx.m.admission_pending(&o.id))
+            .take(lim)
+            .cloned()
+            .collect()
+    };
+    let items = selected.iter().map(op_view).collect();
     Ok(envelope(&ctx.m, None, "success", items))
 }
 
@@ -115,8 +117,14 @@ pub(super) async fn get_op(
             let Some(o) = c.state.op(&id) else {
                 return Err(err("not_found", format!("unknown operation '{id}'")));
             };
-            if o.is_terminal() || tokio::time::Instant::now() >= deadline {
-                let v = op_view(o);
+            let expired = tokio::time::Instant::now() >= deadline;
+            if m.admission_pending(&id) && expired {
+                return Err(err("busy", "operation admission is awaiting storage confirmation"));
+            }
+            if o.is_terminal() || expired {
+                let o = o.clone();
+                drop(c);
+                let v = op_view(&o);
                 let outcome = (if o.result_pending { None } else { o.outcome })
                     .map(|x| serde_json::to_value(x).unwrap().as_str().unwrap_or("").to_string())
                     .unwrap_or_else(|| "in_progress".into());
@@ -148,6 +156,10 @@ pub(super) async fn get_request(
     authorize(&ctx, &peer, &h, Cap::Read)?;
     let c = ctx.m.lock();
     match c.state.requests.get(&id) {
+        Some(r) if c.restricted.is_some() && c.state.op(&r.operation_id).is_some_and(|o| o.outcome == Some(Outcome::Unknown)) => {
+            Err(err("storage_unavailable", "request outcome is awaiting storage verification"))
+        }
+        Some(r) if ctx.m.admission_pending(&r.operation_id) => Err(err("busy", "request admission is awaiting storage confirmation")),
         Some(r) => Ok(envelope(
             &ctx.m,
             Some(&r.operation_id),

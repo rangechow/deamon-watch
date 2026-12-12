@@ -120,6 +120,17 @@ impl LogHub {
         v
     }
 
+    /// Housekeeping needs only the operation IDs, not sorted status projections
+    /// or a lock on every live log stream.
+    pub(crate) fn operation_ids(&self) -> Vec<String> {
+        self.sources
+            .lock()
+            .unwrap()
+            .keys()
+            .filter_map(|k| k.strip_prefix("op:").map(str::to_owned))
+            .collect()
+    }
+
     /// Remove a source from the hub and close it (subscribers get `End`).
     pub fn remove(&self, id: &str) -> Option<Arc<LogSource>> {
         let s = self.sources.lock().unwrap().remove(id);
@@ -291,7 +302,7 @@ impl LogSource {
     }
 
     /// Select retained records per cursor/tail; returns (records, gap, H).
-    fn select(g: &Inner, after_seq: Option<u64>, tail: Option<usize>) -> (Vec<Arc<LogRecord>>, Option<(u64, u64)>, u64) {
+    fn select(g: &Inner, after_seq: Option<u64>, tail: Option<usize>, max_records: usize) -> (Vec<Arc<LogRecord>>, Option<(u64, u64)>, u64) {
         let h = g.next_seq - 1;
         let first = g.records.front().map(|r| r.seq).unwrap_or(h + 1);
         let mut gap = None;
@@ -303,11 +314,11 @@ impl LogSource {
                 }
                 want.max(first)
             }
-            (None, Some(n)) => (h + 1).saturating_sub(n as u64).max(first),
+            (None, Some(n)) => (h + 1).saturating_sub(n.min(max_records) as u64).max(first),
             (None, None) => first,
         };
         let skip = start.saturating_sub(first) as usize;
-        let recs = g.records.iter().skip(skip).cloned().collect();
+        let recs = g.records.iter().skip(skip).take(max_records).cloned().collect();
         (recs, gap, h)
     }
 
@@ -316,15 +327,8 @@ impl LogSource {
     /// (capped at `max_records`, keeping the newest).
     pub fn history(&self, after_seq: Option<u64>, tail: Option<usize>, max_records: usize) -> HistoryPage {
         let g = self.inner.lock().unwrap();
-        let (mut recs, gap, h) = Self::select(&g, after_seq, tail);
+        let (recs, gap, h) = Self::select(&g, after_seq, tail, max_records);
         drop(g);
-        if recs.len() > max_records {
-            if after_seq.is_none() && tail.is_some() {
-                recs.drain(..recs.len() - max_records);
-            } else {
-                recs.truncate(max_records);
-            }
-        }
         HistoryPage {
             records: recs.into_iter().map(|r| (*r).clone()).collect(),
             gap,
@@ -339,7 +343,7 @@ impl LogSource {
     /// retained history is delivered.
     pub fn subscribe(&self, after_seq: Option<u64>, tail: Option<usize>) -> LogSubscription {
         let mut g = self.inner.lock().unwrap();
-        let (recs, gap, h) = Self::select(&g, after_seq, tail);
+        let (recs, gap, h) = Self::select(&g, after_seq, tail, usize::MAX);
         let mut initial: VecDeque<LogFrame> = VecDeque::new();
         if let Some((from, to)) = gap {
             initial.push_back(LogFrame::Gap {

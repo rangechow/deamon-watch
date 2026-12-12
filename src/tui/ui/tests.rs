@@ -5,6 +5,7 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use serde_json::Value;
 use serde_json::json;
 use std::collections::BTreeMap;
+mod config_browser;
 mod layout;
 fn key(c: KeyCode) -> KeyEvent {
     KeyEvent::new(c, KeyModifiers::NONE)
@@ -15,13 +16,13 @@ fn session() -> Value {
 fn state(ids: &[&str]) -> Value {
     json!({"items":ids.iter().map(|id|json!({"service_id":id,"included":true,"management":"managed","capabilities":["start","stop","restart"],"observed_liveness":"alive"})).collect::<Vec<_>>()})
 }
-fn ui() -> (Ui, tokio::sync::mpsc::UnboundedSender<Cmd>, tokio::sync::mpsc::UnboundedReceiver<Cmd>) {
-    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+fn ui() -> (Ui, tokio::sync::mpsc::Sender<Cmd>, tokio::sync::mpsc::Receiver<Cmd>) {
+    let (tx, rx) = tokio::sync::mpsc::channel(256);
     let mut ui = Ui::new(Some("p".into()), false, session());
     ui.apply(Msg::Snapshot(state(&["b", "a"])), &tx);
     (ui, tx, rx)
 }
-fn confirm_action(u: &mut Ui, tx: &tokio::sync::mpsc::UnboundedSender<Cmd>, rx: &mut tokio::sync::mpsc::UnboundedReceiver<Cmd>, action: &str) {
+fn confirm_action(u: &mut Ui, tx: &tokio::sync::mpsc::Sender<Cmd>, rx: &mut tokio::sync::mpsc::Receiver<Cmd>, action: &str) {
     let targets = u.targets();
     u.apply(
         Msg::Plan {
@@ -162,11 +163,7 @@ fn unavailable_actions_and_read_only_tools_do_not_send_commands() {
     assert!(rx.try_recv().is_err());
     assert!(u.notices.back().unwrap().1.contains("read-only"));
 }
-#[test]
-fn terminal_mismatch_requests_resync_and_lease_sets_actual_initial_size() {
-    let (mut u, tx, mut rx) = ui();
-    u.size = (132, 45);
-    u.term_generation = 7;
+fn mismatched_delta(generation: u64) -> Msg {
     let delta = crate::terminal::ScreenDelta {
         task_id: "tool".into(),
         base_revision: 4,
@@ -178,26 +175,85 @@ fn terminal_mismatch_requests_resync_and_lease_sets_actual_initial_size() {
         alternate: false,
         changed: vec![],
     };
-    u.apply(
-        Msg::Term {
-            generation: 7,
-            frame: TermFrame::Delta { delta },
+    Msg::Term {
+        generation,
+        frame: TermFrame::Delta { delta },
+    }
+}
+
+fn lease(generation: u64, granted: bool) -> Msg {
+    Msg::Term {
+        generation,
+        frame: TermFrame::Lease {
+            granted,
+            owner: Some("fs-test".into()),
+            generation: 1,
         },
-        &tx,
-    );
+    }
+}
+
+#[test]
+fn terminal_mismatch_requests_resync_and_lease_sets_actual_initial_size() {
+    let (mut u, tx, mut rx) = ui();
+    u.size = (132, 45);
+    u.term_generation = 7;
+    u.apply(mismatched_delta(7), &tx);
     assert!(matches!(rx.try_recv().unwrap(), Cmd::TermSend(TermClientFrame::Resync)));
+    u.apply(lease(7, true), &tx);
+    assert!(matches!(rx.try_recv().unwrap(), Cmd::TermSend(TermClientFrame::Resize { cols: 130, rows: 40 })));
+}
+
+#[test]
+fn saturated_terminal_updates_retry_without_new_frames_and_coalesce_resizes() {
+    let (mut u, _, _) = ui();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    tx.try_send(Cmd::Activity(Value::Null)).unwrap();
+    u.apply(mismatched_delta(0), &tx);
+    u.apply(mismatched_delta(0), &tx);
+    u.apply(lease(0, true), &tx);
+    u.size = (154, 57);
+    u.request_terminal_resize(&tx);
+    assert!(matches!(rx.try_recv().unwrap(), Cmd::Activity(_)));
+
+    u.flush_terminal_updates(&tx);
+    assert!(matches!(rx.try_recv().unwrap(), Cmd::TermSend(TermClientFrame::Resync)));
+    u.flush_terminal_updates(&tx);
+    assert!(matches!(rx.try_recv().unwrap(), Cmd::TermSend(TermClientFrame::Resize { cols: 152, rows: 52 })));
+    u.apply(mismatched_delta(0), &tx);
+    u.flush_terminal_updates(&tx);
+    assert!(rx.try_recv().is_err(), "another delta cannot flood a pending resync");
+}
+
+#[test]
+fn revoked_lease_and_old_attachment_never_replay_deferred_controls() {
+    let (mut u, _, _) = ui();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    tx.try_send(Cmd::Activity(Value::Null)).unwrap();
+    u.apply(lease(0, true), &tx);
+    u.apply(lease(0, false), &tx);
+    rx.try_recv().unwrap();
+    u.flush_terminal_updates(&tx);
+    assert!(rx.try_recv().is_err());
+
+    tx.try_send(Cmd::Activity(Value::Null)).unwrap();
+    u.apply(lease(0, true), &tx);
+    u.apply(mismatched_delta(0), &tx);
     u.apply(
-        Msg::Term {
-            generation: 7,
-            frame: TermFrame::Lease {
-                granted: true,
-                owner: Some("fs-test".into()),
-                generation: 1,
-            },
+        Msg::TermClosed {
+            generation: 0,
+            reason: "gone".into(),
         },
         &tx,
     );
-    assert!(matches!(rx.try_recv().unwrap(), Cmd::TermSend(TermClientFrame::Resize { cols: 130, rows: 40 })));
+    rx.try_recv().unwrap();
+    u.next_terminal_generation();
+    u.apply(lease(0, true), &tx);
+    u.apply(mismatched_delta(0), &tx);
+    u.flush_terminal_updates(&tx);
+    assert!(!u.term_lease);
+    assert!(rx.try_recv().is_err());
+    u.apply(mismatched_delta(u.term_generation), &tx);
+    assert!(matches!(rx.try_recv().unwrap(), Cmd::TermSend(TermClientFrame::Resync)));
 }
 #[test]
 fn tool_focus_keeps_control_keys_out_of_service_actions() {
@@ -210,6 +266,24 @@ fn tool_focus_keeps_control_keys_out_of_service_actions() {
     u.on_key(key(KeyCode::Esc), &tx);
     assert!(matches!(rx.try_recv().unwrap(), Cmd::Detach));
     assert_eq!(u.focus, Focus::List);
+}
+
+#[test]
+fn saturated_command_queue_never_advances_input_sequence_or_detaches_silently() {
+    let (mut u, _, _) = ui();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    u.focus = Focus::Tool;
+    u.term_lease = true;
+    u.on_key(key(KeyCode::Char('a')), &tx);
+    u.on_key(key(KeyCode::Char('b')), &tx);
+    assert_eq!(u.input_seq, 1);
+    assert!(u.notices.back().unwrap().1.contains("not sent"));
+    u.on_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL), &tx);
+    u.on_key(key(KeyCode::Esc), &tx);
+    assert_eq!(u.focus, Focus::Tool);
+    assert!(matches!(rx.try_recv().unwrap(), Cmd::TermSend(TermClientFrame::Input { seq: 1, .. })));
+    u.on_key(key(KeyCode::Char('b')), &tx);
+    assert!(matches!(rx.try_recv().unwrap(), Cmd::TermSend(TermClientFrame::Input { seq: 2, .. })));
 }
 
 #[test]

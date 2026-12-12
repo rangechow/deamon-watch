@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use std::collections::VecDeque;
 use std::time::Instant;
 
+use super::browser::Browser;
 use super::menu::{MenuItem, TaskForm};
 
 type Confirmation = (String, Vec<String>, BTreeMap<String, String>, Value);
@@ -27,6 +28,7 @@ pub(super) enum Focus {
     Tool,
     Confirm,
     Help,
+    About,
     Detail,
     Operations,
     /// Typing a log filter (`/`); the pattern applies to incoming and stored lines.
@@ -45,6 +47,8 @@ pub(super) struct Ui {
     pub(super) selected: Option<String>,
     pub(super) marked: std::collections::BTreeSet<String>,
     pub(super) panel: Panel,
+    pub(super) browser: Option<Browser>,
+    pub(super) browse_generation: u64,
     pub(super) detail_scroll: u16,
     pub(super) detail_page: u16,
     pub(super) log_source_idx: usize,
@@ -63,6 +67,11 @@ pub(super) struct Ui {
     pub(super) term_status: String,
     pub(super) term_finished: bool,
     pub(super) term_lease: bool,
+    // Automatic terminal controls are idempotent and scoped to one attachment.
+    // User input remains ordered and never goes through this retry path.
+    pending_resync: Option<u64>,
+    awaiting_snapshot: Option<u64>,
+    pending_resize: Option<u64>,
     pub(super) ctrl_a: bool,
     pub(super) input_seq: u64,
     pub(super) table_state: TableState,
@@ -105,6 +114,8 @@ impl Ui {
             selected: None,
             marked: Default::default(),
             panel: Panel::default(),
+            browser: None,
+            browse_generation: 0,
             detail_scroll: 0,
             detail_page: 10,
             log_source_idx: 0,
@@ -122,6 +133,9 @@ impl Ui {
             term_status: String::new(),
             term_finished: false,
             term_lease: false,
+            pending_resync: None,
+            awaiting_snapshot: None,
+            pending_resize: None,
             ctrl_a: false,
             input_seq: 0,
             table_state: TableState::default(),
@@ -253,9 +267,56 @@ impl Ui {
         }
     }
 
-    pub(super) fn apply(&mut self, m: Msg, cmd: &tokio::sync::mpsc::UnboundedSender<Cmd>) {
+    pub(super) fn post(&mut self, sender: &tokio::sync::mpsc::Sender<Cmd>, cmd: Cmd) -> bool {
+        if sender.try_send(cmd).is_err() {
+            self.notice("command queue unavailable; request not sent".into());
+            return false;
+        }
+        true
+    }
+
+    pub(super) fn next_terminal_generation(&mut self) {
+        self.term_generation += 1;
+        self.term_lease = false;
+        self.pending_resync = None;
+        self.awaiting_snapshot = None;
+        self.pending_resize = None;
+    }
+
+    pub(super) fn request_terminal_resize(&mut self, cmd: &tokio::sync::mpsc::Sender<Cmd>) {
+        if self.term_lease {
+            self.pending_resize = Some(self.term_generation);
+            self.flush_terminal_updates(cmd);
+        }
+    }
+
+    /// Retry even when a stalled tool sends no more frames. A resize uses the
+    /// latest dimensions, and one resync suffices until its snapshot arrives.
+    pub(super) fn flush_terminal_updates(&mut self, cmd: &tokio::sync::mpsc::Sender<Cmd>) {
+        if self.pending_resync == Some(self.term_generation) && cmd.try_send(Cmd::TermSend(TermClientFrame::Resync)).is_ok() {
+            self.pending_resync = None;
+            self.awaiting_snapshot = Some(self.term_generation);
+        }
+        if self.pending_resize == Some(self.term_generation)
+            && self.term_lease
+            && cmd
+                .try_send(Cmd::TermSend(TermClientFrame::Resize {
+                    cols: self.size.0.saturating_sub(2),
+                    rows: self.size.1.saturating_sub(5),
+                }))
+                .is_ok()
+        {
+            self.pending_resize = None;
+        }
+    }
+
+    pub(super) fn apply(&mut self, m: Msg, cmd: &tokio::sync::mpsc::Sender<Cmd>) {
         match m {
             Msg::Snapshot(v) => {
+                if self.browser.is_some() && self.snap["config_revision"] != v["config_revision"] {
+                    self.browser = None;
+                    self.notice("configuration changed; press c to reopen".into());
+                }
                 self.snap = v;
                 self.stale = None;
                 let ids: Vec<String> = self.services().iter().filter_map(|s| s["service_id"].as_str().map(String::from)).collect();
@@ -265,6 +326,7 @@ impl Ui {
                     Some(s) => {
                         let s = s.clone();
                         self.notice(format!("selected service '{s}' no longer exists; selection cleared"));
+                        self.browser = None;
                         self.selected = None;
                         self.detail_scroll = 0;
                     }
@@ -279,6 +341,13 @@ impl Ui {
                 });
             }
             Msg::Config(v) => self.config = v,
+            Msg::ConfigFile { generation, result } => {
+                if generation == self.browse_generation
+                    && let Some(browser) = &mut self.browser
+                {
+                    browser.apply(result);
+                }
+            }
             Msg::Session(v) => {
                 // A concurrent poll may arrive before an acknowledged activity response.
                 if v["last_activity_ms"].as_i64().unwrap_or(0) >= self.session["last_activity_ms"].as_i64().unwrap_or(0) {
@@ -303,7 +372,10 @@ impl Ui {
                 }
                 self.last_operation = Some(v);
             }
-            Msg::Disconnected(e) => self.stale = Some(e),
+            Msg::Disconnected(e) => {
+                self.browser = None;
+                self.stale = Some(e);
+            }
             Msg::Notice(n) => self.notice(n),
             Msg::Log { generation, frame } => {
                 if generation != self.log_generation {
@@ -354,6 +426,8 @@ impl Ui {
                 }
                 match frame {
                     TermFrame::Snapshot { snapshot } => {
+                        self.pending_resync = None;
+                        self.awaiting_snapshot = None;
                         if snapshot.invalid {
                             self.term_status = "terminal state invalid; detach and inspect the task".into();
                         }
@@ -376,8 +450,9 @@ impl Ui {
                             t.cursor_visible = delta.cursor_visible;
                             t.alternate = delta.alternate;
                             t.revision = delta.revision;
-                        } else {
-                            let _ = cmd.send(Cmd::TermSend(TermClientFrame::Resync));
+                        } else if self.pending_resync != Some(generation) && self.awaiting_snapshot != Some(generation) {
+                            self.pending_resync = Some(generation);
+                            self.flush_terminal_updates(cmd);
                             self.notice("terminal delta out of sequence; resyncing".into());
                         }
                     }
@@ -388,14 +463,12 @@ impl Ui {
                     TermFrame::Lease { granted, owner, .. } => {
                         self.term_lease = granted;
                         if !granted {
+                            self.pending_resize = None;
                             self.term_status = format!("observing (input held by {})", owner.unwrap_or_else(|| "nobody".into()));
                         } else {
                             self.term_status = "input lease held".into();
                             self.input_seq = 0;
-                            let _ = cmd.send(Cmd::TermSend(TermClientFrame::Resize {
-                                cols: self.size.0.saturating_sub(2),
-                                rows: self.size.1.saturating_sub(5),
-                            }));
+                            self.request_terminal_resize(cmd);
                         }
                     }
                     TermFrame::Error { message } => self.notice(format!("terminal: {message}")),
@@ -414,7 +487,7 @@ impl Ui {
                     if !self.term_finished {
                         self.term_status = format!("disconnected: {reason}");
                     }
-                    self.term_lease = false;
+                    self.next_terminal_generation();
                 }
             }
         }

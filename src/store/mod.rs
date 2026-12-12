@@ -9,6 +9,7 @@ mod writer;
 
 pub use maintenance::{BackupInfo, CheckReport};
 pub use snapshot::{CommitAck, CommitError, FORMAT_VERSION, LoadResult, MAX_BACKUPS, Migrated, ProjectMarker, Store};
+pub(crate) use writer::WRITER_CAPACITY;
 pub use writer::{CommitRequest, spawn_writer};
 
 #[cfg(test)]

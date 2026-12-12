@@ -2,6 +2,7 @@
 //! Real observation-to-TUI display, capacity boundaries and retention have separate tests.
 //!
 //! Run with: `cargo test --release --test latency -- --ignored --nocapture`
+//! Set DW_LATENCY_ROUNDS to extend the run and collect periodic resource samples.
 
 use serde_json::{Value, json};
 mod common;
@@ -171,8 +172,28 @@ fn a46_acceptance_and_display_latency() {
     let rt = tokio::runtime::Runtime::new().unwrap();
     let (mut accept, mut display, mut rej_lat, mut plan_lat) = (vec![], vec![], vec![], vec![]);
     let mut rejected = 0;
+    let rounds = std::env::var("DW_LATENCY_ROUNDS")
+        .map(|v| v.parse::<usize>().expect("integer DW_LATENCY_ROUNDS"))
+        .unwrap_or(40);
+    assert!(rounds > 0);
+    let pid = d["pid"].as_i64().unwrap() as i32;
+    let birth = serde_json::from_value(d["process_identity"].clone()).unwrap();
+    let resources = |iteration: usize| {
+        let rss = dw::platform::sample_process(pid, &birth).unwrap().rss_bytes;
+        let fds = std::fs::read_dir(format!("/proc/{pid}/fd")).ok().map(|r| r.count());
+        let files = std::fs::read_dir(e.root.path().join("projects/load/output"))
+            .unwrap()
+            .map(|entry| entry.unwrap().metadata().unwrap().len())
+            .collect::<Vec<_>>();
+        println!(
+            "round={iteration} manager_rss_bytes={rss} fd_count={fds:?} log_files={} log_bytes={}",
+            files.len(),
+            files.iter().sum::<u64>()
+        );
+    };
+    resources(0);
     rt.block_on(async {
-        for round in 0..40 {
+        for round in 0..rounds {
             // acceptance: an unrelated (idle) target's restart, sent while the noisy services run
             let t = Instant::now();
             let target = format!("s{}", round % 12);
@@ -206,11 +227,34 @@ fn a46_acceptance_and_display_latency() {
             }
             // API snapshot response; this does not measure the terminal's render delay.
             let t = Instant::now();
-            let (_, snap) = http(&ctl, "GET", "/v1/services", None).await;
-            let _ = snap;
+            let (status, snap) = http(&ctl, "GET", "/v1/services", None).await;
             display.push(t.elapsed().as_micros());
+            assert_eq!(status, 200);
+            assert_eq!(snap["manager_status"], "serving");
+            if (round + 1) % 100 == 0 {
+                resources(round + 1);
+            }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
+        // Account for all completed work, even a detached submitter, before teardown.
+        tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                let (_, snap) = http(&ctl, "GET", "/v1/services", None).await;
+                let ledger = &snap["message_budget"]["completion"];
+                let (_, health) = http(&ctl, "GET", "/v1/health", None).await;
+                assert_eq!(health["ok"], true, "{health}");
+                let commits = &health["commits"];
+                assert!(commits["peak"].as_u64().unwrap() <= commits["capacity"].as_u64().unwrap());
+                if snap["active_operations"] == json!([]) && ledger["used"] == 0 && ledger["reserved"] == 0 && commits["in_flight"] == 0 {
+                    println!("after drain completion={ledger} commits={commits}");
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .expect("completion credits or outstanding work did not drain");
+        resources(rounds);
     });
     assert!(
         !accept.is_empty(),
